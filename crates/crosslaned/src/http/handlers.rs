@@ -2517,16 +2517,22 @@ fn upstream_error(error: ExecuteError, format: ErrorFormat) -> ApiError {
             ApiError::retryable("Service busy, please retry", format)
         }
         ExecuteError::Pool(PoolError::NoAvailableAccount(_)) => {
-            ApiError::retryable("Service temporarily unavailable, please retry", format)
-        }
-        ExecuteError::Pool(PoolError::CreditsExhausted) => {
-            let mut error = ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "Credit quota exhausted; no compatible account currently has usable credit",
+            let mut error = ApiError::retryable(
+                "No upstream accounts are currently available for this service.",
                 format,
             );
+            error.error_code = "no_available_accounts";
+            error.error_stage = "account_selection";
+            error
+        }
+        ExecuteError::Pool(PoolError::CreditsExhausted) => {
+            let mut error = ApiError::retryable(
+                "No upstream accounts with usable credits are available for this service.",
+                format,
+            );
+            error.error_code = "account_credits_exhausted";
+            error.error_stage = "account_selection";
             error.account_error = true;
-            error.error_stage = "upstream_dispatch";
             error
         },
         ExecuteError::Meter(error) => meter_error(error, format),
@@ -2568,6 +2574,18 @@ fn upstream_error(error: ExecuteError, format: ErrorFormat) -> ApiError {
         ExecuteError::Dispatch(failure) => {
             upstream_api_error(failure.error, failure.context, format)
         }
+    }
+}
+
+pub(super) fn account_pool_error_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "no_available_accounts" => Some(
+            "Retry later, or ask the service administrator to check this service's account scope and account health.",
+        ),
+        "account_credits_exhausted" => Some(
+            "Ask the service administrator to check account quotas or add an account with available credits, or retry after quota resets.",
+        ),
+        _ => None,
     }
 }
 
@@ -2880,6 +2898,18 @@ impl IntoResponse for ApiError {
                 self.upstream_status,
                 self.request_id.as_deref(),
             );
+        }
+        if let Some(hint) = account_pool_error_hint(self.error_code) {
+            envelope["error"]["code"] = json!(self.error_code);
+            envelope["error"]["stage"] = json!(self.error_stage);
+            envelope["error"]["hint"] = json!(hint);
+            envelope["error"]["retryable"] = json!(true);
+            if !cfg!(feature = "crs") || self.format != ErrorFormat::Claude {
+                envelope["error"]["message"] = json!(format!(
+                    "{} {hint}",
+                    envelope["error"]["message"].as_str().unwrap_or_default()
+                ));
+            }
         }
         let mut response = (status, Json(envelope)).into_response();
         if let Some(request_id) = self.request_id.as_deref() {

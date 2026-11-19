@@ -5,7 +5,7 @@
 本文介绍工具与网页搜索、会话归属、CRS 传输和 Kiro 上游拒绝。服务监听与访问控制见
 [运维指南](startup-and-debugging.zh-CN.md#服务与客户端访问)，缓存、脱敏及压缩见[请求处理](request-processing.zh-CN.md)。
 
-[工具协议](#工具协议) · [网页搜索](#网页搜索) · [会话归属](#客户端与会话归属) · [CRS](#claude-relay-service-响应兼容) · [Kiro 端点与拒绝](#kiro-端点与上游拒绝)
+[工具协议](#工具协议) · [账号池不可用](#账号池不可用) · [网页搜索](#网页搜索) · [会话归属](#客户端与会话归属) · [CRS](#claude-relay-service-响应兼容) · [Kiro 端点与拒绝](#kiro-端点与上游拒绝)
 
 ## 工具协议
 
@@ -29,6 +29,18 @@ Kiro 工具调用在返回客户端前会校验是否匹配本次请求的工具
 代理执行的 Tool Search/Web Search 继续使用服务端工具处理逻辑。
 Copilot Messages 请求会移除上游不支持的 Anthropic `safeguards` 扩展，token counting
 请求也使用相同适配，避免新版 Claude Code 请求被拒绝。
+
+## 账号池不可用
+
+Kiro 无法为当前服务选择可用账号时，生成请求返回 HTTP 503，错误码为
+`no_available_accounts`；所有匹配账号额度耗尽或触发低额度保护时，也返回
+HTTP 503，错误码为 `account_credits_exhausted`。两种错误的正文均包含
+`error.code`、`error.stage`（`account_selection`）、`error.hint`、
+`error.retryable` 和请求 ID，响应头包含 `Retry-After`。`error.message`
+也包含处理建议，便于只显示消息的客户端说明失败原因。管理员可据此检查服务的
+账号范围与账号健康状态，或补充额度、添加账号。客户端 API Key 无效仍返回
+HTTP 401。启用 CRS 时，流式 Messages 请求通过 HTTP 200 SSE 传递错误，
+`error.status` 与 `x-crosslane-error-status` 保留实际错误状态 503。
 
 ## 网页搜索
 

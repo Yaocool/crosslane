@@ -1355,6 +1355,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unavailable_accounts_return_actionable_service_errors() {
+        for scenario in ["empty", "disabled", "exhausted", "protected"] {
+            let mut config = Config::default();
+            config.models.dynamic_discovery = false;
+            config.api_key.push(ApiKeyConfig {
+                id: Some("ak_test".into()),
+                key: "sk-test".into(),
+                enabled: true,
+                skip_user_agent_check: true,
+                ..ApiKeyConfig::default()
+            });
+            let (_directory, state) = test_state(config).await;
+            if scenario != "empty" {
+                let usage = matches!(scenario, "exhausted" | "protected").then_some(Usage {
+                    current: if scenario == "protected" { 97.0 } else { 100.0 },
+                    limit: 100.0,
+                    overage_cap: None,
+                    percent_used: 100.0,
+                    updated_at: 1,
+                    next_reset_date: None,
+                });
+                state
+                    .pool()
+                    .replace_accounts(vec![account_with_usage(
+                        "unavailable-account",
+                        "unavailable@example.com",
+                        scenario != "disabled",
+                        usage,
+                    )])
+                    .await;
+            }
+            let expected_code = if matches!(scenario, "exhausted" | "protected") {
+                "account_credits_exhausted"
+            } else {
+                "no_available_accounts"
+            };
+            for endpoint in ["/v1/messages", "/v1/chat/completions", "/v1/responses"] {
+                for stream in [false, true] {
+                    let mut payload = serde_json::json!({
+                        "model":"claude-sonnet-4.6", "max_tokens":16, "stream":stream,
+                        "messages":[{"role":"user","content":"hello"}]
+                    });
+                    if endpoint.ends_with("responses") {
+                        payload.as_object_mut().unwrap().remove("messages");
+                        payload["input"] = serde_json::json!("hello");
+                    }
+                    if scenario == "empty" && !stream {
+                        let unauthorized = router(Arc::clone(&state))
+                            .oneshot(
+                                Request::post(endpoint)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .header(header::AUTHORIZATION, "Bearer invalid-key")
+                                    .body(Body::from(payload.to_string()))
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+                    }
+                    let response = router(Arc::clone(&state))
+                        .oneshot(
+                            Request::post(endpoint)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .header(header::AUTHORIZATION, "Bearer sk-test")
+                                .body(Body::from(payload.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let sse = cfg!(feature = "crs") && endpoint == "/v1/messages" && stream;
+                    assert_eq!(
+                        response.status(),
+                        if sse {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        },
+                        "scenario={scenario}, endpoint={endpoint}, stream={stream}"
+                    );
+                    assert_eq!(response.headers()["x-crosslane-error-code"], expected_code);
+                    assert_eq!(
+                        response.headers()["x-crosslane-error-stage"],
+                        "account_selection"
+                    );
+                    assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+                    assert!(response.headers().get(header::WWW_AUTHENTICATE).is_none());
+                    assert!(response
+                        .headers()
+                        .get("x-crosslane-upstream-status")
+                        .is_none());
+                    let request_id = response.headers()["request-id"]
+                        .to_str()
+                        .unwrap()
+                        .to_owned();
+                    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                    let body: serde_json::Value = if sse {
+                        String::from_utf8(bytes.to_vec())
+                            .unwrap()
+                            .lines()
+                            .filter_map(|line| line.strip_prefix("data: "))
+                            .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+                            .find(|event| event["type"] == "error")
+                            .expect("SSE error event")
+                    } else {
+                        serde_json::from_slice(&bytes).unwrap()
+                    };
+                    assert_eq!(body["request_id"], request_id);
+                    assert_eq!(body["error"]["code"], expected_code);
+                    assert_eq!(body["error"]["stage"], "account_selection");
+                    assert_eq!(body["error"]["retryable"], true);
+                    assert_eq!(
+                        body["error"]["type"],
+                        if endpoint == "/v1/messages" {
+                            "overloaded_error"
+                        } else {
+                            "server_error"
+                        }
+                    );
+                    let hint = body["error"]["hint"].as_str().expect("actionable hint");
+                    assert!(hint.contains("service administrator"), "{body}");
+                    let message = body["error"]["message"].as_str().unwrap();
+                    assert!(message.contains("accounts"), "{body}");
+                    assert_eq!(message.matches(hint).count(), 1, "{body}");
+                    if sse {
+                        assert_eq!(body["error"]["status"], 503);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn readiness_degrades_without_making_liveness_fail() {
         let (_directory, state) = test_state(Config::default()).await;
         let app = crate::status_http::router(Arc::clone(&state));

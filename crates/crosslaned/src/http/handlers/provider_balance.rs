@@ -356,7 +356,7 @@ fn retryable(error: &ApiError) -> bool {
             error.error_stage,
             "request_validation" | "request_budget" | "context_validation"
         ))
-        || (error.error_stage == "upstream_dispatch"
+        || (matches!(error.error_stage, "account_selection" | "upstream_dispatch")
             && matches!(error.status.as_u16(), 429 | 502..=504))
 }
 
@@ -908,10 +908,15 @@ mod tests {
             "model is not allowed for this API key",
             ErrorFormat::OpenAi
         )));
-        let pool_quota = super::super::upstream_error(
-            super::super::ExecuteError::Pool(crosslane_pool::PoolError::CreditsExhausted),
-            ErrorFormat::OpenAi,
-        );
-        assert!(retryable(&pool_quota));
+        for error in [
+            crosslane_pool::PoolError::CreditsExhausted,
+            crosslane_pool::PoolError::NoAvailableAccount("claude-sonnet-4.6".into()),
+        ] {
+            let pool_error = super::super::upstream_error(
+                super::super::ExecuteError::Pool(error),
+                ErrorFormat::OpenAi,
+            );
+            assert!(retryable(&pool_error));
+        }
     }
 }

@@ -147,10 +147,15 @@ pub(super) fn enrich_error_envelope(
             | "upstream_event_stream_corrupt"
             | "upstream_model_unavailable"
             | "model_unavailable"
+            | "no_available_accounts"
+            | "account_credits_exhausted"
     ));
 }
 
 fn error_hint(code: &str) -> &'static str {
+    if let Some(hint) = super::handlers::account_pool_error_hint(code) {
+        return hint;
+    }
     match code {
         "upstream_content_filtered" => {
             "Review the conversation content; the provider declined this request. Retrying the same request is not recommended."
@@ -1078,9 +1083,11 @@ fn status_for_error(code: &str, kind: Option<&str>) -> StatusCode {
             StatusCode::TOO_MANY_REQUESTS
         }
         "upstream_idle_timeout" => StatusCode::GATEWAY_TIMEOUT,
-        "upstream_authentication_failed" | "upstream_overloaded" | "server_overloaded" => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
+        "upstream_authentication_failed"
+        | "upstream_overloaded"
+        | "server_overloaded"
+        | "no_available_accounts"
+        | "account_credits_exhausted" => StatusCode::SERVICE_UNAVAILABLE,
         _ => match kind {
             Some("invalid_request_error") => StatusCode::BAD_REQUEST,
             Some("rate_limit_error") => StatusCode::TOO_MANY_REQUESTS,

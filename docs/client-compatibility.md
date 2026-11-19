@@ -6,7 +6,7 @@ This guide covers tools, web search, conversation attribution, CRS transport, an
 upstream refusals. For listeners and access controls, see [operations](startup-and-debugging.md#services-and-client-access);
 for caching, redaction, and compaction, see [request processing](request-processing.md).
 
-[Tool protocols](#tool-protocols) · [Web search](#web-search) · [Attribution](#anonymous-client-and-conversation-attribution) · [CRS](#claude-relay-service-response-compatibility) · [Kiro endpoints and refusals](#kiro-endpoints-and-upstream-refusals)
+[Tool protocols](#tool-protocols) · [Account availability](#account-pool-availability) · [Web search](#web-search) · [Attribution](#anonymous-client-and-conversation-attribution) · [CRS](#claude-relay-service-response-compatibility) · [Kiro endpoints and refusals](#kiro-endpoints-and-upstream-refusals)
 
 ## Tool protocols
 
@@ -38,6 +38,20 @@ tool arguments or schemas. Proxy-managed Tool Search/Web Search retain their
 server-tool handling.
 Copilot Messages requests omit the unsupported Anthropic `safeguards` extension,
 including on token-counting requests, so newer Claude Code requests are accepted.
+
+## Account pool availability
+
+When Kiro cannot select an account for the service, generation requests return
+HTTP 503 with `no_available_accounts`. When every matching account has exhausted
+its credits or reached the low-credit protection threshold, they return HTTP 503
+with `account_credits_exhausted`. Both errors include `error.code`, `error.stage`
+(`account_selection`), `error.hint`, `error.retryable`, a request ID, and
+`Retry-After`. The message also includes the suggested action so clients that
+only display `error.message` explain the failure. Check the service's account
+scope and account health, or replenish credits/add an account as appropriate.
+Invalid client API keys still return HTTP 401. With CRS enabled, streaming
+Messages requests carry these errors as HTTP 200 SSE with `error.status: 503`
+and `x-crosslane-error-status: 503`.
 
 ## Web search
 
