@@ -2846,10 +2846,7 @@ impl ApiError {
         }
         self
     }
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
+    fn envelope(&self) -> Value {
         let status = self.status;
         let mut envelope = error_envelope(
             self.format,
@@ -2911,7 +2908,13 @@ impl IntoResponse for ApiError {
                 ));
             }
         }
-        let mut response = (status, Json(envelope)).into_response();
+        envelope
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut response = (self.status, Json(self.envelope())).into_response();
         if let Some(request_id) = self.request_id.as_deref() {
             if let Ok(value) = HeaderValue::from_str(request_id) {
                 response

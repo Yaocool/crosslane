@@ -310,6 +310,85 @@ async fn streaming_candidates_release_the_previous_accounting_slot() {
 }
 
 #[tokio::test]
+async fn streaming_candidates_keep_account_unavailable_diagnostics() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/generateAssistantResponse"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/vnd.amazon.eventstream")
+                .set_body_bytes(generation_body("OK")),
+        )
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let (daemon, port) = start(&mock).await;
+    model_policy::configure(&daemon, |config| {
+        // The first candidate spends 0.25 credits; the next must stop locally.
+        config.pool.low_credit_min_remaining = 99.8;
+    })
+    .await;
+    let response = post(
+        &daemon,
+        port,
+        "v1/chat/completions",
+        json!({
+            "model":"claude-haiku-4.5", "messages":[{"role":"user","content":"Reply OK"}],
+            "n":3, "stream":true, "stream_options":{"include_usage":true}
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.unwrap();
+    let values = stream_values(&text);
+    let errors = values
+        .iter()
+        .filter(|value| value.get("error").is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(errors.len(), 1, "{text}");
+    assert_eq!(text.matches("data: [DONE]").count(), 1, "{text}");
+    assert_eq!(
+        errors[0]["error"]["code"], "account_credits_exhausted",
+        "{text}"
+    );
+    assert_eq!(errors[0]["error"]["type"], "server_error");
+    assert_eq!(errors[0]["error"]["stage"], "account_selection");
+    assert_eq!(errors[0]["error"]["status"], 503);
+    assert_eq!(errors[0]["error"]["retryable"], true);
+    let hint = errors[0]["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("service administrator"));
+    assert!(errors[0]["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains(hint));
+    let trace_id = errors[0]["request_id"].as_str().unwrap();
+    assert!(trace_id.starts_with("trace_"));
+    assert!(values.iter().any(|value| value["choices"][0]["index"] == 0));
+    assert!(!values.iter().any(|value| value["choices"][0]["index"] == 1));
+
+    let stats = expect_ok(
+        daemon
+            .call("stats", json!({"detail":true,"recent":10}))
+            .await,
+    );
+    let failure = stats["stats"]["recent_requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|request| request["trace_id"] == trace_id)
+        .expect("stream error must correlate with the failed candidate");
+    assert_eq!(failure["status"], 503);
+    assert_eq!(failure["diagnostics"]["client_status"], 200);
+    assert_eq!(
+        failure["diagnostics"]["error_code"],
+        "account_credits_exhausted"
+    );
+    assert!(failure["diagnostics"]["upstream_status"].is_null());
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn streaming_candidate_failure_is_recorded_and_stops_further_calls() {
     let _guard = HTTP_TEST_LOCK.lock().await;
     let mock = MockServer::start().await;

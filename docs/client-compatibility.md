@@ -49,9 +49,12 @@ with `account_credits_exhausted`. Both errors include `error.code`, `error.stage
 `Retry-After`. The message also includes the suggested action so clients that
 only display `error.message` explain the failure. Check the service's account
 scope and account health, or replenish credits/add an account as appropriate.
-Invalid client API keys still return HTTP 401. With CRS enabled, streaming
-Messages requests carry these errors as HTTP 200 SSE with `error.status: 503`
-and `x-crosslane-error-status: 503`.
+Invalid client API keys still return HTTP 401. If an OpenAI Chat stream with
+`n > 1` loses account availability between candidates, its already-open HTTP 200
+stream emits the same diagnostics with `error.status: 503` and stops generating
+further candidates. With CRS Console compatibility enabled, streaming Messages
+requests carry these errors as HTTP 200 SSE with `error.status: 503` and
+`x-crosslane-error-status: 503`.
 
 ## Web search
 

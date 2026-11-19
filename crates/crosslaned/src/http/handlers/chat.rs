@@ -238,7 +238,7 @@ impl CandidateRequest {
                 );
             }
         }
-        result
+        result.map_err(|error| error.with_request_id(&trace))
     }
 }
 
@@ -337,7 +337,9 @@ pub(super) fn multiple(
                     None => match request.run(true).await {
                         Ok(response) => response,
                         Err(error) => {
-                            yield Ok::<Bytes, Infallible>(stream_error(&error.message));
+                            let mut envelope = error.envelope();
+                            envelope["error"]["status"] = json!(error.status.as_u16());
+                            yield Ok::<Bytes, Infallible>(data(&envelope));
                             yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
                             return;
                         }

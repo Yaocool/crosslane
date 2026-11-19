@@ -39,8 +39,10 @@ HTTP 503，错误码为 `account_credits_exhausted`。两种错误的正文均�
 `error.retryable` 和请求 ID，响应头包含 `Retry-After`。`error.message`
 也包含处理建议，便于只显示消息的客户端说明失败原因。管理员可据此检查服务的
 账号范围与账号健康状态，或补充额度、添加账号。客户端 API Key 无效仍返回
-HTTP 401。启用 CRS 时，流式 Messages 请求通过 HTTP 200 SSE 传递错误，
-`error.status` 与 `x-crosslane-error-status` 保留实际错误状态 503。
+HTTP 401。OpenAI Chat 使用 `n > 1` 流式生成时，如果后续候选生成前账号池不可用，
+已建立的 HTTP 200 流会发送包含相同诊断字段及 `error.status: 503` 的错误事件，
+并停止生成后续候选。启用 CRS Console 兼容时，流式 Messages 请求通过 HTTP 200
+SSE 传递错误，`error.status` 与 `x-crosslane-error-status` 保留实际错误状态 503。
 
 ## 网页搜索
 
