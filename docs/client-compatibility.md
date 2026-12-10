@@ -155,7 +155,9 @@ proxy's own error status.
 With `crs` enabled, errors include Anthropic-shaped JSON with the sanitized cause,
 action hint, failure stage, request ID, `error.status`, and the known supplier
 status in `error.upstream_status`. Context errors retain token diagnostics and
-compaction-retry results. No CRS code changes are required. CRS Console replaces
+compaction-retry results. JSON and SSE errors sent to CRS use `Upstream` in place
+of the Kiro name in `error.message` and `error.detail`. Server logs retain the
+provider name. No CRS code changes are required. CRS Console replaces
 non-2xx JSON bodies with fixed messages. Local `context_length_exceeded` errors
 at `context_validation` therefore use HTTP 200 with `type: "error"` JSON for
 non-streaming Claude Messages. Semantic status 400 remains in `error.status` and

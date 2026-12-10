@@ -12,7 +12,7 @@ use axum::body::{to_bytes, Body, Bytes};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::BytesMut;
-use crosslane_translate::error::log_model;
+use crosslane_translate::error::{log_model, sanitize_crs_error_message};
 use crosslane_translate::{error_envelope, sanitize_error_message, ErrorFormat};
 use futures::StreamExt;
 use serde_json::Value;
@@ -78,7 +78,7 @@ pub(super) fn enrich_error_envelope(
         None
     };
     let detail = input_recovery.as_ref().map_or_else(
-        || sanitize_error_message(error_message(envelope).unwrap_or_default()),
+        || sanitize_crs_error_message(error_message(envelope).unwrap_or_default()),
         |recovery| recovery.detail.clone(),
     );
     let cause = if is_opaque_message(&detail) {
@@ -457,7 +457,7 @@ fn initial_error_stream(envelope: &Value, request_id: &str, model: &str) -> Stri
             "id":format!("msg_{request_id}"),
             "type":"message",
             "role":"assistant",
-            "model":if model.is_empty() { "unknown" } else { &model },
+            "model":if model.is_empty() || contains_kiro(&model) { "unknown" } else { &model },
             "content":[],
             "stop_reason":null,
             "stop_sequence":null,
@@ -648,7 +648,11 @@ async fn normalize_http_error(response: Response, request_id: &str) -> Response 
         "x-crosslane-account-error",
         "x-crosslane-upstream-status",
     ] {
-        if let Some(value) = parts.headers.get(name) {
+        if let Some(value) = parts
+            .headers
+            .get(name)
+            .filter(|value| value.to_str().is_ok_and(|text| !contains_kiro(text)))
+        {
             response
                 .headers_mut()
                 .insert(header::HeaderName::from_static(name), value.clone());
@@ -1109,9 +1113,16 @@ fn default_code(status: StatusCode) -> &'static str {
     }
 }
 
+// Structured identifiers use their existing fallback instead of inventing a
+// different model, failure code or stage by replacing part of the identifier.
+fn contains_kiro(value: &str) -> bool {
+    value.to_ascii_lowercase().contains("kiro")
+}
+
 fn valid_code(code: &str) -> bool {
     !code.is_empty()
         && code.len() <= 64
+        && !contains_kiro(code)
         && code
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
@@ -1184,9 +1195,12 @@ fn diagnostic_envelope(
             envelope["error"]["upstream_reason"] =
                 Value::String("CONTENT_LENGTH_EXCEEDS_THRESHOLD".to_owned());
         }
-        if let Some(context) = metadata.pointer("/error/context").and_then(|value| {
+        if let Some(mut context) = metadata.pointer("/error/context").and_then(|value| {
             serde_json::from_value::<crate::stats::ContextOverflowDiagnostics>(value.clone()).ok()
         }) {
+            if contains_kiro(&context.overflow_scope) {
+                context.overflow_scope.clear();
+            }
             envelope["error"]["context"] =
                 serde_json::to_value(context).expect("context diagnostics");
         }
@@ -1443,7 +1457,7 @@ mod tests {
     async fn nonstream_adapter_preserves_successful_messages() {
         let message = serde_json::json!({
             "type":"message", "id":"msg_success", "role":"assistant",
-            "content":[{"type":"text","text":"context_length_exceeded is an error code"}],
+            "content":[{"type":"text","text":"Kiro: context_length_exceeded is an error code"}],
             "stop_reason":"end_turn", "usage":{"input_tokens":5,"output_tokens":7}
         });
         let response = Response::builder()
@@ -1503,6 +1517,72 @@ mod tests {
         );
         assert_eq!(events[1]["index"], events[2]["index"]);
         events.last().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn compaction_timeout_keeps_diagnostics_without_provider_names_in_json_and_sse() {
+        let raw = serde_json::json!({"type":"error","error":{
+            "code":"compaction_failed", "stage":"compaction",
+            "detail":"Compaction could not produce a complete checkpoint; original context was preserved. Kiro compaction summary timed out after 294 ms",
+            "message":"Kiro compaction failed"
+        }});
+        for stream in [false, true] {
+            let response = Response::builder()
+                .status(422)
+                .header("x-crosslane-error-code", "compaction_failed")
+                .body(Body::from(raw.to_string()))
+                .unwrap();
+            let body = if stream {
+                body_sse_error(
+                    adapt_claude_stream_response(response, "trace_compact", "model").await,
+                )
+                .await
+            } else {
+                let response = adapt_ccr_response(response, "trace_compact", "model").await;
+                assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+                body_json(response).await
+            };
+            assert!(!body.to_string().to_ascii_lowercase().contains("kiro"));
+            assert_eq!(body["error"]["status"], 422);
+            assert_eq!(body["error"]["code"], "compaction_failed");
+            assert_eq!(body["error"]["stage"], "compaction");
+            assert_eq!(body["request_id"], "trace_compact");
+            for field in ["message", "detail"] {
+                assert!(body["error"][field]
+                    .as_str()
+                    .unwrap()
+                    .contains("compaction summary timed out after 294 ms"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_specific_error_metadata_uses_neutral_fallbacks() {
+        let mut context = super::overflow_hint_regressions::context(100, 110);
+        context["overflow_scope"] = Value::from("KIRO_input");
+        let response = Response::builder()
+            .status(400)
+            .header("x-crosslane-error-code", "kiro_bad_request")
+            .header("x-crosslane-error-stage", "KIRO_request")
+            .body(Body::from(
+                serde_json::json!({"error":{
+                    "code":"kiro_bad_request", "stage":"KIRO_request",
+                    "message":"KiRo rejected a tool", "context":context
+                }})
+                .to_string(),
+            ))
+            .unwrap();
+        let response = adapt_claude_stream_response(response, "trace_metadata", "kiro/model").await;
+        assert!(!response.headers().contains_key("x-crosslane-error-code"));
+        assert!(!response.headers().contains_key("x-crosslane-error-stage"));
+        let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+        assert!(!std::str::from_utf8(&bytes)
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("kiro"));
+        let body = error_from_sse(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "invalid_request");
+        assert_eq!(body["error"]["context"]["minimum_input_tokens"], 110);
     }
 
     #[tokio::test]
@@ -2077,7 +2157,7 @@ mod tests {
             .header(header::CONTENT_TYPE, "text/event-stream")
             .body(Body::from(concat!(
                 "event: content_block_delta\ndata: {\"type\":\"content_block_delta\"}\n\n",
-                "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Rate limit exceeded\"}}\n\n"
+                "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"kIrO rate limit exceeded\"}}\n\n"
             )))
             .unwrap();
         let adapted = adapt_claude_response(response, "trace_late_rate").await;
@@ -2087,6 +2167,8 @@ mod tests {
         assert!(text.contains("\"type\":\"rate_limit_error\""));
         assert!(text.contains("\"code\":\"upstream_rate_limited\""));
         assert!(text.contains("trace_late_rate"));
+        assert!(!text.to_ascii_lowercase().contains("kiro"));
+        assert!(text.contains("rate limit exceeded"));
     }
 
     #[tokio::test]
@@ -2176,7 +2258,7 @@ mod tests {
 mod overflow_hint_regressions {
     use super::*;
 
-    fn context(current: u64, minimum: u64) -> Value {
+    pub(super) fn context(current: u64, minimum: u64) -> Value {
         serde_json::json!({
             "total_input_tokens": minimum + 100,
             "protected_prefix_tokens": minimum - current - 10,

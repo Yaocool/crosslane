@@ -57,7 +57,20 @@ pub fn redact_kiro_keys(message: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn sanitize_error_message(message: &str) -> String {
+    bounded_error_message(&normalize_error_message(message))
+}
+
+/// Keep provider-specific diagnostics available for internal recovery. Only
+/// the CRS response uses neutral wording, after credential and URL redaction.
+#[cfg(feature = "crs")]
+pub fn sanitize_crs_error_message(message: &str) -> String {
     let normalized = normalize_error_message(message);
+    let normalized = replace_ascii_case_insensitive(&normalized, "KiroRuntime", "Upstream");
+    let normalized = replace_ascii_case_insensitive(&normalized, "Kiro", "Upstream");
+    bounded_error_message(&normalized)
+}
+
+fn bounded_error_message(normalized: &str) -> String {
     let mut chars = normalized.chars();
     let mut bounded = chars
         .by_ref()
@@ -301,10 +314,25 @@ mod tests {
     fn incomplete_summary_errors_are_not_misclassified_as_network_disconnects() {
         let message = "Kiro returned an unterminated <summary> block";
         assert_eq!(sanitize_error_message(message), message);
+        #[cfg(feature = "crs")]
+        assert_eq!(
+            sanitize_crs_error_message(message),
+            "Upstream returned an unterminated <summary> block"
+        );
         assert_eq!(
             sanitize_error_message("upstream connection terminated"),
             "Service temporarily unavailable, please retry"
         );
+    }
+
+    #[cfg(feature = "crs")]
+    #[test]
+    fn crs_redacts_urls_and_credentials_before_replacing_provider_names() {
+        let raw =
+            "KiRoRuntime rejected ksk_private via runtime.us-east-1.kiro.dev/path?token=secret";
+        let safe = sanitize_crs_error_message(raw);
+        assert_eq!(safe, "Upstream rejected [REDACTED] via upstream");
+        assert_eq!(sanitize_crs_error_message(&safe), safe);
     }
 
     #[test]

@@ -124,7 +124,9 @@ Kiro 和 Copilot 返回的错误状态码保留原值，包括 401、402、403�
 
 启用 `crs` 后，错误正文保留 Anthropic 格式、脱敏原因、操作建议、失败阶段、请求 ID、
 `error.status` 和已知的真实 `error.upstream_status`。上下文错误还保留 token 诊断和
-压缩重试结果。无需修改 CRS 代码。现有 CRS Console 会把非 2xx JSON 错误正文替换成
+压缩重试结果。传给 CRS 的 JSON 和 SSE 错误在 `error.message` 和 `error.detail` 中用
+`Upstream` 代替 Kiro 名称，服务端日志保留原始供应商信息。无需修改 CRS 代码。
+现有 CRS Console 会把非 2xx JSON 错误正文替换成
 固定文案。为保留本地 `context_length_exceeded` / `context_validation` 错误，非流式
 Claude Messages 使用 HTTP 200 传输 `type: "error"` JSON，在 `error.status` 和
 `x-crosslane-error-status` 中保留语义状态 400，并禁止缓存。正文不包含成功消息、结束原因或

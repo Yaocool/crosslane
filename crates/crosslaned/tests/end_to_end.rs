@@ -3703,6 +3703,10 @@ fn assert_compaction_failure_json(body: &serde_json::Value) {
     );
     if cfg!(feature = "crs") {
         assert_eq!(body["error"]["code"], "compaction_failed", "{body}");
+        assert!(
+            !body.to_string().to_ascii_lowercase().contains("kiro"),
+            "{body}"
+        );
     } else {
         assert!(body["error"].get("code").is_none(), "{body}");
     }
@@ -3715,5 +3719,6 @@ fn assert_compaction_failure_text(body: &str) {
     );
     if cfg!(feature = "crs") {
         assert!(body.contains("compaction_failed"), "{body}");
+        assert!(!body.to_ascii_lowercase().contains("kiro"), "{body}");
     }
 }
