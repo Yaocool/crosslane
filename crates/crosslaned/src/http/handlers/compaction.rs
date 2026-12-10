@@ -1473,6 +1473,32 @@ pub(super) async fn run_compaction(
         preserve_recent_turns,
         explicit_client_compaction,
     } = request;
+    tracing::info!(
+        event = "proxy.compaction.started", trace_id, summary_model, summary_timeout_ms,
+        history_messages = source_payload.conversation_state.history.len(),
+        source_tokens_reused = source_input_tokens.is_some(),
+        reasons = ?decision.reasons,
+        "preparing semantic compaction"
+    );
+    let mut stage_started = summary_started;
+    let mut finish_stage = |stage: &'static str, success: bool| {
+        let now = Instant::now();
+        let elapsed_ms = (now - summary_started).as_millis() as u64;
+        let remaining_ms = summary_timeout_ms.saturating_sub(elapsed_ms);
+        tracing::info!(
+            event = "proxy.compaction.stage",
+            trace_id,
+            stage,
+            success,
+            duration_ms = (now - stage_started).as_millis() as u64,
+            elapsed_ms,
+            summary_timeout_ms,
+            remaining_ms,
+            "compaction stage finished"
+        );
+        stage_started = now;
+        remaining_ms
+    };
     let internal_error = |error| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1480,11 +1506,14 @@ pub(super) async fn run_compaction(
             ErrorFormat::Claude,
         )
     };
-    let operation_target = compaction_operation_target(state, source_payload, decision).await?;
+    let operation_target = compaction_operation_target(state, source_payload, decision).await;
+    finish_stage("target", operation_target.is_ok());
+    let operation_target = operation_target?;
     let original_tokens = match source_input_tokens {
         Some(tokens) => Ok(tokens),
         None => state.tokenizer.estimate_kiro_payload(source_payload).await,
     };
+    finish_stage("measure_input", original_tokens.is_ok());
     let original_tokens = original_tokens.map_err(internal_error)?;
     let plan = state
         .tokenizer
@@ -1499,6 +1528,7 @@ pub(super) async fn run_compaction(
             original_tokens,
         )
         .await;
+    finish_stage("plan", plan.is_ok());
     let plan = plan.map_err(internal_error)?;
     let Some(plan) = plan else {
         return Ok(CompactionRun {
@@ -1525,6 +1555,7 @@ pub(super) async fn run_compaction(
     // Real DeepSeek rejected a ~162k estimated input despite advertising 164k.
     let summary_chunk_input_limit = compact_target_from_maximum(summary_context_maximum);
     let summary_payload = compaction_summary_payload(source_payload, &plan, summary_model);
+    finish_stage("render_source", true);
     let mut summary_chunk_input_limit = summary_chunk_input_limit;
     let mut previous_usage = CompactionIterationUsage {
         input_tokens: 0,
@@ -1536,7 +1567,9 @@ pub(super) async fn run_compaction(
         // After an upstream rejection the request-local credential map may
         // have grown. Mask the complete original again before repartitioning.
         let summary_input = state.tokenizer.prepare_compaction_summary(&summary_payload);
+        finish_stage("prepare_source", true);
         let input_tokens = summary_input.input_tokens().await;
+        finish_stage("measure_source", input_tokens.is_ok());
         summary_input_tokens = input_tokens.map_err(internal_error)? as u64;
         let summary_parts = summary_input
             .partition(
@@ -1544,6 +1577,7 @@ pub(super) async fn run_compaction(
                 state.config.current().context.max_upstream_payload_bytes,
             )
             .await;
+        let remaining_ms = finish_stage("partition", summary_parts.is_ok());
         let summary_parts = summary_parts.map_err(|reason| {
             tracing::warn!(trace_id, summary_model, summary_input_tokens, summary_context_maximum,
                 reason = %sanitize_error_message(&reason),
@@ -1552,12 +1586,15 @@ pub(super) async fn run_compaction(
         })?;
         let summary_chunk_count = summary_parts.len();
         tracing::info!(
+            event = "proxy.compaction.partitioned",
             trace_id,
             summary_model,
             summary_input_tokens,
             summary_context_maximum,
             summary_chunk_input_limit,
             summary_chunk_count,
+            attempt = attempts + 1,
+            remaining_ms,
             summary_concurrency = compaction_summary_concurrency(state),
             "complete compaction summary input partitioned within its model window"
         );
@@ -1582,6 +1619,7 @@ pub(super) async fn run_compaction(
             remaining_ms,
         )
         .await;
+        finish_stage("generate_summary", result.is_ok());
         match result {
             Ok(mut summary) => {
                 summary.usage.input_tokens = summary

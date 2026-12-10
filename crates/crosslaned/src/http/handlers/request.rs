@@ -893,6 +893,7 @@ async fn handle_claude_route_inner(
     })?;
     // Account-dependent rules, weighted choices, aliases, and default-model
     // resolution must finish before token-window compaction or rejection.
+    let preflight_started = Instant::now();
     let selected = prepare_upstream(
         &state,
         &account_ids,
@@ -912,6 +913,7 @@ async fn handle_claude_route_inner(
     )
     .await
     .map_err(|error| upstream_error(error, ErrorFormat::Claude))?;
+    let preflight_finished = Instant::now();
     let resolved_model = selected.kiro_model.clone();
     payload = selected.payload.clone();
     let mut prepared = Some(selected);
@@ -925,15 +927,26 @@ async fn handle_claude_route_inner(
         effort = decision.effort.as_deref(),
         "adaptive thinking decision"
     );
-    let mut metrics = payload_metrics(&state.tokenizer, &payload)
-        .await
-        .map_err(|error| {
+    let accounting_started = Instant::now();
+    let (mut metrics, token_count_started) = {
+        let accounting_error = |error| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 error,
                 ErrorFormat::Claude,
             )
-        })?;
+        };
+        let snapshot = PreparedPayloadAccounting::new(&payload).map_err(accounting_error)?;
+        let token_count_started = Instant::now();
+        (
+            snapshot
+                .metrics(&state.tokenizer)
+                .await
+                .map_err(accounting_error)?,
+            token_count_started,
+        )
+    };
+    let accounting_finished = Instant::now();
     let mut input_tokens = metrics.input_tokens;
     let mut compacted = compact_boundary_applied || early_compaction.is_some();
     let mut compaction_summary = early_compaction
@@ -972,6 +985,18 @@ async fn handle_claude_route_inner(
         // The summary may use this same single-concurrency account. Release
         // its slot first; dispatch rechecks any new target after compaction.
         drop(prepared.take());
+        tracing::info!(
+            event = "proxy.compaction.preflight",
+            trace_id,
+            preflight_ms = (preflight_finished - preflight_started).as_millis() as u64,
+            model_preparation_ms = (accounting_started - preflight_finished).as_millis() as u64,
+            payload_preparation_ms = (token_count_started - accounting_started).as_millis() as u64,
+            token_count_ms = (accounting_finished - token_count_started).as_millis() as u64,
+            decision_ms = accounting_finished.elapsed().as_millis() as u64,
+            input_tokens,
+            payload_bytes = metrics.bytes,
+            "resolved request measured for context compaction"
+        );
         let summary_model = if config.context.compaction_summary_model.trim().is_empty() {
             resolved_model.as_str()
         } else {

@@ -251,6 +251,31 @@ async fn compaction_failure_accounting_does_not_duplicate_warnings_or_invent_cre
             if let Some(summary) = summary.filter(|_| warnings == 1 && accounting_finished) {
                 assert_eq!(summary["diagnostics"]["upstream_status"], 200);
                 if case == 0 {
+                    let fields: Vec<_> = records.iter().map(|r| &r["fields"]).collect();
+                    let preflight = fields
+                        .iter()
+                        .find(|f| f["event"] == "proxy.compaction.preflight")
+                        .unwrap();
+                    assert!(preflight["token_count_ms"].is_u64());
+                    for stage in [
+                        "target",
+                        "measure_input",
+                        "plan",
+                        "render_source",
+                        "prepare_source",
+                        "measure_source",
+                        "partition",
+                        "generate_summary",
+                    ] {
+                        let timing = fields
+                            .iter()
+                            .find(|f| f["event"] == "proxy.compaction.stage" && f["stage"] == stage)
+                            .unwrap_or_else(|| panic!("missing {stage} timing"));
+                        let elapsed = timing["elapsed_ms"].as_u64().unwrap();
+                        assert!(timing["duration_ms"].as_u64().unwrap() <= elapsed);
+                        assert_eq!(timing["remaining_ms"], 1000_u64.saturating_sub(elapsed));
+                        assert_eq!(timing["success"], stage != "generate_summary");
+                    }
                     assert_eq!(summary["status"], 200);
                     assert_eq!(summary["credits"], 0.25);
                     assert_eq!(summary["diagnostics"]["credits_source"], "server");

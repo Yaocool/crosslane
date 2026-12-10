@@ -357,6 +357,10 @@ continuation. Verified history-prefix replay can restore checkpoints omitted by 
 | Log field or event | Purpose |
 | --- | --- |
 | `payload_budget_overflow`, `pending_server_tools_payload_overflow`, `tool_search_continuation_overflow` | Identify the admission stage |
+| `proxy.compaction.preflight` | When the resolved model window triggers compaction, `preflight_ms` measures account preflight, `model_preparation_ms` measures model preparation, `payload_preparation_ms` measures redaction and serialization, and `token_count_ms` and `decision_ms` measure counting and the compaction decision |
+| `proxy.compaction.started` | Marks the start of the `summary_timeout_ms` budget. `source_tokens_reused` indicates whether compaction reused the count from preflight |
+| `proxy.compaction.stage` | `stage` identifies `target`, `measure_input`, `plan`, `render_source`, `prepare_source` (redaction), `measure_source` (token counting), `partition` or `generate_summary`. Each trace records the stage's `duration_ms`, total `elapsed_ms` and budget `remaining_ms` |
+| `proxy.compaction.partitioned` | `summary_chunk_count` gives the number of parts, `remaining_ms` gives the budget left for generation, and `attempt` identifies a repartition after an upstream context rejection |
 | `proxy.compaction.summary_part_retry.started` | Failed-part recovery and its reason |
 | `proxy.compaction.summary_merge.completed` | Merge duration and `merge_mode` (`client_final_summary` or `upstream`) |
 | `proxy.upstream.context_usage` | Upstream occupancy/counts, separate from local estimates |

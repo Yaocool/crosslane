@@ -281,6 +281,10 @@ Tool Search 会检查包含新工具和结果的完整续轮。持有账号名�
 | 日志字段或事件 | 用途 |
 | --- | --- |
 | `payload_budget_overflow`、`pending_server_tools_payload_overflow`、`tool_search_continuation_overflow` | 定位超限阶段 |
+| `proxy.compaction.preflight` | 模型窗口触发压缩时，`preflight_ms` 记录账号预选，`model_preparation_ms` 记录模型准备，`payload_preparation_ms` 记录请求脱敏与序列化，`token_count_ms` 和 `decision_ms` 记录 token 计数和触发判定 |
+| `proxy.compaction.started` | 标记压缩总预算 `summary_timeout_ms` 开始计时，`source_tokens_reused` 表示是否复用预选后的计数 |
+| `proxy.compaction.stage` | `stage` 区分 `target`、`measure_input`、`plan`、`render_source`、`prepare_source`（脱敏）、`measure_source`（计数）、`partition` 和 `generate_summary`。按 trace 查看各阶段的 `duration_ms`、自压缩开始的 `elapsed_ms` 和剩余预算 `remaining_ms` |
+| `proxy.compaction.partitioned` | `summary_chunk_count` 记录分段数量，`remaining_ms` 记录分段完成时留给生成摘要的预算，`attempt` 区分首次分段与上游拒绝后的重新分段 |
 | `proxy.compaction.summary_part_retry.started` | 失败分段恢复及其原因 |
 | `proxy.compaction.summary_merge.completed` | 合并耗时及 `merge_mode`（`client_final_summary` / `upstream`） |
 | `proxy.upstream.context_usage` | 上游占用率或计数，与本地估算分开 |
