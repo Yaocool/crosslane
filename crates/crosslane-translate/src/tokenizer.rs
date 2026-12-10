@@ -5,6 +5,7 @@ mod context;
 mod prefix;
 mod source_digest;
 
+pub use compaction::{CompactionSummaryInput, CompactionSummaryPart};
 pub use context::ContextTokenBreakdown;
 pub use prefix::{prefix_units, PrefixUnit, PrefixUnitKind};
 
@@ -90,14 +91,18 @@ impl TokenCountCache {
         let capacity = NonZeroUsize::new(max_entries.max(1))
             .ok_or_else(|| "token cache capacity must be positive".to_owned())?;
         let tokenizer = cl100k_base().map_err(|error| error.to_string())?;
-        Ok(Self {
-            tokenizer: Arc::new(tokenizer),
+        Ok(Self::with_tokenizer(Arc::new(tokenizer), capacity))
+    }
+
+    fn with_tokenizer(tokenizer: Arc<CoreBPE>, capacity: NonZeroUsize) -> Self {
+        Self {
+            tokenizer,
             state: Arc::new(Mutex::new(State {
                 cache: LruCache::new(capacity),
                 hits: 0,
                 misses: 0,
             })),
-        })
+        }
     }
 
     pub async fn count(&self, text: String) -> Result<usize, String> {
@@ -181,10 +186,11 @@ impl TokenCountCache {
             &mut segments,
             &mut fixed,
         );
-        let mut total = fixed;
-        for segment in segments {
-            total = total.saturating_add(self.count(segment).await?);
-        }
+        let total = self
+            .count_many(segments)
+            .await?
+            .into_iter()
+            .fold(fixed, usize::saturating_add);
         Ok(total.max(1))
     }
 
@@ -328,6 +334,23 @@ impl TokenCountCache {
             return Ok(None);
         }
         let original_tokens = self.estimate_kiro_payload(payload).await?;
+        self.plan_kiro_compaction_from_estimate(
+            payload,
+            target_tokens,
+            preserve_recent_turns,
+            original_tokens,
+        )
+        .await
+    }
+
+    /// Plan using the input estimate from admission of this same payload.
+    pub async fn plan_kiro_compaction_from_estimate(
+        &self,
+        payload: &KiroPayload,
+        target_tokens: usize,
+        preserve_recent_turns: usize,
+        original_tokens: usize,
+    ) -> Result<Option<KiroCompactionPlan>, String> {
         let target_tokens = target_tokens.max(1);
         let summary_max_tokens = (target_tokens / 8)
             .clamp(128, 8_192)

@@ -10,7 +10,22 @@ use super::{
 use crate::sanitize_kiro_tool_history;
 
 const MAX_SUMMARY_PARTS: usize = 16;
+// Store content hashes and counts only. Large summaries revisit the same
+// records during packing and verification, often exceeding the shared LRU.
+const MAX_SUMMARY_CACHE_ENTRIES: usize = 4096;
 const PART_INSTRUCTION: &str = "\n\nThis is a contiguous part of a larger conversation. Report the concrete facts and exact identifiers found in THIS part. Other facts and earlier work may occur in other parts: omit claims that they are absent, unknown, null, not provided, or only examples merely because they are not visible here. Do not request those facts again. Another model will consolidate all part summaries in chronological order. Only explicit later corrections or changed decisions supersede earlier facts; missing information in this part is not a correction.";
+
+/// The full source is masked before any record can be split. Its token counts
+/// are reusable throughout this partition attempt.
+pub struct CompactionSummaryInput {
+    payload: KiroPayload,
+    tokenizer: TokenCountCache,
+}
+
+pub struct CompactionSummaryPart {
+    pub payload: KiroPayload,
+    pub input_tokens: usize,
+}
 
 impl TokenCountCache {
     /// Keeps the complete summary input when it fits. Otherwise packs whole
@@ -33,17 +48,63 @@ impl TokenCountCache {
         maximum: usize,
         maximum_bytes: usize,
     ) -> Result<Vec<KiroPayload>, String> {
-        // Discover and replace complete credentials before we split source
-        // records. Sending raw fragments would lose their field-name context
-        // and their exact match against the request-local known value.
-        let mut payload = crate::prepare_redacted_kiro_payload(&payload, &[]);
-        let mut normalized = payload.clone();
+        let input = self.prepare_compaction_summary(&payload);
+        Ok(input
+            .partition(maximum, maximum_bytes)
+            .await?
+            .into_iter()
+            .map(|part| part.payload)
+            .collect())
+    }
+
+    pub fn prepare_compaction_summary(&self, payload: &KiroPayload) -> CompactionSummaryInput {
+        let payload = crate::prepare_redacted_kiro_payload(payload, &[]);
+        let entries = payload
+            .conversation_state
+            .history
+            .len()
+            .saturating_add(2)
+            .min(MAX_SUMMARY_CACHE_ENTRIES);
+        let capacity = std::num::NonZeroUsize::new(entries).expect("includes summary framing");
+        let tokenizer = if capacity > super::lock(&self.state).cache.cap() {
+            Self::with_tokenizer(Arc::clone(&self.tokenizer), capacity)
+        } else {
+            self.clone()
+        };
+        CompactionSummaryInput { payload, tokenizer }
+    }
+
+    async fn summary_size(&self, payload: &KiroPayload) -> Result<(usize, usize), String> {
+        let prepared = crate::prepare_redacted_kiro_payload(payload, &[]);
+        let tokens = self.estimate_prepared_kiro_payload(&prepared).await?;
+        Ok((tokens, payload_bytes(&prepared)?))
+    }
+}
+
+impl CompactionSummaryInput {
+    pub async fn input_tokens(&self) -> Result<usize, String> {
+        self.tokenizer
+            .estimate_prepared_kiro_payload(&self.payload)
+            .await
+    }
+
+    pub async fn partition(
+        self,
+        maximum: usize,
+        maximum_bytes: usize,
+    ) -> Result<Vec<CompactionSummaryPart>, String> {
+        let tokenizer = &self.tokenizer;
+        let mut normalized = self.payload.clone();
         sanitize_kiro_tool_history(&mut normalized);
-        if self.estimate_kiro_payload(&normalized).await? <= maximum
-            && payload_bytes(&normalized)? <= maximum_bytes
-        {
-            return Ok(vec![normalized]);
+        let (input_tokens, bytes) = tokenizer.summary_size(&normalized).await?;
+        if input_tokens <= maximum && bytes <= maximum_bytes {
+            return Ok(vec![CompactionSummaryPart {
+                payload: normalized,
+                input_tokens,
+            }]);
         }
+        drop(normalized);
+        let mut payload = self.payload;
         payload
             .conversation_state
             .current_message
@@ -54,8 +115,7 @@ impl TokenCountCache {
             std::mem::take(&mut payload.conversation_state.history).into();
         let mut parts = Vec::new();
         let mut part = payload.clone();
-        let base_tokens = self.estimate_kiro_payload(&payload).await?;
-        let base_bytes = payload_bytes(&payload)?;
+        let (base_tokens, base_bytes) = tokenizer.summary_size(&payload).await?;
         let mut part_tokens = base_tokens;
         let mut part_bytes = base_bytes;
         while let Some(message) = pending.pop_front() {
@@ -65,11 +125,9 @@ impl TokenCountCache {
             let mut candidate = payload.clone();
             candidate.conversation_state.history.push(message.clone());
             sanitize_kiro_tool_history(&mut candidate);
-            let message_tokens = self
-                .estimate_kiro_payload(&candidate)
-                .await?
-                .saturating_sub(base_tokens);
-            let message_bytes = payload_bytes(&candidate)?
+            let (candidate_tokens, candidate_bytes) = tokenizer.summary_size(&candidate).await?;
+            let message_tokens = candidate_tokens.saturating_sub(base_tokens);
+            let message_bytes = candidate_bytes
                 .saturating_sub(base_bytes)
                 .saturating_add(16);
             if part_tokens.saturating_add(message_tokens) <= maximum
@@ -100,8 +158,7 @@ impl TokenCountCache {
             let mut overhead = payload.clone();
             overhead.conversation_state.history.push(empty_message);
             sanitize_kiro_tool_history(&mut overhead);
-            let overhead_bytes = payload_bytes(&overhead)?;
-            let overhead = self.estimate_kiro_payload(&overhead).await?;
+            let (overhead, overhead_bytes) = tokenizer.summary_size(&overhead).await?;
             // Also leave room for independently encoded fragment boundaries.
             let budget = maximum.saturating_sub(overhead).saturating_sub(32);
             let byte_budget = maximum_bytes
@@ -115,7 +172,7 @@ impl TokenCountCache {
             }
             let mut template = message;
             let content = std::mem::take(history_text_mut(&mut template)?);
-            let fragments = self
+            let fragments = tokenizer
                 .split_summary_text_with_limits(content, budget, byte_budget)
                 .await?;
             if fragments.len() < 2 {
@@ -145,12 +202,8 @@ impl TokenCountCache {
         }
         let count = parts.len();
         let output_budget = payload.max_output_tokens().unwrap_or(1024);
-        for (index, part) in parts.iter_mut().enumerate() {
-            if self.estimate_kiro_payload(part).await? > maximum
-                || payload_bytes(part)? > maximum_bytes
-            {
-                return Err("normalized summary part exceeds its model window".into());
-            }
+        let mut measured = Vec::with_capacity(count);
+        for (index, mut part) in parts.into_iter().enumerate() {
             part.conversation_state.conversation_id = format!(
                 "{}-part-{}",
                 payload.conversation_state.conversation_id,
@@ -159,10 +212,20 @@ impl TokenCountCache {
             if let Some(config) = &mut part.inference_config {
                 config.max_tokens = Some((output_budget / count as u32).max(128));
             }
+            let (input_tokens, bytes) = tokenizer.summary_size(&part).await?;
+            if input_tokens > maximum || bytes > maximum_bytes {
+                return Err("normalized summary part exceeds its model window".into());
+            }
+            measured.push(CompactionSummaryPart {
+                payload: part,
+                input_tokens,
+            });
         }
-        Ok(parts)
+        Ok(measured)
     }
+}
 
+impl TokenCountCache {
     #[cfg(test)]
     async fn split_summary_text(
         &self,
@@ -239,8 +302,8 @@ impl TokenCountCache {
     }
 }
 
-fn payload_bytes(payload: &KiroPayload) -> Result<usize, String> {
-    serde_json::to_vec(&crate::prepare_redacted_kiro_payload(payload, &[]))
+fn payload_bytes(prepared: &KiroPayload) -> Result<usize, String> {
+    serde_json::to_vec(prepared)
         .map(|bytes| bytes.len())
         .map_err(|error| error.to_string())
 }
@@ -259,6 +322,41 @@ fn history_text_mut(message: &mut KiroHistoryMessage) -> Result<&mut String, Str
 mod tests {
     use super::*;
     use crate::{claude_to_kiro, compaction_summary_payload, ClaudeRequest, TranslationOptions};
+
+    #[tokio::test]
+    async fn partition_reuses_measured_source_records_beyond_the_shared_lru() {
+        let cache = TokenCountCache::new(2).unwrap();
+        let history: Vec<_> = (0..24)
+            .map(|index| {
+                serde_json::json!({"userInputMessage": {
+                    "content": format!("Record {index}: {}", "work log ".repeat(100)),
+                    "modelId": "summary", "origin": "CLI"
+                }})
+            })
+            .collect();
+        let payload = serde_json::from_value(serde_json::json!({"conversationState": {
+            "chatTriggerType": "MANUAL", "conversationId": "fixture", "history": history,
+            "currentMessage": {"userInputMessage": {
+                "content": "Summarize.", "modelId": "summary", "origin": "CLI"
+            }}
+        }}))
+        .unwrap();
+        let input = cache.prepare_compaction_summary(&payload);
+        let budget = input.input_tokens().await.unwrap() / 2;
+        let local = input.tokenizer.clone();
+        let misses = local.stats().misses;
+        let parts = input.partition(budget, usize::MAX).await.unwrap();
+        assert!(parts.len() > 1);
+        // Only the new partition instructions require another long-text count.
+        assert!(local.stats().misses <= misses + 1);
+        for part in parts {
+            assert_eq!(
+                part.input_tokens,
+                cache.estimate_kiro_payload(&part.payload).await.unwrap()
+            );
+            assert!(part.input_tokens <= budget);
+        }
+    }
 
     #[tokio::test]
     async fn source_credentials_are_masked_before_small_summary_parts_are_split() {
@@ -289,15 +387,24 @@ mod tests {
             .as_ref()
             .unwrap()
             .content;
-        let parts = cache
-            .partition_compaction_summary_with_limits(payload, 500, 3500)
-            .await
-            .unwrap();
+        let input = cache.prepare_compaction_summary(&payload);
+        assert_eq!(
+            input.input_tokens().await.unwrap(),
+            cache.estimate_kiro_payload(&payload).await.unwrap()
+        );
+        let parts = input.partition(500, 3500).await.unwrap();
         assert!(parts.len() > 1);
         let mut joined = String::new();
         for part in parts {
+            assert_eq!(
+                part.input_tokens,
+                cache.estimate_kiro_payload(&part.payload).await.unwrap()
+            );
+            assert!(part.input_tokens <= 500);
+            let part = part.payload;
             let wire =
                 serde_json::to_string(&crate::prepare_redacted_kiro_payload(&part, &[])).unwrap();
+            assert!(wire.len() <= 3500);
             for fragment in [secret.as_str(), &secret[..64], &secret[64..128]] {
                 assert!(
                     !wire.contains(fragment),

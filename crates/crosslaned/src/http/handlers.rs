@@ -334,6 +334,8 @@ struct CompactionRequest<'a> {
     allowed_models: &'a [String],
     service_id: Option<&'a str>,
     source_payload: &'a KiroPayload,
+    /// Set only when admission just measured this exact source payload.
+    source_input_tokens: Option<usize>,
     decision: &'a CompactionDecision,
     summary_model: &'a str,
     summary_timeout_ms: u64,

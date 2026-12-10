@@ -466,36 +466,33 @@ impl TokenCountCache {
     /// Count many independent segments with one blocking task. Each value is
     /// identical to `count` for that segment, including LRU reuse.
     pub async fn count_many(&self, texts: Vec<String>) -> Result<Vec<usize>, String> {
-        let mut results = vec![None; texts.len()];
+        let mut results = vec![0; texts.len()];
         let mut pending = Vec::new();
         for (index, text) in texts.into_iter().enumerate() {
             match self.cached_count(&text) {
-                Some(count) => results[index] = Some(count),
-                None => pending.push((index, text)),
+                Some(count) => results[index] = count,
+                None => pending.push((index, text, 0)),
             }
         }
         if !pending.is_empty() {
             let tokenizer = std::sync::Arc::clone(&self.tokenizer);
             let computed = tokio::task::spawn_blocking(move || {
-                let mut memo = std::collections::HashMap::<String, usize>::new();
+                let mut memo = std::collections::HashMap::new();
+                for (_, text, count) in &mut pending {
+                    *count = *memo
+                        .entry(text.as_str())
+                        .or_insert_with(|| super::estimated_text_tokens(&tokenizer, text));
+                }
                 pending
-                    .into_iter()
-                    .map(|(index, text)| {
-                        let count = *memo
-                            .entry(text.clone())
-                            .or_insert_with(|| super::estimated_text_tokens(&tokenizer, &text));
-                        (index, text, count)
-                    })
-                    .collect::<Vec<_>>()
             })
             .await
             .map_err(|error| error.to_string())?;
             for (index, text, count) in computed {
                 self.store_count(&text, count);
-                results[index] = Some(count);
+                results[index] = count;
             }
         }
-        Ok(results.into_iter().map(Option::unwrap_or_default).collect())
+        Ok(results)
     }
 }
 

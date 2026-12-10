@@ -10,6 +10,7 @@ use super::{
     COMPACTION_USAGE_PATH, MAX_COMPACTION_BACKGROUND_GRACE, MIN_COMPACTION_BACKGROUND_GRACE,
 };
 use crate::http::usage::produced_output;
+use crosslane_translate::tokenizer::CompactionSummaryPart;
 use tokio_util::codec::Decoder;
 
 /// Local, transactional recovery for a request whose history exceeds either
@@ -223,7 +224,7 @@ async fn generate_compaction_summary(
     allowed_models: &[String],
     service_id: Option<&str>,
     summary_model: &str,
-    payloads: Vec<KiroPayload>,
+    payloads: Vec<CompactionSummaryPart>,
     summary_max_tokens: u32,
     summary_input_limit: usize,
     defer_merge_to_client: bool,
@@ -249,7 +250,8 @@ async fn generate_compaction_summary(
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let task = tokio::spawn(async move {
         let count = payloads.len();
-        let merge_template = payloads.first().cloned();
+        let merge_template =
+            (count > 1 && !defer_merge_to_client).then(|| payloads[0].payload.clone());
         let failed = std::sync::atomic::AtomicBool::new(false);
         let mut summaries = vec![String::new(); count];
         let mut failure = None;
@@ -403,7 +405,10 @@ async fn generate_compaction_summary(
                 &owned_allowed_models,
                 owned_service_id.as_deref(),
                 &owned_summary_model,
-                payload,
+                &CompactionSummaryPart {
+                    payload,
+                    input_tokens,
+                },
                 task_cancel.clone(),
             )
             .await;
@@ -507,7 +512,7 @@ async fn generate_compaction_summary_part(
     allowed_models: &[String],
     service_id: Option<&str>,
     summary_model: &str,
-    payload: KiroPayload,
+    part: CompactionSummaryPart,
     cancel: CancellationToken,
     #[cfg(feature = "crs")] failed: &std::sync::atomic::AtomicBool,
     input_limit: usize,
@@ -522,7 +527,7 @@ async fn generate_compaction_summary_part(
         allowed_models,
         service_id,
         summary_model,
-        payload.clone(),
+        &part,
         cancel.clone(),
     )
     .await;
@@ -555,23 +560,24 @@ async fn generate_compaction_summary_part(
         input_tokens: 0,
         output_tokens: 0,
     });
-    let input_tokens = state
-        .tokenizer
-        .estimate_kiro_payload(&payload)
-        .await
-        .map_err(|message| CompactionSummaryFailure {
-            message,
-            usage: Some(usage),
-        })?;
+    // An accepted attempt can discover new account-scoped redactions. Prepare
+    // a fresh snapshot before sizing its retry.
+    let retry_input = state.tokenizer.prepare_compaction_summary(&part.payload);
+    let input_tokens =
+        retry_input
+            .input_tokens()
+            .await
+            .map_err(|message| CompactionSummaryFailure {
+                message,
+                usage: Some(usage),
+            })?;
     let retry_limit = input_limit / 2;
     if incomplete && input_tokens <= retry_limit {
         return Err(failure);
     }
     let parts = if retry_limit >= 1024 && input_tokens > retry_limit {
-        state
-            .tokenizer
-            .partition_compaction_summary_with_limits(
-                payload,
+        retry_input
+            .partition(
                 retry_limit,
                 state.config.current().context.max_upstream_payload_bytes,
             )
@@ -581,7 +587,10 @@ async fn generate_compaction_summary_part(
                 usage: Some(usage),
             })?
     } else {
-        vec![payload]
+        vec![CompactionSummaryPart {
+            payload: part.payload,
+            input_tokens,
+        }]
     };
     tracing::info!(
         event = "proxy.compaction.summary_part_retry.started",
@@ -625,7 +634,7 @@ async fn generate_compaction_summary_part(
             allowed_models,
             service_id,
             summary_model,
-            part,
+            &part,
             cancel.clone(),
         )
         .await
@@ -763,7 +772,10 @@ async fn consolidate_deferred_summary(
         request.allowed_models,
         request.service_id,
         request.summary_model,
-        vec![payload],
+        vec![CompactionSummaryPart {
+            payload,
+            input_tokens,
+        }],
         plan.summary_max_tokens(),
         input_limit as usize,
         false,
@@ -903,11 +915,22 @@ async fn generate_compaction_summary_inner(
     allowed_models: &[String],
     service_id: Option<&str>,
     summary_model: &str,
-    payload: crosslane_translate::KiroPayload,
+    part: &CompactionSummaryPart,
     cancel: CancellationToken,
 ) -> Result<GeneratedCompactionSummary, CompactionSummaryFailure> {
     let started = Instant::now();
-    let input_tokens = state.tokenizer.estimate_kiro_payload(&payload).await? as u64;
+    let payload = &part.payload;
+    // With credential mappings, remeasure at dispatch so the estimate includes
+    // any values learned from an accepted sibling since partitioning.
+    let input_tokens = if payload
+        .redaction_session
+        .as_ref()
+        .is_some_and(|session| session.is_empty())
+    {
+        part.input_tokens
+    } else {
+        state.tokenizer.estimate_kiro_payload(payload).await?
+    } as u64;
     let max_output_tokens = payload.max_output_tokens().unwrap_or(1);
     let estimate = estimated_credits(
         input_tokens,
@@ -939,7 +962,7 @@ async fn generate_compaction_summary_inner(
             estimate,
             input_tokens,
             true,
-            &payload,
+            payload,
             None,
             true,
             #[cfg(feature = "crs")]
@@ -1387,25 +1410,20 @@ pub(super) async fn compaction_operation_target(
 ) -> Result<u64, ApiError> {
     let mut minimum_payload = source_payload.clone();
     minimum_payload.retain_required_history();
-    super::enforce_payload_budget(
-        state,
-        0,
-        super::serialized_payload_bytes(&minimum_payload, ErrorFormat::Claude)?,
-        0,
-        false,
-        ErrorFormat::Claude,
-    )?;
-    let minimum_tokens = state
-        .tokenizer
-        .estimate_kiro_payload(&minimum_payload)
+    let accounting_error = |error| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error,
+            ErrorFormat::Claude,
+        )
+    };
+    let minimum =
+        super::PreparedPayloadAccounting::new(&minimum_payload).map_err(accounting_error)?;
+    super::enforce_payload_budget(state, 0, minimum.bytes, 0, false, ErrorFormat::Claude)?;
+    let minimum_tokens = minimum
+        .input_tokens(&state.tokenizer)
         .await
-        .map_err(|error| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error,
-                ErrorFormat::Claude,
-            )
-        })? as u64;
+        .map_err(accounting_error)?;
     if minimum_tokens > decision.maximum_tokens {
         return Err(upstream_error(
             ExecuteError::ContextLimit(ContextLimitError {
@@ -1448,16 +1466,29 @@ pub(super) async fn run_compaction(
         allowed_models,
         service_id,
         source_payload,
+        source_input_tokens,
         decision,
         summary_model,
         summary_timeout_ms,
         preserve_recent_turns,
         explicit_client_compaction,
     } = request;
+    let internal_error = |error| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error,
+            ErrorFormat::Claude,
+        )
+    };
     let operation_target = compaction_operation_target(state, source_payload, decision).await?;
+    let original_tokens = match source_input_tokens {
+        Some(tokens) => Ok(tokens),
+        None => state.tokenizer.estimate_kiro_payload(source_payload).await,
+    };
+    let original_tokens = original_tokens.map_err(internal_error)?;
     let plan = state
         .tokenizer
-        .plan_kiro_compaction(
+        .plan_kiro_compaction_from_estimate(
             source_payload,
             operation_target as usize,
             if explicit_client_compaction {
@@ -1465,27 +1496,11 @@ pub(super) async fn run_compaction(
             } else {
                 preserve_recent_turns
             },
+            original_tokens,
         )
-        .await
-        .map_err(|error| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error,
-                ErrorFormat::Claude,
-            )
-        })?;
+        .await;
+    let plan = plan.map_err(internal_error)?;
     let Some(plan) = plan else {
-        let original_tokens = state
-            .tokenizer
-            .estimate_kiro_payload(source_payload)
-            .await
-            .map_err(|error| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    error,
-                    ErrorFormat::Claude,
-                )
-            })?;
         return Ok(CompactionRun {
             payload: source_payload.clone(),
             stats: crosslane_translate::ContextCompactionStats {
@@ -1510,28 +1525,26 @@ pub(super) async fn run_compaction(
     // Real DeepSeek rejected a ~162k estimated input despite advertising 164k.
     let summary_chunk_input_limit = compact_target_from_maximum(summary_context_maximum);
     let summary_payload = compaction_summary_payload(source_payload, &plan, summary_model);
-    let summary_input_tokens = state
-        .tokenizer
-        .estimate_kiro_payload(&summary_payload)
-        .await
-        .map_err(|error| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error,
-                ErrorFormat::Claude,
-            )
-        })? as u64;
     let mut summary_chunk_input_limit = summary_chunk_input_limit;
     let mut previous_usage = CompactionIterationUsage {
         input_tokens: 0,
         output_tokens: 0,
     };
     let mut attempts = 0u8;
+    let mut summary_input_tokens;
     let mut generated = loop {
-        let summary_parts = state.tokenizer.partition_compaction_summary_with_limits(
-            summary_payload.clone(), summary_chunk_input_limit as usize,
-            state.config.current().context.max_upstream_payload_bytes,
-        ).await.map_err(|reason| {
+        // After an upstream rejection the request-local credential map may
+        // have grown. Mask the complete original again before repartitioning.
+        let summary_input = state.tokenizer.prepare_compaction_summary(&summary_payload);
+        let input_tokens = summary_input.input_tokens().await;
+        summary_input_tokens = input_tokens.map_err(internal_error)? as u64;
+        let summary_parts = summary_input
+            .partition(
+                summary_chunk_input_limit as usize,
+                state.config.current().context.max_upstream_payload_bytes,
+            )
+            .await;
+        let summary_parts = summary_parts.map_err(|reason| {
             tracing::warn!(trace_id, summary_model, summary_input_tokens, summary_context_maximum,
                 reason = %sanitize_error_message(&reason),
                 "complete summary input cannot fit its bounds; original context preserved");
