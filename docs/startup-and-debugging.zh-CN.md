@@ -90,7 +90,7 @@ crosslane help account --all
 | `apikey` | 客户端访问凭据、来源/模型权限、限额与用量 |
 | `models` / `model-map` | 模型目录与全局禁用 / 客户端模型名映射规则 |
 | `admin` | 管理令牌与 Kiro 企业 AWS 凭证、用户和订阅 |
-| `tasks` / `alert` | 周期任务 / 共享通知目标及当前 Kiro 告警事件 |
+| `tasks` / `alert` | 周期任务 / 共享通知目标、账号模型及 Kiro 额度和 Token 告警 |
 
 需要子命令的命令组在省略子命令时显示帮助。对这些命令组使用 `--json` 时必须指定操作。
 `account overage` 和 `logs admin` 默认执行 `show`。`tasks list` 标明可手工运行的任务，
@@ -99,10 +99,17 @@ crosslane help account --all
 查询中的 `--provider` 选择实例，创建/编辑 service、apikey、model-map 时则设置或替换
 来源权限。权限编辑必须显式传参，`CROSSLANE_PROVIDER` 不会覆盖已有资源的权限。
 全局命令和直接通过 ID/名称定位的资源命令不接受来源筛选，也不受这个环境默认值影响；
-模型全局禁用/启用兼容 `--provider all` 标记。告警目标通过名称定位，当前账号事件来自 Kiro。
+模型全局禁用/启用兼容 `--provider all` 标记。告警目标通过名称定位。Kiro 和 Copilot 都支持账号模型告警。
 空编辑和互斥的设置/清除参数会在连接 daemon 前报错，并给出对应帮助入口。
 
 ## 账号
+
+`crosslane account list` 在明细后显示筛选结果的总数、各驱动类型和实例的账号数。
+Kiro 按标准化套餐类型统计。例如，标题为 Kiro Pro+ 和 ProPlus 的同类账号合并为一项，
+JSON 的 `by_plan` 中对应 `pro_plus`。Copilot 在缺少套餐时采用 SKU。Kiro 还会按认证方式统计
+（`idc`、`social` 和 `api_key`）。缺少套餐信息的账号计入“未知”。
+可结合 `--tag`、`--enabled-only`、`--status` 或 `--provider` 筛选。
+`crosslane --json account list` 保留 `accounts` 明细，统计见 `summary`。
 
 ### Kiro
 
@@ -295,11 +302,21 @@ crosslane help apikey edit
 
 ```bash
 crosslane models list
+crosslane model list accounts
+crosslane model list accounts --provider kiro --refresh
 crosslane model disable MODEL_ID
 crosslane model enable MODEL_ID
 crosslane pool --model MODEL_ID --explain
 crosslane account overage show
 ```
+
+`model list accounts` 按账号查看模型缓存。可用 `--provider` 选择实例，或用
+`--provider-kind` 选择驱动类型。加 `--refresh` 立即刷新所选来源的启用账号。
+全局禁用的模型会隐藏。模型 ID 去重、排序后完全相同的账号共用一份列表，
+每组保留实例、账号 ID、名称和状态。静态目录、静态兜底和旧缓存有单独标记。
+`--json` 输出的 `groups[].models` 为 `null` 表示目录未知，`[]` 表示没有可列出的模型。
+上游明确返回空列表后，Kiro 的实例列表和账号列表都会清空相应模型。Copilot 仅根据目录刷新结果和
+缓存时间判断目录是否过期。此命令不发起推理请求，账号是否可调度还受额度、健康状态等因素影响。
 
 模型 ID 从列表中选取。禁用模型后，新请求将无法使用。
 业务接口 `GET /v1/models` 和 `GET /models` 返回当前 service 有效账号池内启用账号
@@ -322,6 +339,45 @@ Kiro overage 默认关闭。
 要将每个账号的超额额度上限设为 500 credits，可运行
 `crosslane account overage enable --max-credits 500`；关闭时运行
 `crosslane account overage disable`。上游限制和已在处理中的请求仍可能影响最终用量。
+
+## 账号模型不可用告警
+
+运行 `crosslane config edit webhook`，向已有目标的 `events` 数组追加
+`"account-model-unavailable"`。例如，下面的目标同时订阅 Token 刷新失败和模型不可用。
+
+```toml
+events = ["token-refresh-failed", "account-model-unavailable"]
+```
+
+`crosslane alert edit NAME --event ...` 会整体替换事件列表。使用该方式时需带上原有订阅。
+保存后可用 `crosslane model list accounts --refresh` 立即更新目录，用 `crosslane alert logs` 查看投递结果。
+
+- 以每个实例、账号首次成功获取的上游目录为基准。之后有模型 ID 消失时，告警列出消失的 ID 和变更前后数量。即使总数不变也会告警。单纯新增模型、发现失败、静态兜底和本地禁用不会触发目录告警。
+- 请求时上游明确返回模型不存在或不可用等错误，也会触发告警。即使 Copilot 自动切换后请求成功，仍会报告原账号的模型故障。按实例、账号和模型去重。模型重新出现在目录中或同一模型请求成功后，再次不可用可重新告警。
+- 目录基准和各目标待发的模型告警一同保存在数据目录的 `model-alerts.json`。队列满时稍后重试，投递失败时约 60 秒后重试。正常关闭时等待投递，重启后补发仍订阅该事件的目标未确认的消息。若机器人已收到消息但进程在记录确认前退出，可能收到重复消息。
+- 启用订阅时，后台任务 `model_cache_refresh` 在每轮完成后等待默认最多 5 分钟，已有更短的刷新周期仍生效。可在 `[notify]` 设置 `model_check_interval_ms`，最小值为 `60000`。Kiro API key 或关闭动态发现时没有定期上游目录比对，仍可通过实际请求发现模型错误。
+
+## 飞书机器人告警
+
+运行 `crosslane config edit webhook`。仅使用 Webhook 时，按下面的示例配置一个目标，
+将 `url` 换成机器人的实际地址。若机器人开启了签名校验，取消最后一行的注释并填入
+安全设置中的签名密钥。配置重载后生效。
+
+```toml
+[[webhook]]
+name = "feishu-ops"
+kind = "feishu"
+url = "https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_ME"
+events = ["account-model-unavailable"]
+# feishu_sign = "REPLACE_WITH_BOT_SECRET"
+```
+
+不配置 `feishu_sign` 时，消息不带 `timestamp` 和 `sign`。也可用 `alert add` 或
+`alert edit` 的 `--feishu-sign` 设置密钥，用
+`crosslane alert edit feishu-ops --clear-feishu-sign` 恢复为仅 Webhook。
+
+运行 `crosslane alert test feishu-ops` 后，查看群消息和 `crosslane alert logs`。
+两种方式都检查飞书返回的业务码。即使 HTTP 状态为 200，飞书返回 `19021` 等错误码时仍记录为失败。
 
 ## 日志与排障
 

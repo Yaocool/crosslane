@@ -98,7 +98,7 @@ specific action, use its path with `help`, such as `crosslane help service edit`
 | `apikey` | Client credentials, provider/model permissions, limits, and usage |
 | `models` / `model-map` | Model discovery and global disabling / client model mapping rules |
 | `admin` | Admin tokens and Kiro enterprise AWS credentials, users, and subscriptions |
-| `tasks` / `alert` | Scheduled tasks / shared notification targets and current Kiro events |
+| `tasks` / `alert` | Scheduled tasks / shared notification targets, model alerts, and Kiro quota and token alerts |
 
 Command groups that require an action display help when invoked on their own.
 Scripts using `--json` must select an action in those groups. `account overage`
@@ -111,11 +111,19 @@ key, or mapping uses it to set or replace provider permissions. Permission edits
 require an explicit option; `CROSSLANE_PROVIDER` never replaces existing permissions.
 Global commands and resources addressed directly by ID/name reject provider filtering
 and ignore that environment default. Global model disabling/enabling accepts the
-compatibility marker `--provider all`. Alert targets are addressed by name; current
-account events come from Kiro. Empty edits and conflicting set/clear options fail
+compatibility marker `--provider all`. Alert targets are addressed by name. Both Kiro and
+Copilot support account model alerts. Empty edits and conflicting set/clear options fail
 before connecting to the daemon, with a link to the relevant command help.
 
 ## Accounts
+
+`crosslane account list` adds counts for the filtered accounts by driver kind,
+provider instance, and plan. Copilot uses the SKU when the plan is missing.
+Kiro groups plans by normalized subscription kind. Both Kiro Pro+ and ProPlus
+count toward `pro_plus` in the JSON `by_plan` field. Kiro also reports authentication methods (`idc`, `social`, and `api_key`).
+Missing plans count as unknown. Use `--tag`, `--enabled-only`, `--status`, or
+`--provider` to limit the results. `crosslane --json account list` keeps the
+`accounts` array and adds a `summary` object.
 
 ### Kiro
 
@@ -347,11 +355,25 @@ crosslane help apikey edit
 
 ```bash
 crosslane models list
+crosslane model list accounts
+crosslane model list accounts --provider kiro --refresh
 crosslane model disable MODEL_ID
 crosslane model enable MODEL_ID
 crosslane pool --model MODEL_ID --explain
 crosslane account overage show
 ```
+
+Use `model list accounts` for the cached catalogs. Filter by instance with
+`--provider` or by driver with `--provider-kind`. Add `--refresh` to refresh
+enabled accounts in the selected scope. The command hides globally disabled
+models and groups accounts with identical sets of unique model IDs, regardless
+of order. Each group lists the instances, account IDs, names, and health.
+Static catalogs, fallback lists, and stale caches are labeled. In `--json`,
+`groups[].models` is `null` for an unknown catalog and `[]` for an empty list.
+An explicitly empty upstream catalog clears the corresponding Kiro model list.
+Copilot marks caches as stale using catalog refresh results and age, independently
+of generation requests. Listing models does not run inference. Scheduling also
+depends on health and quota.
 
 Use an ID from the model list. Disabled models are unavailable to new requests.
 The business endpoints `GET /v1/models` and `GET /models` return the union of
@@ -381,6 +403,63 @@ Kiro overage is disabled by default. To set a maximum of 500 overage credits
 per account, run `crosslane account overage enable --max-credits 500`; use
 `crosslane account overage disable` to turn it off. Upstream limits and requests
 already in progress can still affect final usage.
+
+## Account model availability alerts
+
+Run `crosslane config edit webhook` and append `"account-model-unavailable"`
+to the target's `events` array. This example keeps token refresh alerts enabled.
+
+```toml
+events = ["token-refresh-failed", "account-model-unavailable"]
+```
+
+`crosslane alert edit NAME --event ...` replaces the entire subscription list.
+Include every event you want to keep. Run `crosslane model list accounts --refresh`
+to update catalogs immediately and `crosslane alert logs` to check delivery.
+
+- The first successful upstream catalog establishes a baseline for each account
+  in each instance. Alerts include removed IDs and the old and new counts, even
+  when a replacement leaves the total unchanged. Additions alone, failed
+  discovery, static fallback, and local disabling do not trigger catalog alerts.
+- Explicit upstream model failures during requests can also trigger alerts.
+  A successful Copilot retry on another account still reports the original
+  account's model error. Each instance, account, and model combination alerts
+  once until the ID returns to the catalog or a request for the same model succeeds.
+- Crosslane saves catalog baselines and pending model alerts per destination in
+  `model-alerts.json` under the data directory. It retries full queues shortly
+  and failed deliveries after about 60 seconds. Graceful shutdown waits for
+  delivery. On restart, unconfirmed messages are retried for destinations still
+  subscribed. If the bot received a message just before a crash, it may receive
+  it again.
+- With an active subscription, `model_cache_refresh` waits at most five minutes
+  between rounds by default. Shorter refresh intervals still apply. Set
+  `model_check_interval_ms` in `[notify]` to adjust the interval (minimum
+  `60000`). Kiro API keys and configurations with Kiro dynamic discovery off
+  rely on actual request errors for detection.
+
+## Feishu bot alerts
+
+Run `crosslane config edit webhook` and replace the example URL with the bot's
+webhook URL. For a bot with signature verification enabled, uncomment the last
+line and enter the signing secret from the bot's security settings. Changes
+take effect on reload.
+
+```toml
+[[webhook]]
+name = "feishu-ops"
+kind = "feishu"
+url = "https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_ME"
+events = ["account-model-unavailable"]
+# feishu_sign = "REPLACE_WITH_BOT_SECRET"
+```
+
+Omitting `feishu_sign` sends the message without `timestamp` or `sign`.
+The `alert add` and `alert edit` commands also accept `--feishu-sign`. To switch
+back to a plain webhook, use `crosslane alert edit feishu-ops --clear-feishu-sign`.
+
+Run `crosslane alert test feishu-ops` and check `crosslane alert logs` and the
+group for delivery. Both modes check the Feishu response code. A rejection
+such as `19021` is recorded as a failure even with HTTP 200.
 
 ## Logs and troubleshooting
 
