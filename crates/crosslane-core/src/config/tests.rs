@@ -675,6 +675,7 @@ fn fully_populated_config() -> Config {
         enabled: true,
         events: vec!["account-credit-protected".into(), "low-credit".into()],
         dingtalk_sign: Some("secret".into()),
+        feishu_sign: Some("feishu-fixture".into()),
         telegram_chat_id: Some("123".into()),
         custom_template: Some("template".into()),
     });

@@ -20,6 +20,7 @@ pub async fn run_alert(client: &mut AdminClient, command: AlertCommand, json: bo
             events,
             disabled,
             dingtalk_sign,
+            feishu_sign,
             telegram_chat_id,
             custom_template,
         } => {
@@ -34,6 +35,7 @@ pub async fn run_alert(client: &mut AdminClient, command: AlertCommand, json: bo
                 table.insert("enabled".into(), toml::Value::Boolean(!disabled));
                 table.insert("events".into(), alert_event_array_value(&events));
                 insert_optional_string(&mut table, "dingtalk_sign", dingtalk_sign.as_deref());
+                insert_optional_string(&mut table, "feishu_sign", feishu_sign.as_deref());
                 insert_optional_string(&mut table, "telegram_chat_id", telegram_chat_id.as_deref());
                 insert_optional_string(&mut table, "custom_template", custom_template.as_deref());
                 array.push(toml::Value::Table(table));
@@ -59,6 +61,8 @@ pub async fn run_alert(client: &mut AdminClient, command: AlertCommand, json: bo
             disable,
             dingtalk_sign,
             clear_dingtalk_sign,
+            feishu_sign,
+            clear_feishu_sign,
             telegram_chat_id,
             clear_telegram_chat_id,
             custom_template,
@@ -73,6 +77,8 @@ pub async fn run_alert(client: &mut AdminClient, command: AlertCommand, json: bo
                 && !disable
                 && dingtalk_sign.is_none()
                 && !clear_dingtalk_sign
+                && feishu_sign.is_none()
+                && !clear_feishu_sign
                 && telegram_chat_id.is_none()
                 && !clear_telegram_chat_id
                 && custom_template.is_none()
@@ -93,6 +99,12 @@ pub async fn run_alert(client: &mut AdminClient, command: AlertCommand, json: bo
                     "dingtalk_sign",
                     dingtalk_sign.as_deref(),
                     clear_dingtalk_sign,
+                );
+                replace_or_clear_optional_string(
+                    table,
+                    "feishu_sign",
+                    feishu_sign.as_deref(),
+                    clear_feishu_sign,
                 );
                 replace_or_clear_optional_string(
                     table,
@@ -258,7 +270,7 @@ fn alert_platform_catalog() -> [AlertPlatformInfo; 6] {
         AlertPlatformInfo {
             platform: AlertPlatform::Feishu.as_str(),
             description: "飞书群机器人",
-            platform_options: "无",
+            platform_options: "--feishu-sign（机器人启用签名校验时使用）",
         },
         AlertPlatformInfo {
             platform: AlertPlatform::Telegram.as_str(),

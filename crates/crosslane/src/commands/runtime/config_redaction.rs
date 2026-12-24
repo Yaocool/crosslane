@@ -51,7 +51,7 @@ fn sensitive_key(key: &str, parent: Option<&str>) -> bool {
         || key == "token"
         || key == "authorization"
         || key == "cookie"
-        || key == "dingtalk_sign"
+        || matches!(key.as_str(), "dingtalk_sign" | "feishu_sign")
         || key == "webhook_url"
         || key.ends_with("_token")
         || key.ends_with("_api_key")
@@ -144,6 +144,7 @@ key = "sk-secret"
 [[webhook]]
 url = "https://example.test/hook?access_token=url-secret"
 dingtalk_sign = "sign-secret"
+feishu_sign = "feishu-raw-sign"
 [[provider]]
 id = "copilot"
 [provider.settings]
@@ -157,7 +158,7 @@ personal_access = "unknown-secret"
             effective_json: serde_json::json!({
                 "admin":{"rest":{"enabled":true,"token_sha256":"admin-write-digest","read_token_sha256":"admin-read-digest","tokens":[{"id":"adm_0123456789abcdef","name":"ops","token_sha256":"admin-named-digest"}]}},
                 "api_key":[{"id":"ak_public","key":"sk-secret"}],
-                "webhook":[{"url":"https://example.test/hook?access_token=url-secret"}],
+                "webhook":[{"url":"https://example.test/hook?access_token=url-secret","feishu_sign":"feishu-effective-sign"}],
                 "provider":[{"settings":{"client_id":"public-client-id","client_secret":"oauth-secret","personal_access":"unknown-secret"}}]
             }),
         };
@@ -168,6 +169,8 @@ personal_access = "unknown-secret"
             "sk-secret",
             "url-secret",
             "sign-secret",
+            "feishu-raw-sign",
+            "feishu-effective-sign",
             "oauth-secret",
             "unknown-secret",
             "admin-write-digest",

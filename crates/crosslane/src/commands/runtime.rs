@@ -475,6 +475,9 @@ pub enum AlertCommand {
         /// 钉钉机器人加签密钥；仅启用加签时需要。
         #[arg(long)]
         dingtalk_sign: Option<String>,
+        /// 飞书自定义机器人签名密钥，在机器人开启签名校验时使用。
+        #[arg(long)]
+        feishu_sign: Option<String>,
         /// Telegram 目标的 chat ID；platform=telegram 时必填。
         #[arg(long)]
         telegram_chat_id: Option<String>,
@@ -525,6 +528,12 @@ pub enum AlertCommand {
         /// 删除钉钉机器人加签密钥。
         #[arg(long)]
         clear_dingtalk_sign: bool,
+        /// 设置飞书自定义机器人签名密钥。
+        #[arg(long, conflicts_with = "clear_feishu_sign")]
+        feishu_sign: Option<String>,
+        /// 删除飞书自定义机器人签名密钥。
+        #[arg(long)]
+        clear_feishu_sign: bool,
         /// 设置 Telegram chat ID。
         #[arg(long, conflicts_with = "clear_telegram_chat_id")]
         telegram_chat_id: Option<String>,

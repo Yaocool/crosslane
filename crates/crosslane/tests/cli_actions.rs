@@ -2209,6 +2209,68 @@ async fn diagnose_all_honors_human_output_mode() {
 }
 
 #[tokio::test]
+async fn alert_feishu_sign_can_be_added_rotated_and_cleared() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let config_file = workspace.path().join("config.toml");
+    fs::write(&config_file, "").expect("write initial config");
+    let responses = vec![
+        json!({
+            "config_file": config_file,
+            "accounts_file": workspace.path().join("accounts.json"),
+            "daily_file": workspace.path().join("daily.json"),
+            "stats_file": workspace.path().join("stats.json"),
+            "admin_socket": workspace.path().join("admin.sock")
+        }),
+        json!({"applied": true, "needs_restart": []}),
+    ];
+    let cases: [(&[&str], Option<&str>); 3] = [
+        (
+            &[
+                "alert",
+                "add",
+                "--name",
+                "feishu-ops",
+                "--platform",
+                "feishu",
+                "--webhook-url",
+                "https://example.com/hook",
+                "--event",
+                "token-refresh-failed",
+                "--feishu-sign",
+                "fixture-feishu-initial",
+            ],
+            Some("fixture-feishu-initial"),
+        ),
+        (
+            &[
+                "alert",
+                "edit",
+                "feishu-ops",
+                "--feishu-sign",
+                "fixture-feishu-rotated",
+            ],
+            Some("fixture-feishu-rotated"),
+        ),
+        (
+            &["alert", "edit", "feishu-ops", "--clear-feishu-sign"],
+            None,
+        ),
+    ];
+
+    for (args, expected) in cases {
+        let (output, requests) = run_in_workspace(workspace.path(), args, responses.clone()).await;
+        fs::remove_file(workspace.path().join("admin.sock")).expect("remove mock admin socket");
+        assert_success(&output);
+        assert_eq!(requests[1].method, method::CONFIG_RELOAD);
+        let config: crosslane_core::config::Config =
+            toml::from_str(&fs::read_to_string(&config_file).unwrap()).unwrap();
+        assert_eq!(config.webhook[0].feishu_sign.as_deref(), expected);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture-feishu-"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture-feishu-"));
+    }
+}
+
+#[tokio::test]
 async fn config_mutation_commands_honor_json_output() {
     let alert_workspace = tempfile::tempdir().expect("tempdir");
     let alert_config = alert_workspace.path().join("config.toml");

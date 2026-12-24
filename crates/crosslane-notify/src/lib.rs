@@ -727,7 +727,7 @@ async fn send(
             // delivery could be confirmed. Timeouts are intentionally not
             // retried: the robot may already have accepted the request.
             retryable_before_delivery: error.is_connect() && !error.is_timeout(),
-            message: error.to_string(),
+            message: error.without_url().to_string(),
         })?;
     let status = response.status();
     if !status.is_success() {
@@ -753,6 +753,25 @@ async fn send(
                     .unwrap_or_else(|| "missing".into())
             )));
         }
+    } else if target.kind == "feishu" {
+        #[derive(Deserialize)]
+        struct FeishuResponse {
+            code: Option<i64>,
+            #[serde(rename = "StatusCode")]
+            status_code: Option<i64>,
+        }
+
+        let result: FeishuResponse = response
+            .json()
+            .await
+            .map_err(|_| DeliveryError::permanent("invalid Feishu response"))?;
+        let code = result
+            .code
+            .or(result.status_code)
+            .ok_or_else(|| DeliveryError::permanent("missing Feishu response code"))?;
+        if code != 0 {
+            return Err(DeliveryError::permanent(format!("Feishu code {code}")));
+        }
     }
     Ok(())
 }
@@ -775,16 +794,21 @@ fn payload(target: &WebhookConfig, event: &WebhookEvent) -> Result<(String, Valu
             target.url.clone(),
             json!({"msgtype":"markdown","markdown":{"content":markdown}}),
         )),
-        "feishu" => Ok((
-            target.url.clone(),
-            json!({
+        "feishu" => {
+            let mut body = json!({
                 "msg_type":"interactive",
                 "card":{
                     "header":{"title":{"tag":"plain_text","content":event.title}},
                     "elements":[{"tag":"markdown","content":event.message}]
                 }
-            }),
-        )),
+            });
+            if let Some(secret) = &target.feishu_sign {
+                let timestamp = now_secs().to_string();
+                body["sign"] = Value::String(feishu_signature(&timestamp, secret)?);
+                body["timestamp"] = Value::String(timestamp);
+            }
+            Ok((target.url.clone(), body))
+        }
         "telegram" => Ok((
             target.url.clone(),
             json!({"chat_id":target.telegram_chat_id,"text":markdown,"parse_mode":"Markdown"}),
@@ -836,6 +860,13 @@ fn signed_dingtalk_url(url: &str, secret: &str) -> Result<String, String> {
     ))
 }
 
+fn feishu_signature(timestamp: &str, secret: &str) -> Result<String, String> {
+    // Feishu signs an empty message with the timestamp and secret as the HMAC key.
+    let key = format!("{timestamp}\n{secret}");
+    let mac = HmacSha256::new_from_slice(key.as_bytes()).map_err(|error| error.to_string())?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes()))
+}
+
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -868,6 +899,7 @@ mod tests {
             enabled: true,
             events: events.iter().map(|event| (*event).into()).collect(),
             dingtalk_sign: None,
+            feishu_sign: None,
             telegram_chat_id: Some("1".into()),
             custom_template: None,
         }
@@ -1071,10 +1103,36 @@ mod tests {
         let (_, feishu) = payload(&target("feishu", &[]), &event).expect("feishu");
         assert_eq!(feishu["msg_type"], "interactive");
         assert_eq!(feishu["card"]["elements"][0]["tag"], "markdown");
+        assert!(feishu.get("timestamp").is_none());
+        assert!(feishu.get("sign").is_none());
 
         let (_, custom) = payload(&target("custom", &[]), &event).expect("custom");
         assert_eq!(custom["event"], "token-refresh-failed");
         assert_eq!(custom["message"], "- **账号：** `user@example.com`");
+    }
+
+    #[test]
+    fn feishu_signs_the_card_with_a_fresh_seconds_timestamp() {
+        assert_eq!(
+            feishu_signature("1599360473", "demo").unwrap(),
+            "l1N0gAcBjdwBvGm1xMjOF0XSyaLRpR7tuO5dHfhAYc8="
+        );
+
+        let mut target = target("feishu", &[]);
+        target.feishu_sign = Some("fixture".into());
+        let mut event = WebhookEvent::new(WebhookEventKind::Test, "title", "body");
+        event.timestamp = 1_599_360_473;
+
+        let before = now_secs();
+        let (url, body) = payload(&target, &event).unwrap();
+        let timestamp = body["timestamp"].as_str().unwrap();
+        assert!((before..=now_secs()).contains(&timestamp.parse::<i64>().unwrap()));
+        assert_eq!(url, target.url);
+        assert_eq!(body["msg_type"], "interactive");
+        assert_eq!(
+            body["sign"],
+            feishu_signature(timestamp, "fixture").unwrap()
+        );
     }
 
     #[test]

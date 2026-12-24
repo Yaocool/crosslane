@@ -2363,6 +2363,64 @@ async fn provider_account_list_accepts_null_enabled_filter_from_existing_clients
 }
 
 #[tokio::test]
+async fn signed_feishu_alert_reports_a_rejected_signature() {
+    use wiremock::matchers::{method as http_method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let mock = MockServer::start().await;
+    Mock::given(http_method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 19021,
+            "msg": "sign match fail"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let (_directory, state) = state_with(vec![]).await;
+    tokio::fs::write(
+        &state.paths.config_file,
+        format!(
+            r#"
+[[webhook]]
+name = "feishu"
+kind = "feishu"
+url = "{}/hook"
+feishu_sign = "fixture-signing-secret"
+"#,
+            mock.uri()
+        ),
+    )
+    .await
+    .unwrap();
+    let reload = handle_config_reload(&state, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(reload["applied"], true, "{reload}");
+    let queued = handle_webhook_test(&state, serde_json::json!({"name":"feishu"})).unwrap();
+    assert_eq!(queued["queued"], 1);
+
+    let log = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(log) = state.notifier().logs(1).pop() {
+                break log;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("test delivery log");
+    assert!(!log.success);
+    assert_eq!(log.error.as_deref(), Some("Feishu code 19021"));
+
+    let requests = mock.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(body["msg_type"], "interactive");
+    assert!(body["timestamp"].is_string());
+    assert!(body["sign"].is_string());
+}
+
+#[tokio::test]
 async fn administrative_lists_use_stable_name_order() {
     let (_directory, state) = state_with(vec![]).await;
     let mut config = Config::default();
@@ -2374,6 +2432,7 @@ async fn administrative_lists_use_stable_name_order() {
             enabled: true,
             events: vec![],
             dingtalk_sign: None,
+            feishu_sign: None,
             telegram_chat_id: None,
             custom_template: None,
         })

@@ -1156,6 +1156,9 @@ pub struct WebhookConfig {
     /// 钉钉签名密钥。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dingtalk_sign: Option<String>,
+    /// 飞书自定义机器人签名密钥。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu_sign: Option<String>,
     /// Telegram chat ID。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telegram_chat_id: Option<String>,
@@ -2319,6 +2322,17 @@ impl Config {
                     "is required for enabled Telegram targets",
                 );
             }
+            if target.kind == "feishu"
+                && target
+                    .feishu_sign
+                    .as_deref()
+                    .is_some_and(|secret| secret.trim().is_empty())
+            {
+                return invalid_config(
+                    format!("webhook.{index}.feishu_sign"),
+                    "must be non-empty when configured",
+                );
+            }
         }
         Ok(())
     }
@@ -2939,6 +2953,8 @@ login_timeout_secs = 120
 # events = ["account-credit-protected", "account-quota-exhausted", "service-quota-exhausted", "token-refresh-failed"]
 # 钉钉加签密钥；仅 kind="dingtalk" 且机器人开启加签时需要。
 # dingtalk_sign = "SEC-replace-me"
+# 飞书签名密钥，仅 kind="feishu" 且自定义机器人开启签名校验时需要。
+# feishu_sign = "replace-with-bot-signing-secret"
 # Telegram chat ID；kind="telegram" 且目标启用时必填。
 # telegram_chat_id = "123456789"
 # custom JSON/文本模板；支持 {{event}}、{{title}}、{{message}} 占位符。
