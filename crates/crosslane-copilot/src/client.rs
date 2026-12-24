@@ -382,6 +382,15 @@ struct ModelCache {
 struct AccountModelCache {
     models: Vec<ProviderModel>,
     updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_refresh_error: Option<ProviderErrorKind>,
+}
+
+pub struct AccountCatalog {
+    pub ids: Vec<String>,
+    pub stale: bool,
+    pub updated_at: i64,
+    pub last_refresh_error: Option<ProviderErrorKind>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -434,6 +443,14 @@ pub struct PreparedTokenImport {
     account: CopilotAccount,
     exchanged: CachedApiToken,
     models: Vec<ProviderModel>,
+}
+
+fn generation_models(models: &[ProviderModel]) -> BTreeSet<String> {
+    models
+        .iter()
+        .filter(|model| !model.protocols.is_empty() && !is_embedding_model(model))
+        .map(|model| model.id.clone())
+        .collect()
 }
 
 /// One configured Copilot provider instance with isolated accounts and token cache.
@@ -518,6 +535,36 @@ impl CopilotProvider {
     pub fn with_model_policy(mut self, policy: Arc<crosslane_provider::ModelPolicy>) -> Self {
         self.model_policy = policy;
         self
+    }
+
+    /// Use the same protocols and staleness bound as generation scheduling.
+    pub async fn account_catalogs(&self) -> BTreeMap<String, AccountCatalog> {
+        let now = now_secs();
+        self.model_cache
+            .read()
+            .await
+            .accounts
+            .iter()
+            .filter(|(_, entry)| {
+                cache_entry_is_usable(entry, now, self.settings.model_max_stale_secs)
+            })
+            .map(|(id, entry)| {
+                (
+                    id.clone(),
+                    AccountCatalog {
+                        ids: generation_models(&entry.models).into_iter().collect(),
+                        stale: entry.last_refresh_error.is_some()
+                            || !cache_entry_is_usable(
+                                entry,
+                                now,
+                                self.settings.model_cache_ttl_secs,
+                            ),
+                        updated_at: entry.updated_at,
+                        last_refresh_error: entry.last_refresh_error,
+                    },
+                )
+            })
+            .collect()
     }
 
     /// Trusted OAuth origin for browser-side credential entry.
@@ -893,6 +940,7 @@ impl CopilotProvider {
                 AccountModelCache {
                     models,
                     updated_at: now,
+                    last_refresh_error: None,
                 },
             );
             cache.clone()
@@ -1069,8 +1117,32 @@ impl CopilotProvider {
             .await
             .ok_or_else(|| not_found_account(id_or_login))?;
         self.token_cache.write().await.remove(&account.id);
-        let token = self.api_token(&account).await?;
-        let models = self.fetch_models_with_token(&token, None).await?;
+        let discovery = async {
+            let token = self.api_token(&account).await?;
+            let models = self.fetch_models_with_token(&token, None).await?;
+            Ok::<_, ProviderError>((token, models))
+        }
+        .await;
+        let (token, models) = match discovery {
+            Ok(result) => result,
+            Err(error) => {
+                let _mutation = self.mutation.lock().await;
+                let snapshot = {
+                    let mut cache = self.model_cache.write().await;
+                    let Some(entry) = cache.accounts.get_mut(&account.id) else {
+                        return Err(error);
+                    };
+                    entry.last_refresh_error = Some(error.kind);
+                    cache.clone()
+                };
+                if let Err(save_error) =
+                    save_model_cache(&self.model_cache_path, &self.id, &snapshot).await
+                {
+                    tracing::warn!(%save_error, "failed to persist model refresh status");
+                }
+                return Err(error);
+            }
+        };
         let ids = models
             .iter()
             .map(|model| model.id.clone())
@@ -1099,6 +1171,7 @@ impl CopilotProvider {
                 AccountModelCache {
                     models,
                     updated_at: now,
+                    last_refresh_error: None,
                 },
             );
             cache.clone()
@@ -2214,7 +2287,7 @@ impl CopilotProvider {
         }
 
         let mut discovered = BTreeMap::<String, (String, Vec<ProviderModel>)>::new();
-        let mut errors = BTreeMap::<String, String>::new();
+        let mut errors = BTreeMap::<String, ProviderError>::new();
         let mut refreshes = stream::iter(accounts.into_iter().map(|account| async move {
             let result = match self.api_token(&account).await {
                 Ok(token) => match self
@@ -2235,7 +2308,7 @@ impl CopilotProvider {
                     discovered.insert(account_id, snapshot);
                 }
                 Err(error) => {
-                    errors.insert(account_id, error.to_string());
+                    errors.insert(account_id, error);
                 }
             }
         }
@@ -2266,8 +2339,14 @@ impl CopilotProvider {
                 AccountModelCache {
                     models: models.clone(),
                     updated_at: now,
+                    last_refresh_error: None,
                 },
             );
+        }
+        for (account_id, error) in &errors {
+            if let Some(entry) = cache_snapshot.accounts.get_mut(account_id) {
+                entry.last_refresh_error = Some(error.kind);
+            }
         }
         // A service refresh preserves usable snapshots belonging to other
         // services, while still pruning removed, disabled, or expired accounts.
@@ -2291,7 +2370,7 @@ impl CopilotProvider {
                 account.last_error = None;
                 account.updated_at = Some(now);
             } else if let Some(error) = errors.get(&account.id) {
-                account.last_error = Some(error.clone());
+                account.last_error = Some(error.to_string());
                 account.updated_at = Some(now);
             }
         }
@@ -2875,6 +2954,11 @@ fn parse_models(
     value: &Value,
     _account_id: Option<&str>,
 ) -> Result<Vec<ProviderModel>, ProviderError> {
+    if value.get("error").is_some_and(|error| !error.is_null()) {
+        return Err(internal_error(
+            "Copilot model discovery returned an error envelope",
+        ));
+    }
     let items = value
         .get("data")
         .and_then(Value::as_array)
@@ -2883,9 +2967,11 @@ fn parse_models(
         .ok_or_else(|| internal_error("Copilot model response does not contain an array"))?;
     let mut models = Vec::new();
     for item in items {
-        let Some(id) = item.get("id").and_then(Value::as_str) else {
-            continue;
-        };
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| internal_error("Copilot model response contains a missing model ID"))?;
         let display_name = item
             .get("name")
             .or_else(|| item.get("display_name"))
@@ -4106,6 +4192,7 @@ mod tests {
         let entry = AccountModelCache {
             models: Vec::new(),
             updated_at: 100,
+            last_refresh_error: None,
         };
         assert!(cache_entry_is_usable(&entry, 129, 30));
         assert!(!cache_entry_is_usable(&entry, 130, 30));
