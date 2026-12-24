@@ -489,6 +489,60 @@ mod tests {
         (directory, state)
     }
 
+    #[tokio::test]
+    async fn failed_feishu_batch_rearms_each_incident_after_signing_is_fixed() {
+        use crosslane_notify::Notifier;
+        use serde_json::{json, Value};
+        use std::time::Duration;
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let code = if body["sign"].is_string() { 0 } else { 19021 };
+                ResponseTemplate::new(200).set_body_json(json!({"code":code}))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("incidents.json");
+        let mut target: crosslane_core::config::WebhookConfig = serde_json::from_value(json!({
+            "name":"ops","kind":"feishu","url":server.uri(),"events":["account-quota-exhausted"]
+        }))
+        .unwrap();
+        let send = |notifier: &Notifier| {
+            for id in ["a", "b"] {
+                let mut event =
+                    WebhookEvent::new(WebhookEventKind::AccountQuotaExhausted, "quota", id);
+                event.account_id = Some(id.into());
+                assert_eq!(notifier.emit(event), 1);
+            }
+        };
+        let first = Notifier::persistent(vec![target.clone()], Default::default(), 4, path.clone());
+        send(&first);
+        let wait = |notifier: Notifier, expected: usize| async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while notifier.logs(4).len() < expected {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        wait(first.clone(), 1).await;
+        assert!(!first.logs(1)[0].success);
+        target.feishu_sign = Some("fixture".into());
+        let fixed = first.reconfigured(vec![target.clone()], Default::default(), 4);
+        send(&fixed);
+        wait(fixed.clone(), 2).await;
+        assert!(fixed.logs(1)[0].success);
+        let restarted = Notifier::persistent(vec![target], Default::default(), 4, path);
+        for id in ["a", "b"] {
+            assert!(restarted.incident_active(WebhookEventKind::AccountQuotaExhausted, Some(id)));
+        }
+    }
+
     #[test]
     fn protected_credit_event_reports_remaining_credit_and_scheduler_threshold() {
         let account = account_with_usage(97.0, 100.0);

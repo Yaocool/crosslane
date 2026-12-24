@@ -89,8 +89,7 @@ impl WebhookEvent {
 pub struct Notifier {
     senders: Arc<HashMap<String, mpsc::Sender<Delivery>>>,
     targets: Arc<Vec<WebhookConfig>>,
-    active_incidents: Arc<Mutex<HashMap<String, i64>>>,
-    incident_file: Arc<Option<PathBuf>>,
+    incidents: Arc<IncidentState>,
     history: Arc<Mutex<VecDeque<DeliveryLog>>>,
 }
 
@@ -121,6 +120,7 @@ struct Delivery {
     target: WebhookConfig,
     event: WebhookEvent,
     receipts: Vec<oneshot::Sender<bool>>,
+    marks: Vec<SuppressionMark>,
 }
 
 /// The caller retains a durable copy until the destination acknowledges it.
@@ -153,9 +153,48 @@ impl DeliveryError {
 
 const ACCOUNT_EVENT_AGGREGATION_WINDOW: Duration = Duration::from_millis(500);
 
-enum SuppressionMark {
-    None,
-    Incident { key: String, timestamp: i64 },
+#[derive(Debug)]
+struct SuppressionMark {
+    key: String,
+    timestamp: i64,
+}
+
+#[derive(Default)]
+struct IncidentState {
+    active: Mutex<HashMap<String, i64>>,
+    file: Option<PathBuf>,
+}
+
+impl IncidentState {
+    /// Release only the exact incidents queued in this batch. A newer
+    /// incident may already have been armed while the HTTP request ran.
+    fn rollback(&self, marks: &[SuppressionMark]) {
+        if marks.is_empty() {
+            return;
+        }
+        let mut incidents = lock(&self.active);
+        let remove = |map: &mut HashMap<String, i64>| {
+            let before = map.len();
+            for mark in marks {
+                if map.get(&mark.key) == Some(&mark.timestamp) {
+                    map.remove(&mark.key);
+                }
+            }
+            ((), before != map.len())
+        };
+        if let Some(path) = self.file.as_deref() {
+            match mutate_incidents(path, remove) {
+                Ok((persisted, ())) => {
+                    *incidents = persisted;
+                    return;
+                }
+                Err(error) => {
+                    warn!(path = %path.display(), %error, "failed to roll back webhook incident state")
+                }
+            }
+        }
+        remove(&mut incidents);
+    }
 }
 
 impl Notifier {
@@ -164,8 +203,7 @@ impl Notifier {
             targets,
             config,
             queue_size,
-            Arc::new(Mutex::new(HashMap::new())),
-            Arc::new(None),
+            Arc::new(IncidentState::default()),
             Arc::new(Mutex::new(VecDeque::new())),
         )
     }
@@ -185,8 +223,10 @@ impl Notifier {
             targets,
             config,
             queue_size,
-            Arc::new(Mutex::new(incidents)),
-            Arc::new(Some(incident_file)),
+            Arc::new(IncidentState {
+                active: Mutex::new(incidents),
+                file: Some(incident_file),
+            }),
             Arc::new(Mutex::new(VecDeque::new())),
         )
     }
@@ -195,23 +235,25 @@ impl Notifier {
         targets: Vec<WebhookConfig>,
         _config: NotifyConfig,
         queue_size: usize,
-        active_incidents: Arc<Mutex<HashMap<String, i64>>>,
-        incident_file: Arc<Option<PathBuf>>,
+        incidents: Arc<IncidentState>,
         history: Arc<Mutex<VecDeque<DeliveryLog>>>,
     ) -> Self {
         let senders = targets
             .iter()
             .map(|target| {
                 let (sender, receiver) = mpsc::channel(queue_size.max(1));
-                tokio::spawn(worker(receiver, Arc::clone(&history)));
+                tokio::spawn(worker(
+                    receiver,
+                    Arc::clone(&history),
+                    Arc::clone(&incidents),
+                ));
                 (target.name.clone(), sender)
             })
             .collect();
         Self {
             senders: Arc::new(senders),
             targets: Arc::new(targets),
-            active_incidents,
-            incident_file,
+            incidents,
             history,
         }
     }
@@ -228,8 +270,7 @@ impl Notifier {
             targets,
             config,
             queue_size,
-            Arc::clone(&self.active_incidents),
-            Arc::clone(&self.incident_file),
+            Arc::clone(&self.incidents),
             Arc::clone(&self.history),
         )
     }
@@ -270,6 +311,7 @@ impl Notifier {
                     target: target.clone(),
                     event,
                     receipts: vec![receipt],
+                    marks: Vec::new(),
                 })
                 .is_ok()
             {
@@ -309,31 +351,29 @@ impl Notifier {
             }
             // Model changes are deduplicated per provider/account/model by
             // the observer. An account-wide mark would hide subsequent losses.
-            let mark = if is_test || event.kind == WebhookEventKind::AccountModelUnavailable {
-                SuppressionMark::None
+            let Some(sender) = self.senders.get(&target.name) else {
+                warn!(webhook = %target.name, "webhook worker missing; dropping event");
+                continue;
+            };
+            let marks = if is_test || event.kind == WebhookEventKind::AccountModelUnavailable {
+                Vec::new()
             } else {
                 let Some(mark) = self.mark_send(target, &event) else {
                     continue;
                 };
-                mark
+                vec![mark]
             };
-            let Some(sender) = self.senders.get(&target.name) else {
-                self.rollback_mark(mark);
-                warn!(webhook = %target.name, "webhook worker missing; dropping event");
-                continue;
-            };
-            if sender
-                .try_send(Delivery {
-                    target: target.clone(),
-                    event: event.clone(),
-                    receipts: Vec::new(),
-                })
-                .is_ok()
-            {
-                queued += 1;
-            } else {
-                self.rollback_mark(mark);
-                warn!(webhook = %target.name, "webhook queue full; dropping event");
+            match sender.try_send(Delivery {
+                target: target.clone(),
+                event: event.clone(),
+                receipts: Vec::new(),
+                marks,
+            }) {
+                Ok(()) => queued += 1,
+                Err(error) => {
+                    self.incidents.rollback(&error.into_inner().marks);
+                    warn!(webhook = %target.name, "webhook queue unavailable; dropping event");
+                }
             }
         }
         queued
@@ -346,9 +386,20 @@ impl Notifier {
             target_incident_identity(target),
             event.kind.as_str()
         );
+        // The persisted value also identifies this specific delivery.
+        // A recovery and recurrence can occur in the same millisecond.
+        static LAST_MARK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         let now = now_millis();
-        let mut incidents = lock(&self.active_incidents);
-        if let Some(path) = self.incident_file.as_deref() {
+        let previous = LAST_MARK
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |last| Some(now.max(last + 1)),
+            )
+            .expect("always updates");
+        let now = now.max(previous + 1);
+        let mut incidents = lock(&self.incidents.active);
+        if let Some(path) = self.incidents.file.as_deref() {
             match mutate_incidents(path, |persisted| {
                 if persisted.contains_key(&key) {
                     (false, false)
@@ -359,7 +410,7 @@ impl Notifier {
             }) {
                 Ok((persisted, inserted)) => {
                     *incidents = persisted;
-                    return inserted.then_some(SuppressionMark::Incident {
+                    return inserted.then_some(SuppressionMark {
                         key,
                         timestamp: now,
                     });
@@ -373,48 +424,18 @@ impl Notifier {
             return None;
         }
         incidents.insert(key.clone(), now);
-        Some(SuppressionMark::Incident {
+        Some(SuppressionMark {
             key,
             timestamp: now,
         })
-    }
-
-    fn rollback_mark(&self, mark: SuppressionMark) {
-        match mark {
-            SuppressionMark::None => {}
-            SuppressionMark::Incident { key, timestamp } => {
-                let mut incidents = lock(&self.active_incidents);
-                if let Some(path) = self.incident_file.as_deref() {
-                    match mutate_incidents(path, |persisted| {
-                        if persisted.get(&key) == Some(&timestamp) {
-                            persisted.remove(&key);
-                            ((), true)
-                        } else {
-                            ((), false)
-                        }
-                    }) {
-                        Ok((persisted, ())) => {
-                            *incidents = persisted;
-                            return;
-                        }
-                        Err(error) => {
-                            warn!(path = %path.display(), %error, "failed to roll back webhook incident state");
-                        }
-                    }
-                }
-                if incidents.get(&key) == Some(&timestamp) {
-                    incidents.remove(&key);
-                }
-            }
-        }
     }
 
     /// Mark an incident as recovered so a future recurrence can alert once.
     pub fn resolve_incident(&self, kind: WebhookEventKind, account_id: Option<&str>) {
         let account = account_id.unwrap_or("global");
         let suffix = format!(":{}:{account}", kind.as_str());
-        let mut incidents = lock(&self.active_incidents);
-        if let Some(path) = self.incident_file.as_deref() {
+        let mut incidents = lock(&self.incidents.active);
+        if let Some(path) = self.incidents.file.as_deref() {
             match mutate_incidents(path, |persisted| {
                 let previous = persisted.len();
                 persisted.retain(|key, _| !key.ends_with(&suffix));
@@ -439,7 +460,7 @@ impl Notifier {
     pub fn incident_active(&self, kind: WebhookEventKind, account_id: Option<&str>) -> bool {
         let account = account_id.unwrap_or("global");
         let suffix = format!(":{}:{account}", kind.as_str());
-        lock(&self.active_incidents)
+        lock(&self.incidents.active)
             .keys()
             .any(|key| key.ends_with(&suffix))
     }
@@ -633,11 +654,16 @@ fn write_incidents(path: &Path, incidents: &HashMap<String, i64>) -> Result<(), 
 async fn worker(
     mut receiver: mpsc::Receiver<Delivery>,
     history: Arc<Mutex<VecDeque<DeliveryLog>>>,
+    incidents: Arc<IncidentState>,
 ) {
     let client = match Client::builder().timeout(Duration::from_secs(8)).build() {
         Ok(client) => client,
         Err(error) => {
             warn!(%error, "failed to initialize webhook client");
+            receiver.close();
+            while let Some(delivery) = receiver.recv().await {
+                incidents.rollback(&delivery.marks);
+            }
             return;
         }
     };
@@ -651,7 +677,7 @@ async fn worker(
             break;
         };
         let delivery = collect_account_event_batch(&mut receiver, &mut pending, delivery).await;
-        let success = deliver(&client, &history, &delivery).await;
+        let success = deliver(&client, &history, &delivery, &incidents).await;
         for receipt in delivery.receipts {
             let _ = receipt.send(success);
         }
@@ -714,6 +740,7 @@ fn aggregate_account_events(mut deliveries: Vec<Delivery>) -> Delivery {
     let mut first = deliveries.remove(0);
     for delivery in deliveries {
         first.receipts.extend(delivery.receipts);
+        first.marks.extend(delivery.marks);
     }
     if count == 1 {
         first.event.message = messages.remove(0);
@@ -737,6 +764,7 @@ async fn deliver(
     client: &Client,
     history: &Mutex<VecDeque<DeliveryLog>>,
     delivery: &Delivery,
+    incidents: &IncidentState,
 ) -> bool {
     for attempt in 0..3 {
         match send(client, &delivery.target, &delivery.event).await {
@@ -750,6 +778,9 @@ async fn deliver(
                 tokio::time::sleep(Duration::from_millis(1_500 * (1 << attempt))).await;
             }
             Err(error) => {
+                // A rejected delivery must not suppress the next observation,
+                // including a quota reconciliation after a signing-key change.
+                incidents.rollback(&delivery.marks);
                 warn!(webhook = %delivery.target.name, %error, "webhook delivery failed");
                 record_delivery(
                     history,
@@ -988,10 +1019,13 @@ mod tests {
         let mut event = WebhookEvent::new(WebhookEventKind::AccountQuotaExhausted, "title", "body");
         event.account_id = Some("acc_1".into());
 
-        assert!(notifier.mark_send(&target, &event).is_some());
+        let first = notifier.mark_send(&target, &event).unwrap();
         assert!(notifier.mark_send(&target, &event).is_none());
         notifier.resolve_incident(WebhookEventKind::AccountQuotaExhausted, Some("acc_1"));
         assert!(notifier.mark_send(&target, &event).is_some());
+        // Late rejection of the first delivery must not clear a recurrence.
+        notifier.incidents.rollback(&[first]);
+        assert!(notifier.mark_send(&target, &event).is_none());
     }
 
     #[tokio::test]
@@ -1077,6 +1111,7 @@ mod tests {
                 target: target.clone(),
                 event,
                 receipts: Vec::new(),
+                marks: Vec::new(),
             }
         };
 
@@ -1106,6 +1141,7 @@ mod tests {
                 target: target.clone(),
                 event,
                 receipts: Vec::new(),
+                marks: Vec::new(),
             }
         };
         let (sender, mut receiver) = mpsc::channel(4);
@@ -1122,6 +1158,7 @@ mod tests {
                 target: target.clone(),
                 event: exhausted,
                 receipts: Vec::new(),
+                marks: Vec::new(),
             })
             .await
             .expect("different event kind");
