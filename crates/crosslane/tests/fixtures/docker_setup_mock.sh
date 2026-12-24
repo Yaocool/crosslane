@@ -49,11 +49,21 @@ case "$1" in
         echo 'unknown flag: --no-tty' >&2
         exit 16 ;;
       'exec -T crosslaned /usr/local/bin/crosslane health')
+        if [ "$CROSSLANE_IMAGE" = 'crosslane-rollback:crosslane' ] && [ "$DOCKER_SETUP_TEST_SCENARIO" = listener-failed ]; then
+          echo ok
+          exit 0
+        fi ;;
+      'exec -T crosslaned /usr/local/bin/crosslane health --listeners')
         if [ "$CROSSLANE_IMAGE" = 'crosslane-rollback:crosslane' ]; then
+          if [ "$DOCKER_SETUP_TEST_SCENARIO" = listener-failed ]; then
+            echo "error: unexpected argument '--listeners' found" >&2
+            exit 2
+          fi
           [ "$DOCKER_SETUP_TEST_SCENARIO" = rollback-unhealthy ] || { echo ok; exit 0; }
         else
           case "$DOCKER_SETUP_TEST_SCENARIO" in
             healthy) echo ok; exit 0 ;;
+            listener-failed) echo 'proxy listeners not running: main' >&2; exit 1 ;;
             transient)
               [ ! -f "$DOCKER_SETUP_TEST_DIR/retried" ] || { echo ok; exit 0; }
               touch "$DOCKER_SETUP_TEST_DIR/retried"

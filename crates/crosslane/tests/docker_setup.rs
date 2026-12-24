@@ -161,6 +161,21 @@ fn unhealthy_deployment_reports_the_error_and_restores_previous_image() {
 }
 
 #[test]
+fn failed_proxy_listener_rolls_back_even_with_a_live_admin_socket() {
+    let result = deploy("listener-failed", false);
+    assert!(!result.output.status.success());
+    // Two listener failures, then the old image rejects the flag and passes plain health.
+    assert_eq!(result.health_calls(), 4);
+    assert!(result
+        .stderr()
+        .contains("proxy listeners not running: main"));
+    assert!(result
+        .stderr()
+        .contains("the previous image was restored successfully"));
+    assert!(!result.installed_wrapper);
+}
+
+#[test]
 fn unhealthy_rollback_reports_its_own_health_error() {
     for build in [false, true] {
         let result = deploy("rollback-unhealthy", build);

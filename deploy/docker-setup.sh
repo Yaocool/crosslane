@@ -360,11 +360,21 @@ install_host_command() {
 wait_for_health() {
   elapsed=0
   while :; do
-    # Compose supports -T; --no-tty fails before crosslane health can even run.
-    if health_output="$(compose_base exec -T crosslaned /usr/local/bin/crosslane health 2>&1)"; then
+    # Check every enabled listener. Fresh installations have no accounts yet.
+    if health_output="$(compose_base exec -T crosslaned /usr/local/bin/crosslane health --listeners 2>&1)"; then
       return 0
     else
       health_status=$?
+      # A previous image may predate the listener flag. Only fall back on
+      # an explicit unsupported-option error, never on a listener failure.
+      case "$health_output" in
+        *"unexpected argument '--listeners'"*)
+          if health_output="$(compose_base exec -T crosslaned /usr/local/bin/crosslane health 2>&1)"; then
+            return 0
+          else
+            health_status=$?
+          fi ;;
+      esac
     fi
     if [ "$elapsed" -ge "$health_timeout" ]; then
       printf '==> Health check failed after %ss (exit %s):\n%s\n' \

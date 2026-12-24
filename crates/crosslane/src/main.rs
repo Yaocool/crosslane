@@ -107,7 +107,11 @@ enum Command {
     #[command(
         after_help = "通过管理面 Unix socket 检查 crosslaned。检查业务监听和账号是否可用请用 crosslane ready。\n\n示例：\n  crosslane health\n  crosslane --json health"
     )]
-    Health,
+    Health {
+        /// 同时检查所有已启用的代理服务是否成功监听，允许尚未配置账号。
+        #[arg(long)]
+        listeners: bool,
+    },
     /// 检查业务代理就绪状态；可按 Kiro/Copilot 提供源过滤。
     #[command(
         after_help = "业务未就绪时返回非零退出码。--json 输出 ready、reasons 和 status，可用于自动化。\n\n示例：\n  crosslane ready\n  crosslane ready --provider copilot\n  crosslane --json ready"
@@ -1078,11 +1082,27 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Command::Health => {
+        Command::Health { listeners } => {
             let status: StatusResult = client.call(method::STATUS, serde_json::json!({})).await?;
+            let mut stopped = Vec::new();
+            if listeners {
+                let services: crosslane_ipc::protocol::ProxyServiceListResult = client
+                    .call(method::SERVICE_LIST, serde_json::json!({}))
+                    .await?;
+                stopped = services
+                    .services
+                    .into_iter()
+                    .filter(|service| service.enabled && !service.running)
+                    .map(|service| service.name)
+                    .collect();
+            }
             if cli.json {
-                print_json(&serde_json::json!({"healthy":true,"status":status}))?;
-            } else {
+                print_json(&serde_json::json!({"healthy":stopped.is_empty(),"status":status}))?;
+            }
+            if !stopped.is_empty() {
+                anyhow::bail!("proxy listeners not running: {}", stopped.join(", "));
+            }
+            if !cli.json {
                 println!("ok");
             }
         }
