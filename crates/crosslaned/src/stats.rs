@@ -1715,15 +1715,17 @@ pub struct ModelCache {
 #[derive(Default)]
 struct ModelCacheState {
     models: Vec<ModelInfo>,
-    updated_at_ms: u64,
+    // None is undiscovered. A successful empty catalog also has a timestamp.
+    updated_at_ms: Option<u64>,
     refreshing: bool,
 }
 
 impl ModelCache {
     pub fn get(&self, ttl_ms: u64) -> (Vec<ModelInfo>, bool) {
         let state = lock(&self.state);
-        let fresh =
-            !state.models.is_empty() && now_ms().saturating_sub(state.updated_at_ms) <= ttl_ms;
+        let fresh = state
+            .updated_at_ms
+            .is_some_and(|at| now_ms().saturating_sub(at) <= ttl_ms);
         (state.models.clone(), fresh)
     }
 
@@ -1739,11 +1741,13 @@ impl ModelCache {
 
     pub fn finish_refresh(&self, models: Vec<ModelInfo>) {
         let mut state = lock(&self.state);
-        if !models.is_empty() {
-            state.models = models;
-            state.updated_at_ms = now_ms();
-        }
+        state.models = models;
+        state.updated_at_ms = Some(now_ms());
         state.refreshing = false;
+    }
+
+    pub fn abort_refresh(&self) {
+        lock(&self.state).refreshing = false;
     }
 
     pub fn merge_refresh(&self, models: Vec<ModelInfo>) {
@@ -1757,7 +1761,7 @@ impl ModelCache {
                 merged.insert(model.model_id.clone(), model);
             }
             state.models = merged.into_values().collect();
-            state.updated_at_ms = now_ms();
+            state.updated_at_ms = Some(now_ms());
         }
         state.refreshing = false;
     }

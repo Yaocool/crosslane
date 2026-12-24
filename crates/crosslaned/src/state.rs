@@ -762,6 +762,20 @@ impl AppState {
         read_lock(&self.kiro).clone()
     }
 
+    /// All discovery paths update the same per-account cache.
+    pub(crate) async fn discover_account_models(
+        &self,
+        pool: &AccountPool,
+        account: &Account,
+    ) -> Result<Vec<ModelInfo>, KiroError> {
+        let (models, source) = self.kiro().discover_models(account).await?;
+        if let Some(runtime) = pool.get(&account.id).await {
+            let ids = models.iter().map(|model| model.model_id.clone());
+            runtime.set_model_catalog(ids, source).await;
+        }
+        Ok(models)
+    }
+
     /// Rebuild model controls for the actual target, including continuations
     /// and stream-time fallbacks that do not pass through initial dispatch.
     pub fn prepare_model_request(&self, payload: &mut KiroPayload) -> ThinkingDecision {

@@ -939,7 +939,7 @@ pub(super) async fn probe_account_inner(
     pool: &crosslane_pool::AccountPool,
     account: Account,
 ) -> serde_json::Value {
-    let models = state.kiro().list_models(&account).await;
+    let models = state.discover_account_models(pool, &account).await;
     let models = match models {
         Ok(models) => models,
         Err(error) => {
@@ -949,16 +949,10 @@ pub(super) async fn probe_account_inner(
             })
         }
     };
-    if let Some(pool_account) = pool.get(&account.id).await {
-        pool_account
-            .set_supported_models(models.iter().map(|model| model.model_id.clone()))
-            .await;
+    if models.is_empty() {
+        return serde_json::json!({"account_id":account.id,"ok":false,"skipped":true,"error":"no available probe models"});
     }
-    let candidates = if models.is_empty() {
-        vec!["minimax-m2.5".to_owned()]
-    } else {
-        models.iter().map(|model| model.model_id.clone()).collect()
-    };
+    let candidates: Vec<_> = models.iter().map(|model| model.model_id.clone()).collect();
     let Some(model) = candidates
         .into_iter()
         .find(|model| !state.config.current().models.is_disabled(model))

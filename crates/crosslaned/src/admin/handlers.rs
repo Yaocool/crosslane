@@ -1356,25 +1356,12 @@ async fn handle_models(state: &Arc<AppState>) -> Handled {
         sort_models_for_display(&mut cached);
         return to_value(cached);
     }
-    let account = state
-        .pool()
-        .snapshot()
-        .await
-        .into_iter()
-        .find(|account| account.enabled)
-        .ok_or_else(|| RpcError::bad_params("no enabled account for model discovery"))?;
-    let models = state
-        .kiro()
-        .list_models(&account)
+    // A single account (including one with zero models) cannot establish
+    // the provider-wide catalog.
+    crate::tasks::refresh_models_for(state, Some("kiro"))
         .await
         .map_err(|error| RpcError::internal(error.to_string()))?;
-    if let Some(runtime) = state.pool().get(&account.id).await {
-        runtime
-            .set_supported_models(models.iter().map(|model| model.model_id.clone()))
-            .await;
-    }
-    state.models.finish_refresh(models.clone());
-    let mut output = models;
+    let (mut output, _) = state.models.get(config.models.cache_ttl_ms);
     sort_models_for_display(&mut output);
     to_value(output)
 }

@@ -330,6 +330,15 @@ impl KiroResponse {
     }
 }
 
+/// Only an upstream catalog can establish that a model has disappeared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSource {
+    Upstream,
+    Static,
+    Fallback,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelInfo {
@@ -1643,10 +1652,22 @@ impl KiroClient {
     }
 
     pub async fn list_models(&self, account: &Account) -> Result<Vec<ModelInfo>, KiroError> {
+        self.discover_models(account)
+            .await
+            .map(|(models, _)| models)
+    }
+
+    pub async fn discover_models(
+        &self,
+        account: &Account,
+    ) -> Result<(Vec<ModelInfo>, ModelSource), KiroError> {
         // Kiro's management catalog requires an OAuth profile ARN, which API
         // keys do not have. Do not mark a valid generation key as unauthorized.
         if account.credentials.auth_method == AuthMethod::ApiKey {
-            return Ok(crate::catalog::static_models_for_account(account));
+            return Ok((
+                crate::catalog::static_models_for_account(account),
+                ModelSource::Static,
+            ));
         }
         let fetch_key = (account.id.clone(), account.credentials.access_token.clone());
         let fetch_id = Uuid::new_v4();
@@ -1682,7 +1703,7 @@ impl KiroClient {
             }
         };
         match fetch.await {
-            Ok(models) => Ok(models),
+            Ok(models) => Ok((models, ModelSource::Upstream)),
             Err(error) => {
                 let models = crate::catalog::static_models_for_account(account);
                 if models.is_empty() {
@@ -1695,7 +1716,7 @@ impl KiroClient {
                     fallback_models = models.len(),
                     "dynamic model discovery failed; using the subscription-safe static catalog"
                 );
-                Ok(models)
+                Ok((models, ModelSource::Fallback))
             }
         }
     }
@@ -1820,8 +1841,8 @@ impl KiroClient {
                     #[derive(Deserialize)]
                     #[serde(rename_all = "camelCase")]
                     struct Models {
-                        #[serde(default)]
                         models: Vec<ModelInfo>,
+                        error: Option<serde_json::Value>,
                         #[serde(default)]
                         next_token: Option<String>,
                     }
@@ -1829,6 +1850,9 @@ impl KiroClient {
                         bounded_response_text(response, 8 * 1024 * 1024, "ListAvailableModels")
                             .await?;
                     let response = serde_json::from_str::<Models>(&text).map_err(build_error)?;
+                    if response.error.is_some() {
+                        return Err(build_error("model discovery returned an error envelope"));
+                    }
                     collected.extend(response.models);
                     if let Some(token) = response.next_token.filter(|token| !token.is_empty()) {
                         if page + 1 == MAX_DISCOVERY_PAGES || !seen_tokens.insert(token.clone()) {
@@ -1837,22 +1861,20 @@ impl KiroClient {
                         next_token = Some(token);
                         continue;
                     }
-                    let models = collected;
-                    if !models.is_empty() {
-                        self.cache.mark_success_if_revision(
-                            &account.id,
-                            EndpointPurpose::Models,
-                            key,
-                            endpoint_revision,
-                        );
-                        return Ok(models);
+                    // A complete, explicit [] is different from a missing or malformed catalog.
+                    if collected
+                        .iter()
+                        .any(|model| model.model_id.trim().is_empty())
+                    {
+                        return Err(build_error("model discovery returned an empty model ID"));
                     }
-                    last_error = Some(KiroError {
-                        status: None,
-                        endpoint: endpoint.name.into(),
-                        message: "upstream returned an empty model list".into(),
-                    });
-                    continue 'endpoints;
+                    self.cache.mark_success_if_revision(
+                        &account.id,
+                        EndpointPurpose::Models,
+                        key,
+                        endpoint_revision,
+                    );
+                    return Ok(collected);
                 } else {
                     let mut error = response_error(response, &endpoint).await;
                     match error.status {

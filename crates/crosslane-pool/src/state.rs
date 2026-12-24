@@ -1,4 +1,6 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
+
+use crosslane_kiro::ModelSource;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,6 +30,12 @@ impl AccountHealth {
     }
 }
 
+#[derive(Clone)]
+pub struct AccountModels {
+    pub ids: Vec<String>,
+    pub source: ModelSource,
+}
+
 pub struct AccountState {
     pub account: RwLock<Account>,
     pub(crate) active: AtomicUsize,
@@ -37,7 +45,7 @@ pub struct AccountState {
     pub(crate) consecutive_errors: AtomicU32,
     pub(crate) cooling_until: Mutex<Option<Instant>>,
     pub(crate) quota_errors: Mutex<VecDeque<Instant>>,
-    pub(crate) supported_models: RwLock<Option<HashSet<String>>>,
+    pub(crate) supported_models: RwLock<Option<AccountModels>>,
 }
 
 impl AccountState {
@@ -114,15 +122,29 @@ impl AccountState {
     }
 
     pub async fn set_supported_models(&self, models: impl IntoIterator<Item = String>) {
-        *self.supported_models.write().await = Some(models.into_iter().collect());
+        self.set_model_catalog(models, ModelSource::Upstream).await;
+    }
+
+    pub async fn set_model_catalog(
+        &self,
+        models: impl IntoIterator<Item = String>,
+        source: ModelSource,
+    ) {
+        let mut ids: Vec<_> = models.into_iter().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        *self.supported_models.write().await = Some(AccountModels { ids, source });
+    }
+
+    pub async fn model_catalog(&self) -> Option<AccountModels> {
+        self.supported_models.read().await.clone()
     }
 
     /// Resolve a client model against this account's latest discovery cache.
     /// `None` means either the cache is not populated or no compatible model exists.
     pub async fn resolve_model(&self, model: &str) -> Option<String> {
         let models = self.supported_models.read().await;
-        let models = models.as_ref()?.iter().cloned().collect::<Vec<_>>();
-        crosslane_translate::model::resolve_dynamic_model(model, &models)
+        crosslane_translate::model::resolve_dynamic_model(model, &models.as_ref()?.ids)
     }
 
     pub async fn has_model_cache(&self) -> bool {
@@ -130,15 +152,10 @@ impl AccountState {
     }
 
     pub async fn supported_models(&self) -> Vec<String> {
-        let mut models: Vec<String> = self
-            .supported_models
-            .read()
+        self.model_catalog()
             .await
-            .as_ref()
-            .map(|models| models.iter().cloned().collect())
-            .unwrap_or_default();
-        models.sort();
-        models
+            .map(|catalog| catalog.ids)
+            .unwrap_or_default()
     }
 
     /// Whether a cooled account can be reconsidered by the provider router.

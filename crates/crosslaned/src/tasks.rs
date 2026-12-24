@@ -701,9 +701,13 @@ async fn refresh_kiro_models(
     account_ids: Option<&HashSet<String>>,
 ) -> anyhow::Result<String> {
     let pool = state.pool();
-    let accounts = pool
-        .snapshot()
-        .await
+    let snapshot = pool.snapshot().await;
+    let partial = account_ids.is_some_and(|ids| {
+        snapshot
+            .iter()
+            .any(|account| account.enabled && !ids.contains(&account.id))
+    });
+    let accounts = snapshot
         .into_iter()
         .filter(|account| {
             account.enabled
@@ -711,33 +715,28 @@ async fn refresh_kiro_models(
         })
         .collect::<Vec<_>>();
     if accounts.is_empty() {
-        state.models.finish_refresh(Vec::new());
+        state.models.abort_refresh();
         anyhow::bail!("no enabled account");
     }
     let mut seen = HashSet::new();
     let mut discovered = Vec::new();
     let mut failures = Vec::new();
     for account in accounts {
-        match state.kiro().list_models(&account).await {
+        match state.discover_account_models(&pool, &account).await {
             Ok(models) => {
-                if let Some(runtime) = pool.get(&account.id).await {
-                    runtime
-                        .set_supported_models(models.iter().map(|model| model.model_id.clone()))
-                        .await;
-                }
                 extend_discovered_models(&mut discovered, &mut seen, models);
             }
             Err(error) => failures.push(format!("{}: {error}", account.id)),
         }
     }
     if discovered.is_empty() && !failures.is_empty() {
-        state.models.finish_refresh(Vec::new());
+        state.models.abort_refresh();
         anyhow::bail!("model discovery failed: {}", failures.join("; "));
     }
     let count = discovered.len();
     // A scoped refresh only saw one service's accounts, so merge to keep models
     // discovered through accounts outside that scope.
-    if account_ids.is_some() {
+    if partial {
         state.models.merge_refresh(discovered);
     } else {
         state.models.finish_refresh(discovered);
@@ -883,15 +882,13 @@ async fn health_recheck(state: &Arc<AppState>) -> anyhow::Result<String> {
         if !usage_recovered {
             continue;
         }
-        if state.config.current().models.dynamic_discovery {
-            let Ok(models) = state.kiro().list_models(&account).await else {
-                continue;
-            };
-            if let Some(runtime) = pool.get(&account.id).await {
-                runtime
-                    .set_supported_models(models.into_iter().map(|model| model.model_id))
-                    .await;
-            }
+        if state.config.current().models.dynamic_discovery
+            && state
+                .discover_account_models(&pool, &account)
+                .await
+                .is_err()
+        {
+            continue;
         }
         if pool.reset_health(&account.id).await {
             recovered += 1;

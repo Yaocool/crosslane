@@ -11,4 +11,4 @@ pub use pool::{
 pub use refresh::{
     RefreshError, RefreshOutcome, RefreshedCredentials, ReloadedCredentials, TokenRefresher,
 };
-pub use state::{AccountHealth, AccountState};
+pub use state::{AccountHealth, AccountModels, AccountState};

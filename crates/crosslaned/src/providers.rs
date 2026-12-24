@@ -220,8 +220,8 @@ impl ProviderAdapter for KiroProvider {
     }
 
     async fn models(&self, _refresh: bool) -> Result<Vec<ProviderModel>, ProviderError> {
-        let (cached, _) = self.models.get(u64::MAX);
-        let models = if cached.is_empty() {
+        let (cached, discovered) = self.models.get(u64::MAX);
+        let models = if !self.config.models.dynamic_discovery || !discovered {
             crate::http::fallback_models(&self.config)
         } else {
             cached

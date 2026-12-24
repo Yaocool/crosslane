@@ -407,8 +407,8 @@ impl AccountPool {
             return true;
         }
         if let Some(models) = state.supported_models.read().await.as_ref() {
-            let models = models.iter().cloned().collect::<Vec<_>>();
-            return crosslane_translate::model::can_resolve_dynamic_model(model, &models);
+            let models = &models.ids;
+            return crosslane_translate::model::can_resolve_dynamic_model(model, models);
         }
         can_serve_subscription(&account, model)
     }
@@ -642,8 +642,8 @@ impl AccountPool {
             let model_matches = if model.is_empty() {
                 true
             } else if let Some(models) = state.supported_models.read().await.as_ref() {
-                let models = models.iter().cloned().collect::<Vec<_>>();
-                crosslane_translate::model::can_resolve_dynamic_model(model, &models)
+                let models = &models.ids;
+                crosslane_translate::model::can_resolve_dynamic_model(model, models)
             } else {
                 can_serve_subscription(&account, model)
             };
