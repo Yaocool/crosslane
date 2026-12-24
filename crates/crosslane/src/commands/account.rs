@@ -1,5 +1,7 @@
 //! `crosslane account` 子命令。
 
+use std::collections::BTreeMap;
+
 use anyhow::{anyhow, Context, Result};
 use clap::Subcommand;
 use crosslane_core::account::Account;
@@ -64,9 +66,9 @@ pub enum AccountOverageCommand {
 /// 账号相关子命令。
 #[derive(Debug, Subcommand)]
 pub enum AccountCommand {
-    /// 列出 Kiro/Copilot 账号、有效期、额度和本机累计 AIU。
+    /// 列出账号、额度及各实例的套餐和认证方式统计。
     #[command(
-        long_about = "列出 Kiro、GitHub Copilot 或全部账号，默认按邮箱/账号名自然排序（数字按数值比较）。\n\n示例：\n  crosslane account list --provider kiro\n  crosslane account list --provider copilot\n  crosslane account list --provider all\n  crosslane account list --tag prod --enabled-only"
+        long_about = "列出 Kiro、GitHub Copilot 或全部账号，默认按邮箱/账号名自然排序（数字按数值比较）。按筛选结果统计各实例的账号数、套餐和认证方式。\n\n示例：\n  crosslane account list --provider kiro\n  crosslane account list --provider copilot\n  crosslane account list --provider all\n  crosslane account list --tag prod --enabled-only"
     )]
     List {
         /// 提供源实例 ID；默认聚合全部提供源。
@@ -438,6 +440,88 @@ pub fn build_list_rows(accounts: &[AccountSummary]) -> Vec<Vec<String>> {
         .collect()
 }
 
+#[derive(Default, serde::Serialize)]
+struct ProviderCounts<'a> {
+    provider_kind: &'a str,
+    total: usize,
+    by_plan: BTreeMap<&'a str, usize>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    by_auth_method: BTreeMap<&'a str, usize>,
+}
+
+fn account_plan(account: &ProviderAccountSummary) -> Option<&str> {
+    fn text(value: &serde_json::Value) -> Option<&str> {
+        value.as_str().map(str::trim).filter(|s| !s.is_empty())
+    }
+    if account.provider_kind == "copilot" {
+        let info = &account.details["info"];
+        text(&info["plan"]).or_else(|| text(&info["sku"]))
+    } else {
+        text(&account.details["subscription"])
+    }
+}
+
+fn provider_counts(list: &ProviderAccountListResult) -> BTreeMap<&str, ProviderCounts<'_>> {
+    let mut providers = BTreeMap::<&str, ProviderCounts>::new();
+    for (id, kind) in &list.provider_kinds {
+        if !list.errors.contains_key(id) {
+            providers.insert(
+                id,
+                ProviderCounts {
+                    provider_kind: kind,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    for account in &list.accounts {
+        let counts = providers.entry(&account.provider_id).or_default();
+        counts.provider_kind = &account.provider_kind;
+        counts.total += 1;
+        // Keep the original upstream title in the detail row. The normalized
+        // kind is stable across imported and freshly refreshed Kiro accounts.
+        let plan = account.details["subscription_kind"]
+            .as_str()
+            .filter(|_| account.provider_kind == "kiro")
+            .or_else(|| account_plan(account))
+            .unwrap_or("unknown");
+        *counts.by_plan.entry(plan).or_default() += 1;
+        if account.provider_kind == "kiro" {
+            let method = account.details["auth_method"].as_str().unwrap_or("unknown");
+            *counts.by_auth_method.entry(method).or_default() += 1;
+        }
+    }
+    providers
+}
+
+fn count_label(name: &str) -> &str {
+    if name == "unknown" {
+        "未知"
+    } else {
+        name
+    }
+}
+
+fn kiro_plan_title(kind: &str) -> &str {
+    match kind {
+        "pro_plus" => "Kiro Pro+",
+        "pro" => "Pro",
+        "free" => "Free",
+        "power" => "Power",
+        "enterprise" => "Enterprise",
+        "teams" => "Teams",
+        other => count_label(other),
+    }
+}
+
+fn display_counts(counts: &BTreeMap<&str, usize>, label: fn(&str) -> &str) -> String {
+    counts
+        .iter()
+        .map(|(name, count)| format!("{} {count}", label(name)))
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
 fn build_provider_list_rows(accounts: &[ProviderAccountSummary]) -> Vec<Vec<String>> {
     accounts
         .iter()
@@ -493,17 +577,7 @@ fn build_provider_list_rows(accounts: &[ProviderAccountSummary]) -> Vec<Vec<Stri
                 } else {
                     account.tags.join(",")
                 },
-                if account.provider_kind == "copilot" {
-                    account.details["info"]["plan"]
-                        .as_str()
-                        .unwrap_or("未知")
-                        .into()
-                } else {
-                    account.details["subscription"]
-                        .as_str()
-                        .unwrap_or("-")
-                        .into()
-                },
+                account_plan(account).unwrap_or("未知").into(),
                 if account.provider_kind == "copilot" {
                     metadata_timestamp(&account.details["info"]["api_token_expires_at"])
                 } else {
@@ -604,7 +678,7 @@ fn copilot_upstream_usage_display(info: &serde_json::Value) -> String {
     }
 }
 
-fn display_provider_health(health: &str) -> String {
+pub(super) fn display_provider_health(health: &str) -> String {
     match health {
         "available" => "可用",
         "low_credit" => "低额度保护",
@@ -1323,8 +1397,22 @@ pub async fn run(client: &mut AdminClient, command: AccountCommand, json: bool) 
             for account in &mut list.accounts {
                 enrich_account(account);
             }
+            let counts = provider_counts(&list);
+            let mut by_kind = BTreeMap::<&str, usize>::new();
+            for stats in counts.values() {
+                *by_kind.entry(stats.provider_kind).or_default() += stats.total;
+            }
             if json {
-                print_json(&list)?;
+                #[derive(serde::Serialize)]
+                struct Listing<'a> {
+                    #[serde(flatten)]
+                    list: &'a ProviderAccountListResult,
+                    summary: serde_json::Value,
+                }
+                print_json(&Listing {
+                    list: &list,
+                    summary: serde_json::json!({"total":list.accounts.len(), "providers":counts, "by_provider_kind":by_kind}),
+                })?;
             } else if list.accounts.is_empty() {
                 println!("{}", empty_account_hint(&provider, has_filters));
             } else {
@@ -1358,6 +1446,29 @@ pub async fn run(client: &mut AdminClient, command: AccountCommand, json: bool) 
                 }
             }
             if !json {
+                println!(
+                    "账号统计（共 {} 个）  {}",
+                    list.accounts.len(),
+                    display_counts(&by_kind, count_label)
+                );
+                for (id, stats) in counts {
+                    print!("  {id} ({})  {} 个", stats.provider_kind, stats.total);
+                    if !stats.by_plan.is_empty() {
+                        let label = if stats.provider_kind == "kiro" {
+                            kiro_plan_title
+                        } else {
+                            count_label
+                        };
+                        print!("  套餐  {}", display_counts(&stats.by_plan, label));
+                    }
+                    if !stats.by_auth_method.is_empty() {
+                        print!(
+                            "  认证  {}",
+                            display_counts(&stats.by_auth_method, count_label)
+                        );
+                    }
+                    println!();
+                }
                 for (provider, error) in &list.errors {
                     eprintln!("{provider}: {error}");
                 }

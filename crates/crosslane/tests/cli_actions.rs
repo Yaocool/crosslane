@@ -2350,3 +2350,82 @@ async fn config_mutation_commands_honor_json_output() {
     let mapping: Value = serde_json::from_slice(&mapping.stdout).expect("model map JSON");
     assert_eq!(mapping, json!({"name": "low-credit", "created": true}));
 }
+
+#[tokio::test]
+async fn account_list_counts_filtered_accounts_by_instance_plan_and_auth() {
+    let listing = json!({
+        "schema_version": 2, "scope": {"provider":"all"}, "complete":true,
+        "provider_kinds":{"kiro":"kiro","team-a":"copilot","team-b":"copilot","unused":"copilot"},
+        "accounts":[
+            {"provider_id":"kiro","provider_kind":"kiro","id":"a","display_name":"a","enabled":true,"health":"available","auth_state":"ready",
+                "details":{"subscription":"Power","auth_method":"idc"}},
+            {"provider_id":"kiro","provider_kind":"kiro","id":"b","display_name":"b","enabled":true,"health":"available","auth_state":"ready",
+                "details":{"subscription":"Free","auth_method":"social"}},
+            {"provider_id":"kiro","provider_kind":"kiro","id":"c","display_name":"c","enabled":true,"health":"available","auth_state":"ready",
+                "details":{"auth_method":"api_key"}},
+            {"provider_id":"team-a","provider_kind":"copilot","id":"d","display_name":"d","enabled":true,"health":"available","auth_state":"ready",
+                "details":{"info":{"plan":"business"}}},
+            {"provider_id":"team-b","provider_kind":"copilot","id":"e","display_name":"e","enabled":true,"health":"available","auth_state":"ready",
+                "details":{"info":{"sku":"pro"}}}
+        ]
+    });
+    let args = ["account", "list", "--tag", "ops", "--enabled-only"];
+    let (output, requests) = run(&args, vec![listing.clone()]).await;
+    assert_success(&output);
+    assert_eq!(requests[0].params["tag"], "ops");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["summary"]["total"], 5);
+    assert_eq!(
+        result["summary"]["by_provider_kind"],
+        json!({"kiro":3,"copilot":2})
+    );
+    let counts = &result["summary"]["providers"];
+    assert_eq!(counts["unused"]["total"], 0);
+    assert_eq!(counts["kiro"]["total"], 3);
+    assert_eq!(
+        counts["kiro"]["by_plan"],
+        json!({"Free":1,"Power":1,"unknown":1})
+    );
+    assert_eq!(
+        counts["kiro"]["by_auth_method"],
+        json!({"idc":1,"social":1,"api_key":1})
+    );
+    assert_eq!(counts["team-a"]["by_plan"], json!({"business":1}));
+    assert_eq!(counts["team-b"]["by_plan"], json!({"pro":1}));
+    let (output, _) = run_human(&args, vec![listing]).await;
+    assert_success(&output);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("账号统计（共 5 个）")
+            && text.contains("Power 1")
+            && text.contains("api_key 1"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn account_plan_summary_uses_subscription_kind_independently_of_title() {
+    let listing = json!({
+        "schema_version":2,"scope":{"provider":"kiro"},"complete":true,
+        "accounts":(["Kiro Pro+", "ProPlus"].map(|title| json!({
+            "id":title,"provider_id":"kiro","provider_kind":"kiro","display_name":title,
+            "enabled":true,"health":"available","auth_state":"ready",
+            "details":{"subscription":title,"subscription_kind":"pro_plus","auth_method":"idc"}
+        })))
+    });
+    let args = ["account", "list"];
+    let (output, _) = run(&args, vec![listing.clone()]).await;
+    assert_success(&output);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        result["summary"]["providers"]["kiro"]["by_plan"],
+        json!({"pro_plus":2})
+    );
+    let (output, _) = run_human(&args, vec![listing]).await;
+    assert_success(&output);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("Kiro Pro+ 2") && text.contains("ProPlus"),
+        "{text}"
+    );
+}

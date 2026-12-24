@@ -340,6 +340,9 @@ pub struct ProviderAccountSummary {
 pub struct ProviderAccountListResult {
     pub schema_version: u32,
     pub scope: ProviderSelector,
+    /// Provider instances selected by the query, including those with no matching accounts.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub provider_kinds: std::collections::BTreeMap<String, String>,
     pub accounts: Vec<ProviderAccountSummary>,
     #[serde(default)]
     pub errors: std::collections::BTreeMap<String, String>,

@@ -91,6 +91,10 @@ async fn account_list(state: &Arc<AppState>, params: Value, refresh: bool) -> Ha
         parse_params(params)?
     };
     let descriptors = filter_descriptors(state.providers.descriptors().await, &params.selector)?;
+    let provider_kinds = descriptors
+        .iter()
+        .map(|d| (d.id.to_string(), d.kind.clone()))
+        .collect();
     let mut accounts = Vec::new();
     let mut errors = BTreeMap::new();
     for descriptor in descriptors {
@@ -195,6 +199,7 @@ async fn account_list(state: &Arc<AppState>, params: Value, refresh: bool) -> Ha
     to_value(ProviderAccountListResult {
         schema_version: 2,
         scope: params.selector,
+        provider_kinds,
         accounts,
         complete: errors.is_empty(),
         errors,
@@ -834,6 +839,7 @@ async fn kiro_accounts(
                 "created_at":account.created_at,
                 "usage_updated_at":account.usage.as_ref().map(|usage| usage.updated_at),
                 "token_expires_at":account.credentials.expires_at,
+                "subscription_kind":account.subscription.as_ref().map(|subscription| subscription.kind),
                 "subscription":account.subscription.as_ref().map(|subscription| {
                     subscription.title.clone().unwrap_or_else(|| format!("{:?}", subscription.kind))
                 })
