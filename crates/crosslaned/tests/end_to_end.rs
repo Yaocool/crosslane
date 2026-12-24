@@ -26,6 +26,9 @@ fn sse_error_payload(body: &str) -> serde_json::Value {
         .expect("SSE error event")
 }
 
+#[path = "end_to_end/model_alerts.rs"]
+mod model_alerts;
+
 #[path = "end_to_end/model_policy.rs"]
 mod model_policy;
 
