@@ -433,7 +433,7 @@ async fn account_queue_timeout_cancels_the_waiter_without_affecting_health() {
         .import_token("github-token".into(), None)
         .await
         .unwrap();
-    let (_, permit, _) = provider
+    let (_, permit, _, _) = provider
         .acquire_account(&[], "gpt-test", ProviderProtocol::OpenAiChat, false, None)
         .await
         .unwrap();

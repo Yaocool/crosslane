@@ -34,6 +34,7 @@ pub(super) struct SelectedProviderRoute {
     pub body: Bytes,
     pub automatic: bool,
     pub account_pool: Option<ProxyServiceConfig>,
+    pub continuation_account: Option<String>,
     pub account_ids: Option<Arc<std::collections::HashSet<String>>>,
 }
 
@@ -320,6 +321,7 @@ pub(super) fn select_provider_route(
         body,
         automatic: false,
         account_pool: None,
+        continuation_account: None,
         account_ids: None,
     })
 }
@@ -538,6 +540,7 @@ pub(super) async fn execute_provider(
         body: route.body,
         trace_id: trace_id.clone(),
         service_id: service.service.id.clone(),
+        continuation_account: route.continuation_account,
         account_pool: Some(
             route
                 .account_pool
@@ -1322,6 +1325,7 @@ fn remember_provider_client_context(
                 metadata.session_owner.clone(),
                 metadata.provider_id.clone(),
                 response_id,
+                metadata.account_id.clone(),
                 metadata.client_context.clone(),
             );
         }

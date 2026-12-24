@@ -223,6 +223,7 @@ mod tests {
             trace_id: "effort-scope-test".into(),
             service_id: "restricted-service".into(),
             account_pool: pool,
+            continuation_account: None,
             api_key_id: Some("restricted-key".into()),
             client_context: Default::default(),
         }

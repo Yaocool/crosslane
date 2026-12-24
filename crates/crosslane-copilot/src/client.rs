@@ -1869,6 +1869,26 @@ impl CopilotProvider {
         headers
     }
 
+    async fn request_account_ids(
+        &self,
+        pool: Option<&crosslane_core::config::ProxyServiceConfig>,
+        continuation: Option<&str>,
+    ) -> Result<Option<BTreeSet<String>>, ProviderError> {
+        let ids = self.pool_account_ids(pool).await;
+        let Some(account_id) = continuation else {
+            return Ok(ids);
+        };
+        // A previous response is never permission to bypass a tag or exclusion.
+        if ids.as_ref().is_some_and(|ids| !ids.contains(account_id)) {
+            return Err(ProviderError::new(
+                ProviderErrorKind::InvalidRequest,
+                StatusCode::NOT_FOUND,
+                "previous response account is no longer in this service",
+            ));
+        }
+        Ok(Some(BTreeSet::from([account_id.to_owned()])))
+    }
+
     async fn pool_account_ids(
         &self,
         pool: Option<&crosslane_core::config::ProxyServiceConfig>,
@@ -1899,6 +1919,7 @@ impl CopilotProvider {
             CopilotAccount,
             tokio::sync::OwnedSemaphorePermit,
             ProviderModel,
+            usize,
         ),
         ProviderError,
     > {
@@ -1945,6 +1966,9 @@ impl CopilotProvider {
             })
             .cloned()
             .collect::<Vec<_>>();
+        // Count only in-scope, protocol-capable choices. Once a native
+        // attempt fails we may still fall back to a bridge-capable account.
+        let eligible_count = accounts.len();
         // Native-capable accounts preserve fields with no portable equivalent
         // (for example Responses state); do not randomly adapt those requests.
         if accounts
@@ -2016,6 +2040,7 @@ impl CopilotProvider {
                     account.clone(),
                     permit,
                     capable_accounts[&account.id].clone(),
+                    eligible_count,
                 ));
             }
         }
@@ -2040,7 +2065,7 @@ impl CopilotProvider {
         })?;
         slot.mark_selected();
         let model = capable_accounts[&account.id].clone();
-        Ok((account, permit, model))
+        Ok((account, permit, model, eligible_count))
     }
 
     async fn execute_path(
@@ -2062,30 +2087,22 @@ impl CopilotProvider {
                 self.id
             )));
         }
-        let account_count = self
-            .accounts
-            .read()
-            .await
-            .iter()
-            .filter(|account| {
-                account.enabled
-                    && account
-                        .supported_models
-                        .iter()
-                        .any(|candidate| candidate == &request.model)
-            })
-            .count();
         // Freeze membership for this request, including failover retries.
-        let account_ids = self.pool_account_ids(request.account_pool.as_ref()).await;
+        let account_ids = self
+            .request_account_ids(
+                request.account_pool.as_ref(),
+                request.continuation_account.as_deref(),
+            )
+            .await?;
         let mut excluded = Vec::new();
         let mut last_error = None;
-        for _ in 0..account_count.max(1) {
-            let (account, permit, model) = match self
+        loop {
+            let (account, permit, model, eligible_count) = match self
                 .acquire_account(
                     &excluded,
                     &request.model,
                     request.protocol,
-                    fixed_path.is_some(),
+                    fixed_path.is_some() || request.continuation_account.is_some(),
                     account_ids.as_ref(),
                 )
                 .await
@@ -2103,7 +2120,7 @@ impl CopilotProvider {
                 account_id = %account.id,
                 model = %request.model,
                 attempt = excluded.len(),
-                max_attempts = account_count.max(1),
+                max_attempts = excluded.len() + eligible_count - 1,
                 "upstream account selected"
             );
             let upstream_protocol = if model.protocols.contains(&request.protocol) {
@@ -2238,7 +2255,7 @@ impl CopilotProvider {
                     );
                     self.set_account_runtime_error(&account.id, Some(error.to_string()))
                         .await;
-                    if provider_status_allows_failover(status) && excluded.len() < account_count {
+                    if provider_status_allows_failover(status) && eligible_count > 1 {
                         last_error = Some(error);
                         drop(permit);
                         if fixed_path.is_none() {
@@ -2562,7 +2579,7 @@ impl ProviderAdapter for CopilotProvider {
             )));
         }
         let account_ids = self.pool_account_ids(request.account_pool.as_ref()).await;
-        let (account, permit, model) = self
+        let (account, permit, model, _) = self
             .acquire_account(
                 &[],
                 &request.model,
@@ -3337,6 +3354,7 @@ mod tests {
                 trace_id: "cache-test".into(),
                 service_id: "test".into(),
                 account_pool: None,
+                continuation_account: None,
                 api_key_id: None,
                 client_context: Default::default(),
             };
@@ -3385,6 +3403,7 @@ mod tests {
             trace_id: "test".into(),
             service_id: "test".into(),
             account_pool: None,
+            continuation_account: None,
             api_key_id: None,
             client_context: Default::default(),
         };
@@ -3782,9 +3801,38 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             Arc::clone(&slots[&second.id])
         };
+        let pool = crosslane_core::config::ProxyServiceConfig {
+            allowed_providers: vec![provider.id.to_string()],
+            ..Default::default()
+        };
+        let allowed = provider
+            .request_account_ids(Some(&pool), Some(&first.id))
+            .await
+            .unwrap();
+        let selected = provider
+            .acquire_account(
+                &[],
+                "gpt-test",
+                ProviderProtocol::ClaudeMessages,
+                false,
+                allowed.as_ref(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(selected.0.id, first.id);
+        assert_eq!(selected.3, 1, "no other in-scope failover account");
+        drop(selected);
+        let mut excluded = pool;
+        excluded
+            .excluded_account_ids
+            .push(format!("{}/{}", provider.id, first.id));
+        assert!(provider
+            .request_account_ids(Some(&excluded), Some(&first.id))
+            .await
+            .is_err());
         first_slot.mark_selected();
 
-        let (idle, idle_permit, _) = provider
+        let (idle, idle_permit, _, _) = provider
             .acquire_account(
                 &[],
                 "gpt-test",
@@ -3795,7 +3843,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(idle.id, second.id);
-        let (less_busy, busy_permit, _) = provider
+        let (less_busy, busy_permit, _, _) = provider
             .acquire_account(
                 &[],
                 "gpt-test",
@@ -3832,7 +3880,7 @@ mod tests {
                     None,
                 )
                 .await
-                .map(|(account, permit, _)| (account.id, permit))
+                .map(|(account, permit, _, _)| (account.id, permit))
         });
         tokio::task::yield_now().await;
         drop(second_permits.pop());
@@ -3878,6 +3926,7 @@ mod tests {
                         trace_id: "deny-test".into(),
                         service_id: "test".into(),
                         account_pool: None,
+                        continuation_account: None,
                         api_key_id: None,
                         client_context: Default::default(),
                     };
@@ -3964,6 +4013,7 @@ mod tests {
                             trace_id: "bridge-test".into(),
                             service_id: "test".into(),
                             account_pool: None,
+                            continuation_account: None,
                             api_key_id: None,
                             client_context: Default::default(),
                         })
@@ -4055,6 +4105,7 @@ mod tests {
             trace_id: "native-responses-identity".into(),
             service_id: "test".into(),
             account_pool: None,
+            continuation_account: None,
             api_key_id: None,
             client_context: Default::default(),
         }).await.unwrap();
@@ -4505,6 +4556,7 @@ mod tests {
                 trace_id: "trace-missing".into(),
                 service_id: "svc-test".into(),
                 account_pool: None,
+                continuation_account: None,
                 api_key_id: Some("ak-test".into()),
                 client_context: Default::default(),
             })
@@ -4531,6 +4583,7 @@ mod tests {
                 trace_id: "trace-test".into(),
                 service_id: "svc-test".into(),
                 account_pool: None,
+                continuation_account: None,
                 api_key_id: Some("ak-test".into()),
                 client_context: Default::default(),
             })
@@ -4945,6 +4998,7 @@ mod tests {
                     trace_id: "trace-messages".into(),
                     service_id: "svc-test".into(),
                     account_pool: None,
+                    continuation_account: None,
                     api_key_id: Some("ak-test".into()),
                     client_context: Default::default(),
                 },
@@ -4961,6 +5015,7 @@ mod tests {
                     trace_id: "trace-responses".into(),
                     service_id: "svc-test".into(),
                     account_pool: None,
+                    continuation_account: None,
                     api_key_id: Some("ak-test".into()),
                     client_context: Default::default(),
                 },
@@ -4977,6 +5032,7 @@ mod tests {
                     trace_id: "trace-count".into(),
                     service_id: "svc-test".into(),
                     account_pool: None,
+                    continuation_account: None,
                     api_key_id: Some("ak-test".into()),
                     client_context: Default::default(),
                 },
@@ -5061,6 +5117,7 @@ mod tests {
             trace_id: "trace-health".into(),
             service_id: "svc-test".into(),
             account_pool: None,
+            continuation_account: None,
             api_key_id: Some("ak-test".into()),
             client_context: Default::default(),
         };

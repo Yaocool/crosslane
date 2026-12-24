@@ -73,11 +73,15 @@ fn response_client_attribution_is_owner_provider_scoped_expiring_and_bounded() {
         owner.clone(),
         "copilot".into(),
         "resp_1".into(),
+        "account-a".into(),
         context.clone(),
     );
     assert_eq!(
         store.get(&owner, "copilot", "resp_1"),
-        Some(context.clone())
+        Some(ResponseOrigin {
+            account_id: "account-a".into(),
+            context: context.clone()
+        })
     );
     assert!(store.get(&owner, "other-provider", "resp_1").is_none());
     for other in [
@@ -91,6 +95,7 @@ fn response_client_attribution_is_owner_provider_scoped_expiring_and_bounded() {
             owner.clone(),
             "copilot".into(),
             format!("resp_{index}"),
+            "account-a".into(),
             context.clone(),
         );
     }

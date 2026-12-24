@@ -298,6 +298,7 @@ pub(super) async fn plan(
             body: body.clone(),
             automatic: true,
             account_pool: Some(frozen),
+            continuation_account: None,
             account_ids: (provider.kind == "kiro").then(|| Arc::new(kiro_ids)),
         };
         routes.push((

@@ -34,10 +34,16 @@ const RESPONSES_STORE_FAILED: &str =
 /// Keep no prompts here, respect `store: false`, and bound TTL/cardinality.
 #[derive(Clone, Default)]
 pub(crate) struct ResponseClientContexts {
-    entries: Arc<Mutex<HashMap<ResponseContextKey, (ClientContext, Instant)>>>,
+    entries: Arc<Mutex<HashMap<ResponseContextKey, (ResponseOrigin, Instant)>>>,
 }
 
 type ResponseContextKey = (ResponsesSessionOwner, String, String);
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ResponseOrigin {
+    pub account_id: String,
+    pub context: ClientContext,
+}
 
 impl ResponseClientContexts {
     pub(crate) fn get(
@@ -45,7 +51,7 @@ impl ResponseClientContexts {
         owner: &ResponsesSessionOwner,
         provider_id: &str,
         response_id: &str,
-    ) -> Option<ClientContext> {
+    ) -> Option<ResponseOrigin> {
         let mut entries = self.entries.lock().ok()?;
         entries.retain(|_, (_, seen)| seen.elapsed() < RESPONSES_SESSION_TTL);
         let (context, seen) = entries.get_mut(&(
@@ -62,6 +68,7 @@ impl ResponseClientContexts {
         owner: ResponsesSessionOwner,
         provider_id: String,
         response_id: String,
+        account_id: String,
         context: ClientContext,
     ) {
         // Even an anonymous client needs its native continuation ID to retain
@@ -83,7 +90,16 @@ impl ResponseClientContexts {
                 entries.remove(&oldest);
             }
         }
-        entries.insert(key, (context, Instant::now()));
+        entries.insert(
+            key,
+            (
+                ResponseOrigin {
+                    account_id,
+                    context,
+                },
+                Instant::now(),
+            ),
+        );
     }
 }
 

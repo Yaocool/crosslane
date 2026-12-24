@@ -1663,7 +1663,7 @@ pub(super) async fn handle_openai_route(
     path: String,
     headers: HeaderMap,
     original_body: Bytes,
-    provider_route: SelectedProviderRoute,
+    mut provider_route: SelectedProviderRoute,
     authenticated_key: Option<crate::meter::AuthenticatedApiKey>,
     connection_guard: crate::state::AdmissionGuard,
     admission_guard: crate::state::AdmissionGuard,
@@ -1707,9 +1707,14 @@ pub(super) async fn handle_openai_route(
                     provider_route.provider_id.as_str(),
                     &previous_id,
                 ) {
-                    client_context.inherit(&previous).map_err(|message| {
-                        ApiError::new(StatusCode::BAD_REQUEST, message, ErrorFormat::OpenAi)
-                    })?;
+                    if !previous.account_id.is_empty() {
+                        provider_route.continuation_account = Some(previous.account_id);
+                    }
+                    client_context
+                        .inherit(&previous.context)
+                        .map_err(|message| {
+                            ApiError::new(StatusCode::BAD_REQUEST, message, ErrorFormat::OpenAi)
+                        })?;
                 }
             }
         }

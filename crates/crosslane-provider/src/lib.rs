@@ -34,6 +34,8 @@ pub struct ProviderRequest {
     pub service_id: String,
     /// Immutable service membership rules for account selection and failover.
     pub account_pool: Option<crosslane_core::config::ProxyServiceConfig>,
+    /// Origin of a stored native response. Narrows, never expands, account_pool.
+    pub continuation_account: Option<String>,
     pub api_key_id: Option<String>,
     /// Shared anonymous client attribution, available with every build.
     pub client_context: crosslane_core::client_context::ClientContext,

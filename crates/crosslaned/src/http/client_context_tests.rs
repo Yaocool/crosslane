@@ -250,6 +250,12 @@ async fn provider_responses_inherit_identity_for_json_and_streaming_tool_continu
         assert_eq!(response.status(), StatusCode::OK);
         let _ = body_json(response).await;
         assert_eq!(provider.requests.lock().unwrap()[1].client_context, context);
+        assert_eq!(
+            provider.requests.lock().unwrap()[1]
+                .continuation_account
+                .as_deref(),
+            Some("shared-account")
+        );
         // Root transport EOF is polled only after the tool continuation has
         // already arrived, exercising the completed-event/next-request race.
         if let Some(stream) = pending_stream.as_mut() {
