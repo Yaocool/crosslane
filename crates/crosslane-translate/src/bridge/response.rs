@@ -463,7 +463,15 @@ pub fn translate_error(body: &Value, to: ProviderProtocol) -> Value {
     let kind = error["type"].as_str().unwrap_or("api_error");
     match to {
         ProviderProtocol::ClaudeMessages => {
-            json!({"type":"error","error":{"type":kind,"message":message}})
+            let mut translated = json!({"type":"error","error":{"type":kind,"message":message}});
+            // A generic "Access denied" is ambiguous without the provider's code.
+            if let Some(code) = error
+                .get("code")
+                .filter(|code| code.is_string() || code.is_number())
+            {
+                translated["error"]["code"] = code.clone();
+            }
+            translated
         }
         _ => {
             json!({"error":{"type":kind,"message":message,"code":error["code"],"param":error["param"]}})

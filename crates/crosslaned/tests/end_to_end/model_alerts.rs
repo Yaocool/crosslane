@@ -300,11 +300,14 @@ async fn copilot_reports_request_failure_once_then_an_independent_catalog_loss()
         refresh(&daemon, "copilot").await["supported_models"],
         json!(["gpt-other", "gpt-test"])
     );
+    // Only the machine-readable code identifies the failure. It must
+    // survive the Chat-to-Messages bridge before alert classification.
     for _ in 0..2 {
         let response = reqwest::Client::new()
-            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
             .bearer_auth(daemon.api_key.as_deref().unwrap())
-            .json(&json!({"model":"gpt-test","messages":[{"role":"user","content":"hello"}]}))
+            .header("anthropic-version", "2023-06-01")
+            .json(&json!({"model":"copilot/gpt-test","max_tokens":32,"messages":[{"role":"user","content":"hello"}]}))
             .send()
             .await
             .unwrap();
