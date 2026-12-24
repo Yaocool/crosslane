@@ -34,6 +34,12 @@ struct PendingAlert {
     destination: String,
     account: String,
     detail: String,
+    #[serde(default)]
+    observed_at: Option<i64>,
+    #[serde(default)]
+    affected: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    recovered: BTreeSet<String>,
     // Recovery only needs scoped IDs. Never persist email, credentials, or
     // raw error responses alongside the alert.
     #[serde(skip)]
@@ -44,19 +50,52 @@ struct PendingAlert {
 
 impl PendingAlert {
     fn event(&self) -> WebhookEvent {
-        let mut event = WebhookEvent::new(
-            WebhookEventKind::AccountModelUnavailable,
-            "Crosslane 账号模型不可用",
-            format!(
-                "- **实例/账号：** `{}` {}\n{}",
-                markdown_code(&self.account),
-                markdown_code(&self.name),
-                self.detail
-            ),
+        let observed = self.observed_at.map_or_else(
+            || "历史告警补发，原记录无时间，当前状态待确认".to_owned(),
+            |at| {
+                let seconds = at.rem_euclid(86400);
+                format!(
+                    "{} {:02}:{:02}:{:02} UTC",
+                    crate::meter::utc_day(at),
+                    seconds / 3600,
+                    seconds / 60 % 60,
+                    seconds % 60
+                )
+            },
         );
+        let mut message = format!(
+            "- **实例/账号：** `{}` {}\n- **发现时间：** {}\n{}",
+            markdown_code(&self.account),
+            markdown_code(&self.name),
+            observed,
+            self.detail
+        );
+        if !self.recovered.is_empty() {
+            message.push_str(&format!(
+                "\n- **此后已恢复：** {}",
+                model_list(&self.recovered)
+            ));
+        }
+        let title = if !self.recovered.is_empty() && self.recovered == self.affected {
+            "Crosslane 账号模型不可用（已恢复）"
+        } else {
+            "Crosslane 账号模型不可用"
+        };
+        let mut event =
+            WebhookEvent::new(WebhookEventKind::AccountModelUnavailable, title, message);
+        if let Some(at) = self.observed_at {
+            event.timestamp = at;
+        }
         event.account_id = Some(self.account.clone());
         event
     }
+}
+
+fn model_list(ids: &BTreeSet<String>) -> String {
+    ids.iter()
+        .map(|id| format!("`{}`", markdown_code(id)))
+        .collect::<Vec<_>>()
+        .join("、")
 }
 
 pub(crate) struct ModelAlerts {
@@ -267,16 +306,16 @@ impl ModelAlerts {
                             .get(&key)
                             .is_some_and(|failed| failed.contains(*id))
                     })
-                    .map(|id| format!("`{}`", markdown_code(id)))
-                    .collect::<Vec<_>>();
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
                 if !lost.is_empty() {
                     let detail = format!(
                         "- **模型数量：** {} → {}\n- **从上游目录消失：** {}",
                         previous.len(),
                         models.len(),
-                        lost.join("、")
+                        model_list(&lost)
                     );
-                    self.enqueue(&mut state, &key, name, &detail);
+                    self.enqueue(&mut state, &key, name, &detail, &lost);
                 }
             }
             // Once absent, the catalog itself suppresses further failures.
@@ -287,7 +326,22 @@ impl ModelAlerts {
                     state.failures.remove(&key);
                 }
             }
-            state.catalogs.insert(key, models);
+            // A still-advertised model can fail generation. Only a genuine
+            // reappearance or a successful request establishes recovery.
+            let Observations {
+                catalogs, pending, ..
+            } = &mut *state;
+            if let Some(previous) = catalogs.get(&key) {
+                for item in pending.values_mut().filter(|item| item.account == key) {
+                    item.recovered.extend(
+                        item.affected
+                            .iter()
+                            .filter(|id| models.contains(*id) && !previous.contains(*id))
+                            .cloned(),
+                    );
+                }
+            }
+            catalogs.insert(key, models);
         }
         self.changed();
     }
@@ -330,7 +384,13 @@ impl ModelAlerts {
             "- **请求时上游报告模型不可用：** `{}`",
             markdown_code(model)
         );
-        if self.enqueue(&mut state, &key, "", &detail) {
+        if self.enqueue(
+            &mut state,
+            &key,
+            "",
+            &detail,
+            &BTreeSet::from([model.to_owned()]),
+        ) {
             state
                 .failures
                 .entry(key)
@@ -389,10 +449,19 @@ impl ModelAlerts {
 
     pub(crate) fn success(&self, provider: &str, account: &str, model: &str) {
         let mut state = self.lock();
-        if state.failures.is_empty() {
+        if state.failures.is_empty() && state.pending.is_empty() {
             return;
         }
         let key = format!("{provider}/{account}");
+        for item in state
+            .pending
+            .values_mut()
+            .filter(|item| item.account == key)
+        {
+            if item.affected.contains(model) && item.recovered.insert(model.to_owned()) {
+                self.changed();
+            }
+        }
         if let Some(failed) = state.failures.get_mut(&key) {
             if failed.remove(model) {
                 self.changed();
@@ -403,7 +472,14 @@ impl ModelAlerts {
         }
     }
 
-    fn enqueue(&self, state: &mut Observations, key: &str, name: &str, detail: &str) -> bool {
+    fn enqueue(
+        &self,
+        state: &mut Observations,
+        key: &str,
+        name: &str,
+        detail: &str,
+        affected: &BTreeSet<String>,
+    ) -> bool {
         let targets: BTreeSet<_> = self
             .notifier
             .read()
@@ -413,6 +489,7 @@ impl ModelAlerts {
         if targets.is_empty() {
             return false;
         }
+        let observed_at = Some(crate::meter::now_secs());
         for destination in targets {
             state.pending.insert(
                 uuid::Uuid::new_v4().to_string(),
@@ -421,6 +498,9 @@ impl ModelAlerts {
                     account: key.to_owned(),
                     name: name.to_owned(),
                     detail: detail.to_owned(),
+                    observed_at,
+                    affected: affected.clone(),
+                    recovered: BTreeSet::new(),
                     retry_at: None,
                 },
             );
@@ -603,6 +683,13 @@ mod tests {
             && log.error.as_deref() == Some("Feishu code 19021")));
         assert!(logs.iter().any(|log| log.target == "signed" && log.success));
         assert_eq!(alerts.lock().pending.len(), 2);
+        alerts.catalog(
+            "kiro",
+            "id",
+            "private@example.test",
+            BTreeSet::from(["gone".into()]),
+        );
+        alerts.flush().await;
         let persisted = std::fs::read_to_string(&file).unwrap();
         for sensitive in [
             "private@example.test",
@@ -617,13 +704,20 @@ mod tests {
         assert!(restarted.lock().pending.is_empty());
         let (again, _) = make();
         assert!(again.lock().pending.is_empty());
-        again.catalog("kiro", "id", "private@example.test", BTreeSet::new());
+        again.catalog(
+            "kiro",
+            "id",
+            "private@example.test",
+            BTreeSet::from(["gone".into()]),
+        );
         again.unavailable("team", "other", "model-b");
         again.drain().await;
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 3);
-        for request in requests {
+        for (index, request) in requests.into_iter().enumerate() {
             let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert!(body["card"].to_string().contains("发现时间"));
+            assert_eq!(body["card"].to_string().contains("此后已恢复"), index == 2);
             let signed = request.url.path() == "/signed";
             assert_eq!(body.get("sign").is_some(), signed);
             assert_eq!(body.get("timestamp").is_some(), signed);
@@ -683,6 +777,25 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn delayed_alerts_include_the_original_time_and_partial_recovery() {
+        let mut pending: PendingAlert = serde_json::from_value(json!({
+            "account":"kiro/a","destination":"ops","detail":"two lost"
+        }))
+        .unwrap();
+        assert!(pending.event().message.contains("历史告警补发"));
+        pending.observed_at = Some(1_700_000_000);
+        pending.affected = BTreeSet::from(["a".into(), "b".into()]);
+        pending.recovered.insert("a".into());
+        let event = pending.event();
+        assert_eq!(event.timestamp, 1_700_000_000);
+        assert!(event.message.contains("2023-11-14 22:13:20 UTC"));
+        assert!(event.message.contains("此后已恢复"));
+        assert!(!event.title.contains("已恢复"));
+        pending.recovered.insert("b".into());
+        assert!(pending.event().title.contains("已恢复"));
     }
 
     #[test]

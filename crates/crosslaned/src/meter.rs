@@ -1034,7 +1034,7 @@ pub(crate) fn constant_time_eq(expected: &str, presented: &str) -> bool {
     difference == 0
 }
 
-fn utc_day(timestamp: i64) -> String {
+pub(crate) fn utc_day(timestamp: i64) -> String {
     let days = timestamp.div_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02}")

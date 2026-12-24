@@ -738,6 +738,14 @@ fn aggregate_account_events(mut deliveries: Vec<Delivery>) -> Delivery {
     }
     let count = messages.len();
     let mut first = deliveries.remove(0);
+    // An aggregated batch may contain both recovered and current outages.
+    if first.event.kind == WebhookEventKind::AccountModelUnavailable
+        && deliveries
+            .iter()
+            .any(|item| item.event.title != first.event.title)
+    {
+        first.event.title = "Crosslane 账号模型不可用记录".into();
+    }
     for delivery in deliveries {
         first.receipts.extend(delivery.receipts);
         first.marks.extend(delivery.marks);
