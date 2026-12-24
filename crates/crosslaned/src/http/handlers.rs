@@ -353,6 +353,7 @@ mod hosted_web;
 mod provider_balance;
 mod provider_gateway;
 mod request;
+mod usage_envelope;
 
 use request::{handle_claude, handle_openai};
 #[cfg(test)]

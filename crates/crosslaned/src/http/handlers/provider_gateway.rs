@@ -13,6 +13,7 @@ use crosslane_translate::model::{
 use futures::StreamExt;
 use serde_json::Value;
 
+use super::usage_envelope::UsageEnvelope;
 use super::{ApiError, ErrorFormat, RequestDiagnostics, RequestLog, ServiceHttpState};
 use crate::meter::{AuthenticatedApiKey, CreditReservation, ProviderBilling, UsageRecord};
 use crate::state::{AdmissionGuard, AppState};
@@ -1167,21 +1168,17 @@ fn copilot_billing(value: &Value) -> Option<ProviderBilling> {
 #[derive(Default)]
 pub(super) struct ProviderUsageScanner {
     protocol: Option<ProviderProtocol>,
-    pending: Vec<u8>,
-    event_data: Vec<u8>,
-    line_overflowed: bool,
-    event_overflowed: bool,
+    envelope: UsageEnvelope,
+    // JSON starts with an object/array. Otherwise consume SSE framing,
+    // retaining only the data field of each line, even across chunk splits.
+    json: bool,
+    sse: bool,
+    prefix_len: usize,
     skip_lf: bool,
-    json_body: Vec<u8>,
-    json_overflowed: bool,
-    is_sse: bool,
     usage: ProviderUsage,
 }
 
 impl ProviderUsageScanner {
-    const MAX_LINE_BYTES: usize = 128 * 1024;
-    const MAX_EVENT_BYTES: usize = 128 * 1024;
-
     fn for_protocol(protocol: ProviderProtocol) -> Self {
         Self {
             protocol: Some(protocol),
@@ -1190,121 +1187,63 @@ impl ProviderUsageScanner {
     }
 
     pub(super) fn push(&mut self, bytes: &[u8]) {
-        if !self.is_sse && !self.json_overflowed {
-            if self.json_body.len().saturating_add(bytes.len()) <= Self::MAX_EVENT_BYTES {
-                self.json_body.extend_from_slice(bytes);
-            } else {
-                self.json_body.clear();
-                self.json_overflowed = true;
-            }
-        }
-        for byte in bytes {
-            if self.skip_lf {
-                self.skip_lf = false;
-                if *byte == b'\n' {
+        const DATA: &[u8] = b"data:";
+        for &byte in bytes {
+            if !self.sse && !self.json {
+                if byte.is_ascii_whitespace() {
                     continue;
                 }
+                self.json = matches!(byte, b'{' | b'[');
+                self.sse = !self.json;
+            }
+            if self.json {
+                self.envelope.push(byte);
+                continue;
+            }
+            if std::mem::take(&mut self.skip_lf) && byte == b'\n' {
+                continue;
             }
             if matches!(byte, b'\r' | b'\n') {
-                self.skip_lf = *byte == b'\r';
-                if !self.line_overflowed {
-                    let line = std::mem::take(&mut self.pending);
-                    self.consume_line(&line);
-                } else {
-                    self.pending.clear();
-                    self.event_data.clear();
-                    self.event_overflowed = true;
+                self.skip_lf = byte == b'\r';
+                if self.prefix_len == 0 {
+                    self.consume_event();
                 }
-                self.line_overflowed = false;
-            } else if self.pending.len() < Self::MAX_LINE_BYTES {
-                self.pending.push(*byte);
+                self.prefix_len = 0;
+            } else if self.prefix_len == DATA.len() {
+                self.envelope.push(byte);
+            } else if DATA.get(self.prefix_len) == Some(&byte) {
+                self.prefix_len += 1;
+                if self.prefix_len == DATA.len() && !self.envelope.is_empty() {
+                    // Compatible servers sometimes omit the blank separator.
+                    // Join incomplete JSON across multiple data fields.
+                    if let Some(value) = self.envelope.value() {
+                        self.merge_event(&value);
+                    } else {
+                        self.envelope.push(b'\n');
+                    }
+                }
             } else {
-                self.line_overflowed = true;
+                self.prefix_len = DATA.len() + 1;
             }
         }
     }
 
-    fn consume_line(&mut self, line: &[u8]) {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if [b"data:".as_slice(), b"event:", b"id:", b"retry:", b":"]
-            .iter()
-            .any(|prefix| line.starts_with(prefix))
-        {
-            self.is_sse = true;
-            self.json_body.clear();
-        }
-        if line.is_empty() {
-            self.consume_event();
-            return;
-        }
-        if line.starts_with(b":") {
-            return;
-        }
-        if let Some(payload) = line.strip_prefix(b"data:") {
-            let payload = payload.strip_prefix(b" ").unwrap_or(payload);
-            // Some compatible upstreams omit the blank line between events.
-            // A complete prior JSON value is therefore an implicit boundary;
-            // an incomplete value remains a standards-compliant multiline
-            // data field and is joined with a newline below.
-            if !self.event_data.is_empty()
-                && serde_json::from_slice::<Value>(&self.event_data).is_ok()
-            {
-                self.consume_event();
-            }
-            let extra = usize::from(!self.event_data.is_empty());
-            if self
-                .event_data
-                .len()
-                .saturating_add(payload.len())
-                .saturating_add(extra)
-                > Self::MAX_EVENT_BYTES
-            {
-                self.event_data.clear();
-                self.event_overflowed = true;
-                return;
-            }
-            if !self.event_data.is_empty() {
-                self.event_data.push(b'\n');
-            }
-            self.event_data.extend_from_slice(payload);
-        }
-        // JSON bodies are observed as complete envelopes in finish(). A
-        // compact nested tool/business object on its own line is not usage.
+    fn merge_event(&mut self, value: &Value) {
+        self.usage
+            .merge(ProviderUsage::from_value_for_protocol(value, self.protocol));
+        self.envelope = UsageEnvelope::default();
     }
 
     fn consume_event(&mut self) {
-        if self.event_overflowed {
-            self.event_data.clear();
-            self.event_overflowed = false;
-            return;
+        if let Some(value) = self.envelope.value() {
+            self.merge_event(&value);
+        } else {
+            self.envelope = UsageEnvelope::default();
         }
-        if self.event_data.is_empty() || self.event_data == b"[DONE]" {
-            self.event_data.clear();
-            return;
-        }
-        if let Ok(value) = serde_json::from_slice::<Value>(&self.event_data) {
-            self.usage.merge(ProviderUsage::from_value_for_protocol(
-                &value,
-                self.protocol,
-            ));
-        }
-        self.event_data.clear();
     }
 
     fn finish(mut self) -> ProviderUsage {
-        if !self.pending.is_empty() && !self.line_overflowed {
-            let pending = std::mem::take(&mut self.pending);
-            self.consume_line(&pending);
-        }
         self.consume_event();
-        if !self.is_sse && !self.json_overflowed {
-            if let Ok(value) = serde_json::from_slice::<Value>(&self.json_body) {
-                self.usage.merge(ProviderUsage::from_value_for_protocol(
-                    &value,
-                    self.protocol,
-                ));
-            }
-        }
         self.usage
     }
 
@@ -2056,6 +1995,30 @@ mod tests {
             full.input_tokens, 1000,
             "OpenAI input already includes caches"
         );
+    }
+
+    #[test]
+    fn large_json_and_sse_keep_usage_without_counting_generated_content() {
+        let generated = r#"\" ] } { "usage":{"input_tokens":999} 中文"#.repeat(5000);
+        let value = serde_json::json!({
+            "choices":[{"message":{"content":generated}},[{"usage":{"output_tokens":999}}]],
+            "padding":generated,
+            "usage":{"prompt_tokens":30,"completion_tokens":11},
+            "copilot_usage":{"total_nano_aiu":5000}
+        });
+        for body in [
+            value.to_string(),
+            format!("data: {value}\r\n\r\ndata: [DONE]\n\n"),
+        ] {
+            let mut scanner = ProviderUsageScanner::default();
+            for bytes in body.as_bytes().chunks(173) {
+                scanner.push(bytes);
+            }
+            let usage = scanner.finish();
+            assert_eq!((usage.input_tokens, usage.output_tokens), (30, 11));
+            assert_eq!(usage.billing.unwrap().amount, Some(5000));
+            assert!(usage.error.is_none());
+        }
     }
 
     #[test]
