@@ -279,6 +279,11 @@ async fn independent_status_listener_survives_service_changes_and_checks_each_po
             .as_str()
             .unwrap()
             .contains("team-b has no available account")));
+    let status = expect_ok(daemon.call("status", serde_json::json!({})).await);
+    assert_eq!(status["ready"], false);
+    assert!(status["readiness_reasons"]
+        .to_string()
+        .contains("team-b has no available account"));
     let health: serde_json::Value = client
         .get(format!("{status_url}/health"))
         .send()

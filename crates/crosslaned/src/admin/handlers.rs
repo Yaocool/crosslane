@@ -723,12 +723,6 @@ async fn handle_status(state: &Arc<AppState>, params: serde_json::Value) -> Hand
             .filter(|account| account.health == health)
             .count()
     };
-    let available_accounts = account_list
-        .accounts
-        .iter()
-        .filter(|account| account.enabled && account.health == "available")
-        .map(|account| account.provider_id.as_str())
-        .collect::<BTreeSet<_>>();
     let hint = if total == 0 {
         if legacy_kiro_only {
             Some("无可用账号，请先添加：crosslane account import".to_string())
@@ -778,52 +772,45 @@ async fn handle_status(state: &Arc<AppState>, params: serde_json::Value) -> Hand
         ));
     }
     let mut readiness_providers = BTreeSet::new();
-    if legacy_kiro_only {
-        if enabled_services > 0 && !available_accounts.contains("kiro") {
-            readiness_reasons.push("no account is currently available".to_string());
-        }
-        readiness_providers.insert("kiro".to_string());
-    } else {
-        for service in services.iter().filter(|service| service.enabled) {
-            let allowed = if service.allowed_providers.is_empty() {
-                vec!["kiro"]
-            } else {
-                service
-                    .allowed_providers
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-            };
-            let relevant = allowed
-                .into_iter()
-                .filter(|provider| {
-                    provider_filter
-                        .as_deref()
-                        .is_none_or(|selected| *provider == selected)
-                })
-                .collect::<Vec<_>>();
-            readiness_providers.extend(relevant.iter().map(|provider| (*provider).to_string()));
-            let service_config = config
-                .proxy_service
+    for service in services.iter().filter(|service| service.enabled) {
+        let allowed = if service.allowed_providers.is_empty() {
+            vec!["kiro"]
+        } else {
+            service
+                .allowed_providers
                 .iter()
-                .find(|configured| configured.id == service.id);
-            if !account_list.accounts.iter().any(|account| {
-                account.enabled
-                    && account.health == "available"
-                    && relevant.contains(&account.provider_id.as_str())
-                    && service_config.is_some_and(|configured| {
-                        configured.includes_provider_account(
-                            &account.provider_id,
-                            &account.id,
-                            &account.tags,
-                        )
-                    })
-            }) {
-                readiness_reasons.push(format!(
-                    "proxy service {} has no available account in its provider scope",
-                    service.name
-                ));
-            }
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        };
+        let relevant = allowed
+            .into_iter()
+            .filter(|provider| {
+                provider_filter
+                    .as_deref()
+                    .is_none_or(|selected| *provider == selected)
+            })
+            .collect::<Vec<_>>();
+        readiness_providers.extend(relevant.iter().map(|provider| (*provider).to_string()));
+        let service_config = config
+            .proxy_service
+            .iter()
+            .find(|configured| configured.id == service.id);
+        if !account_list.accounts.iter().any(|account| {
+            account.enabled
+                && account.health == "available"
+                && relevant.contains(&account.provider_id.as_str())
+                && service_config.is_some_and(|configured| {
+                    configured.includes_provider_account(
+                        &account.provider_id,
+                        &account.id,
+                        &account.tags,
+                    )
+                })
+        }) {
+            readiness_reasons.push(format!(
+                "proxy service {} has no available account in its provider scope",
+                service.name
+            ));
         }
     }
     for (provider, error) in &account_list.errors {
