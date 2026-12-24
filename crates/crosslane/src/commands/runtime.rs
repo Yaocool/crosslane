@@ -2199,22 +2199,8 @@ async fn mutate_config_with(
         toml::from_str(&output).context("修改后的配置无法解析")?;
     config.validate().context("修改后的配置校验失败")?;
     crosslane_store::atomic::write_bytes_atomically(&path, output.as_bytes(), Some(0o600)).await?;
-    let result = reload_forced_while_locked(client, force).await?;
-    if result.applied {
-        return Ok(());
-    }
-    crosslane_store::atomic::write_bytes_atomically(&path, raw.as_bytes(), Some(0o600)).await?;
-    let rollback = reload_rollback_while_locked(client).await?;
-    if !rollback.applied {
-        return Err(anyhow!(
-            "配置重载失败且回滚后的配置也无法重载: {}",
-            rollback.error.unwrap_or_else(|| "unknown".into())
-        ));
-    }
-    Err(anyhow!(
-        "配置重载失败，磁盘文件已回滚: {}",
-        result.error.unwrap_or_else(|| "unknown".into())
-    ))
+    reload_edited_config(client, &path, raw.as_bytes(), force).await?;
+    Ok(())
 }
 
 fn string_array_value(values: &[String]) -> toml::Value {

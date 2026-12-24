@@ -2209,6 +2209,30 @@ async fn diagnose_all_honors_human_output_mode() {
 }
 
 #[tokio::test]
+async fn config_mutations_restore_the_original_file_on_reload_rpc_errors() {
+    let workspace = tempfile::tempdir().unwrap();
+    let config = workspace.path().join("config.toml");
+    let original = "# keep this comment and exact layout\n[server]\nport=5580\n";
+    fs::write(&config, original).unwrap();
+    let (output, requests) = run_in_workspace(workspace.path(), &[
+        "alert", "add", "--name", "robot", "--platform", "feishu",
+        "--webhook-url", "https://example.com/hook", "--event","token-refresh-failed",
+    ], vec![
+        json!({"config_file":config, "accounts_file":"","daily_file":"","stats_file":"","admin_socket":""}),
+        Value::Null, // missing RPC response data, no applied flag
+        json!({"applied":true}),
+    ]).await;
+    assert!(!output.status.success());
+    assert_eq!(requests[2].method, method::CONFIG_RELOAD);
+    assert!(
+        stderr(&output).contains("磁盘文件已回滚"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fs::read_to_string(config).unwrap(), original);
+}
+
+#[tokio::test]
 async fn alert_feishu_sign_can_be_added_rotated_and_cleared() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let config_file = workspace.path().join("config.toml");
