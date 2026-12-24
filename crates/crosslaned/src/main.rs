@@ -126,6 +126,11 @@ async fn main() -> Result<()> {
     let status = state.status_http.run(Arc::clone(&state));
     let result = tokio::try_join!(admin, status).map(|((), ())| ());
     shutdown.cancel();
+    // Let HTTP handlers finish before the last usage and alert checkpoint.
+    state
+        .proxy_services
+        .reconcile(Arc::clone(&state), &[])
+        .await;
     tasks::flush_before_shutdown(&state).await;
     result
 }

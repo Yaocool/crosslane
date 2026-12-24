@@ -752,14 +752,15 @@ pub(super) async fn execute_provider(
             Body::from(bytes)
         }
         ProviderResponseBody::Stream(mut upstream) => {
-            #[cfg(feature = "crs")]
             let mut finalizer = ProviderStreamFinalizer {
                 state: Arc::clone(&state),
                 metadata: metadata.clone(),
                 usage: ProviderUsageScanner::for_protocol(protocol),
+                #[cfg(feature = "crs")]
                 claude: observe_claude.then(super::super::crs::ClaudeStreamState::default),
                 reservation: Some(reservation),
                 failure: None,
+                #[cfg(feature = "crs")]
                 stats_attempt: crate::stats::RequestStatsAttempt::current(),
             };
             let stream = async_stream::stream! {
@@ -767,12 +768,9 @@ pub(super) async fn execute_provider(
                 let _admission_guard = admission_guard;
                 let mut stream_error = None;
                 let mut chat_usage_filter = omit_chat_usage.then(super::super::chat_usage::ChatUsageFilter::default);
-                #[cfg(not(feature = "crs"))]
-                let mut usage = ProviderUsageScanner::for_protocol(protocol);
                 while let Some(chunk) = upstream.next().await {
                     match chunk {
                         Ok(bytes) => {
-                            #[cfg(feature = "crs")]
                             let usage = &mut finalizer.usage;
                             usage.push(&bytes);
                             // Persist attribution before the completed event
@@ -786,8 +784,7 @@ pub(super) async fn execute_provider(
                                     Ok(output) => Bytes::from(output),
                                     Err(message) => {
                                         stream_error = Some(message.to_owned());
-                                        #[cfg(feature = "crs")]
-                                        { finalizer.failure = stream_error.clone(); }
+                                        finalizer.failure = stream_error.clone();
                                         yield Err(ProviderError::new(ProviderErrorKind::Upstream, StatusCode::BAD_GATEWAY, message));
                                         break;
                                     }
@@ -797,8 +794,7 @@ pub(super) async fn execute_provider(
                         },
                         Err(error) => {
                             stream_error = Some(error.to_string());
-                            #[cfg(feature = "crs")]
-                            { finalizer.failure = stream_error.clone(); }
+                            finalizer.failure = stream_error.clone();
                             yield Err(error);
                             break;
                         }
@@ -811,21 +807,10 @@ pub(super) async fn execute_provider(
                     }
                 }
                 #[cfg(feature = "crs")]
-                {
-                    if stream_error.is_none() && finalizer.claude.as_ref().is_some_and(super::super::crs::ClaudeStreamState::incomplete) {
-                        stream_error = Some("upstream event stream ended before message completion".into());
-                    }
-                    if let Some(task) = finalizer.finish(stream_error) { let _ = task.await; }
+                if stream_error.is_none() && finalizer.claude.as_ref().is_some_and(super::super::crs::ClaudeStreamState::incomplete) {
+                    stream_error = Some("upstream event stream ended before message completion".into());
                 }
-                #[cfg(not(feature = "crs"))]
-                record_provider_request(
-                    &state,
-                    &metadata,
-                    usage.finish(),
-                    stream_error,
-                    reservation,
-                )
-                .await;
+                if let Some(task) = finalizer.finish(stream_error) { let _ = task.await; }
             };
             Body::from_stream(stream)
         }
@@ -889,18 +874,18 @@ struct ProviderRequestMetadata {
 /// Body cancellation can drop an async generator at any yield. Keep ownership
 /// of its reservation outside that generator and transfer final persistence to
 /// a task exactly once, with the usage observed before the last yield.
-#[cfg(feature = "crs")]
 struct ProviderStreamFinalizer {
     state: Arc<AppState>,
     metadata: ProviderRequestMetadata,
     usage: ProviderUsageScanner,
+    #[cfg(feature = "crs")]
     claude: Option<super::super::crs::ClaudeStreamState>,
     reservation: Option<CreditReservation>,
     failure: Option<String>,
+    #[cfg(feature = "crs")]
     stats_attempt: Option<Arc<crate::stats::RequestStatsAttempt>>,
 }
 
-#[cfg(feature = "crs")]
 impl ProviderStreamFinalizer {
     fn finish(&mut self, error: Option<String>) -> Option<tokio::task::JoinHandle<()>> {
         let reservation = self.reservation.take()?;
@@ -908,17 +893,15 @@ impl ProviderStreamFinalizer {
         let metadata = self.metadata.clone();
         let usage = std::mem::take(&mut self.usage).finish();
         let error = self.failure.take().or(error);
-        let stats_attempt = self.stats_attempt.clone();
-        Some(tokio::spawn(async move {
-            crate::stats::RequestStatsAttempt::scope(stats_attempt, async move {
-                record_provider_request(&state, &metadata, usage, error, reservation).await;
-            })
-            .await;
-        }))
+        let record = async move {
+            record_provider_request(&state, &metadata, usage, error, reservation).await;
+        };
+        #[cfg(feature = "crs")]
+        let record = crate::stats::RequestStatsAttempt::scope(self.stats_attempt.clone(), record);
+        Some(self.state.provider_finalizers.spawn(record))
     }
 }
 
-#[cfg(feature = "crs")]
 impl Drop for ProviderStreamFinalizer {
     fn drop(&mut self) {
         if self.reservation.is_some() && tokio::runtime::Handle::try_current().is_ok() {

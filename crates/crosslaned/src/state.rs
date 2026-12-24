@@ -178,6 +178,8 @@ pub struct AppState {
     pub task_registry: TaskRegistry,
     /// Dynamically managed API proxy listeners.
     pub proxy_services: Arc<crate::http::ProxyServiceManager>,
+    /// A dropped HTTP body can finish accounting after its connection closes.
+    pub provider_finalizers: tokio_util::task::TaskTracker,
     pub(crate) status_http: crate::status_http::ListenerManager,
     pub(crate) admin_rest: crate::admin::rest::SharedState,
     /// Shared graceful-shutdown token for process lifecycle events.
@@ -368,6 +370,7 @@ impl AppState {
             status_http: crate::status_http::ListenerManager::default(),
             admin_rest: crate::admin::rest::SharedState::default(),
             shutdown: CancellationToken::new(),
+            provider_finalizers: tokio_util::task::TaskTracker::new(),
             started_at: Instant::now(),
             config_reloaded_at: AtomicI64::new(0),
             authoritative_usage: RwLock::new(HashMap::new()),

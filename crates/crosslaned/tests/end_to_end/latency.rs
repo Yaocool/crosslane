@@ -771,6 +771,65 @@ async fn latency_local_slot_timeout_does_not_retry_or_cool_accounts() {
     daemon.stop().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_drains_live_streams_before_the_final_usage_checkpoint() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let upstream = DelayedUpstream::start_copilot().await;
+    let port = unused_tcp_port();
+    let mut daemon = Daemon::start_copilot(port, &upstream.url).await;
+    expect_ok(
+        daemon
+            .call(
+                "v2.account.importToken",
+                json!({"provider":"copilot","token":"fake-github-token"}),
+            )
+            .await,
+    );
+    let mut request = WireProtocol::Chat.request(true);
+    request["model"] = json!("copilot/gpt-test");
+    let mut response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .bearer_auth(daemon.api_key.as_deref().unwrap())
+        .timeout(Duration::from_secs(10))
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.chunk().await.unwrap().is_some());
+    assert!(Command::new("kill")
+        .arg("-TERM")
+        .arg(daemon.child.id().unwrap().to_string())
+        .status()
+        .await
+        .unwrap()
+        .success());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while UnixStream::connect(&daemon.socket).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("admin listener shut down");
+    upstream.release.notify_one();
+    assert!(response.text().await.unwrap().contains("[DONE]"));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(8), daemon.child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    let daily: Value =
+        serde_json::from_slice(&std::fs::read(daemon.home().join("daily.json")).unwrap()).unwrap();
+    assert_eq!(daily["api_keys"]["ak_copilot_e2e"]["total_requests"], 1);
+    assert_eq!(
+        daily["api_keys"]["ak_copilot_e2e"]["total_output_tokens"],
+        5
+    );
+}
+
 #[tokio::test]
 async fn latency_copilot_queue_timeout_preserves_local_errors_across_protocols() {
     let _guard = HTTP_TEST_LOCK.lock().await;

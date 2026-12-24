@@ -510,6 +510,11 @@ impl ProxyServiceManager {
     ) -> Vec<(String, String)> {
         let _reconcile = self.reconcile_lock.lock().await;
         let config = state.config.current();
+        let services = if state.shutdown.is_cancelled() {
+            &[]
+        } else {
+            services
+        };
         let desired = services
             .iter()
             .filter(|service| service.enabled)
@@ -534,26 +539,33 @@ impl ProxyServiceManager {
                 .filter_map(|id| running.remove(&id))
                 .collect::<Vec<_>>()
         };
-        for mut service in stopped {
-            if service.task.is_finished() && desired.contains_key(&service.config.id) {
-                let error = read_lock(&service.error)
-                    .clone()
-                    .unwrap_or_else(|| "listener task exited unexpectedly".into());
-                tracing::warn!(
-                    service_id = %service.config.id,
-                    service_name = %service.config.name,
-                    %error,
-                    "proxy service stopped; scheduling restart"
-                );
+        // All listeners drain in parallel, sharing one shutdown budget.
+        futures::future::join_all(stopped.into_iter().map(|mut service| {
+            let restarting = desired.contains_key(&service.config.id);
+            async move {
+                if service.task.is_finished() && restarting {
+                    let error = read_lock(&service.error)
+                        .clone()
+                        .unwrap_or_else(|| "listener task exited unexpectedly".into());
+                    tracing::warn!(
+                        service_id = %service.config.id,
+                        service_name = %service.config.name,
+                        %error,
+                        "proxy service stopped; scheduling restart"
+                    );
+                }
+                service.cancel.cancel();
+                if tokio::time::timeout(Duration::from_secs(10), &mut service.task)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(service_id = %service.config.id, "proxy drain timed out");
+                    service.task.abort();
+                    let _ = service.task.await;
+                }
             }
-            service.cancel.cancel();
-            if tokio::time::timeout(Duration::from_secs(10), &mut service.task)
-                .await
-                .is_err()
-            {
-                service.task.abort();
-            }
-        }
+        }))
+        .await;
 
         if std::env::var("CROSSLANE_DISABLE_HTTP").as_deref() == Ok("1") {
             if !desired.is_empty() {

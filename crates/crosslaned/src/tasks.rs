@@ -606,6 +606,13 @@ async fn persist_usage(state: &Arc<AppState>) {
 pub(crate) async fn flush_before_shutdown(state: &Arc<AppState>) {
     const FINAL_PERSIST_TIMEOUT: Duration = Duration::from_secs(30);
     let checkpoint = async {
+        state.provider_finalizers.close();
+        if tokio::time::timeout(Duration::from_secs(5), state.provider_finalizers.wait())
+            .await
+            .is_err()
+        {
+            warn!("timed out waiting for final provider accounting");
+        }
         tokio::join!(persist_usage(state), state.model_alerts.drain());
     };
     if tokio::time::timeout(FINAL_PERSIST_TIMEOUT, checkpoint)
@@ -1120,7 +1127,11 @@ mod tests {
             ConfigHandle::new(Config::default()),
             accounts,
         ));
-        state.stats.record(recorded_request());
+        let pending = Arc::clone(&state);
+        state.provider_finalizers.spawn(async move {
+            tokio::task::yield_now().await;
+            pending.stats.record(recorded_request());
+        });
 
         flush_before_shutdown(&state).await;
 
