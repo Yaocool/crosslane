@@ -57,7 +57,7 @@ impl Allocation {
 /// only by a 5m entry does not count when a 1h breakpoint after it misses.
 pub(crate) fn select_hit(hits: &[Hit], writes: &[WritePoint]) -> Option<Hit> {
     let mut ordered = hits.to_vec();
-    ordered.sort_by(|a, b| b.cum.cmp(&a.cum));
+    ordered.sort_by_key(|hit| std::cmp::Reverse(hit.cum));
     ordered.into_iter().find(|hit| {
         hit.long_lived
             || !writes

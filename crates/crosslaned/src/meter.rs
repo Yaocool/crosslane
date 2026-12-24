@@ -1272,7 +1272,11 @@ mod tests {
         assert!(!persisted.contains(&config.key));
         assert!(!persisted.contains("by_digest"));
 
-        let recovering = Meter::fail_closed(&path, &[config.clone()], "invalid persisted usage");
+        let recovering = Meter::fail_closed(
+            &path,
+            std::slice::from_ref(&config),
+            "invalid persisted usage",
+        );
         assert_eq!(
             recovering
                 .authenticate(Some(&config.key))
