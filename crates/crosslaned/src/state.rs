@@ -239,7 +239,22 @@ impl AppState {
         let meter = match Meter::load(&paths.daily_file, &current.api_key).await {
             Ok(meter) => meter,
             Err(error) => {
-                quarantine_corrupt_state(&paths.daily_file, "metering", &error.to_string()).await;
+                // Leave the invalid ledger in place until an explicit reset or restore.
+                // Removing it lets bootstrap create an empty one on restart.
+                if let Ok(raw) = tokio::fs::read(&paths.daily_file).await {
+                    let backup = paths
+                        .daily_file
+                        .with_extension(format!("json.corrupt-{:x}", Sha256::digest(&raw)));
+                    if let Err(error) = crosslane_store::atomic::write_bytes_if_absent_atomically(
+                        &backup,
+                        &raw,
+                        Some(0o600),
+                    )
+                    .await
+                    {
+                        warn!(%error, "could not back up the damaged usage ledger");
+                    }
+                }
                 warn!(
                     error = %error,
                     path = %paths.daily_file.display(),
@@ -2511,6 +2526,14 @@ mod tests {
             }
         }
         assert_eq!(quarantined.len(), 3);
+        state.meter.rollover_daily().await.unwrap();
+        crosslane_store::bootstrap::ensure_layout(&paths)
+            .await
+            .unwrap();
+        assert!(Meter::load(&paths.daily_file, &[]).await.is_err());
+        assert!(state.meter.reserve(None, 1.0).is_err());
+        state.meter.reset_daily().await.unwrap();
+        assert!(Meter::load(&paths.daily_file, &[]).await.is_ok());
         let replay_key = tokio::fs::read_to_string(&paths.web_search_replay_key_file)
             .await
             .expect("regenerated replay key");

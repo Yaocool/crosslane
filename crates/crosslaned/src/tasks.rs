@@ -400,7 +400,7 @@ fn spawn_daily_reset(state: Arc<AppState>, shutdown: CancellationToken) {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_secs(wait as u64)) => {
-                        let result = match state.meter.reset_daily().await {
+                        let result = match state.meter.rollover_daily().await {
                             Ok(()) => "ok".to_string(),
                             Err(error) => {
                                 warn!(%error, "failed to persist daily credit reset");

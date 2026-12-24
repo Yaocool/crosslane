@@ -454,6 +454,8 @@ pub struct Meter {
     authentication: RwLock<Arc<AuthenticationIndex>>,
     account_aiu_usage: Mutex<HashMap<String, AccountAiuUsage>>,
     service: Mutex<ServiceCreditState>,
+    // Settlements can run together, but must not cross a durable reset.
+    reset_lock: tokio::sync::RwLock<()>,
     persist_lock: tokio::sync::Mutex<()>,
     persist_scheduled: AtomicBool,
     dirty_generation: AtomicU64,
@@ -498,6 +500,7 @@ impl Meter {
                 day: utc_day(now_secs()),
                 ..ServiceCreditState::default()
             }),
+            reset_lock: tokio::sync::RwLock::new(()),
             persist_lock: tokio::sync::Mutex::new(()),
             persist_scheduled: AtomicBool::new(false),
             dirty_generation: AtomicU64::new(0),
@@ -538,6 +541,7 @@ impl Meter {
                 day: utc_day(now_secs()),
                 ..ServiceCreditState::default()
             }),
+            reset_lock: tokio::sync::RwLock::new(()),
             persist_lock: tokio::sync::Mutex::new(()),
             persist_scheduled: AtomicBool::new(false),
             dirty_generation: AtomicU64::new(0),
@@ -550,12 +554,9 @@ impl Meter {
 
     pub async fn load(path: &Path, configs: &[ApiKeyConfig]) -> Result<Arc<Self>, MeterError> {
         let persisted = match tokio::fs::read_to_string(path).await {
-            Ok(raw) if !raw.trim().is_empty() => {
-                serde_json::from_str::<Persisted>(&raw).map_err(|error| {
-                    MeterError::Persist(format!("parse {}: {error}", path.display()))
-                })?
-            }
-            Ok(_) => Persisted::default(),
+            Ok(raw) => serde_json::from_str::<Persisted>(&raw).map_err(|error| {
+                MeterError::Persist(format!("parse {}: {error}", path.display()))
+            })?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Persisted::default(),
             Err(error) => {
                 return Err(MeterError::Persist(format!(
@@ -610,6 +611,7 @@ impl Meter {
                 reserved: 0.0,
                 limit: 0.0,
             }),
+            reset_lock: tokio::sync::RwLock::new(()),
             persist_lock: tokio::sync::Mutex::new(()),
             persist_scheduled: AtomicBool::new(false),
             dirty_generation: AtomicU64::new(0),
@@ -671,19 +673,29 @@ impl Meter {
         lock(&self.recovery_error).clone()
     }
 
+    pub async fn rollover_daily(&self) -> Result<(), MeterError> {
+        if self.recovery_error().is_some() {
+            return Ok(());
+        }
+        // A request may have already rolled the day over before this timer fires.
+        reset_service_day_if_needed(&mut lock(&self.service));
+        self.persist().await
+    }
+
     pub async fn reset_daily(&self) -> Result<(), MeterError> {
-        let previous_recovery = lock(&self.recovery_error).take();
-        {
-            let mut service = lock(&self.service);
-            service.day = utc_day(now_secs());
-            service.used = 0.0;
-        }
-        if let Err(error) = self.persist().await {
-            if let Some(previous) = previous_recovery {
-                *lock(&self.recovery_error) = Some(previous);
-            }
-            return Err(error);
-        }
+        let _reset = self.reset_lock.write().await;
+        let _writer = self.persist_lock.lock().await;
+        let mut snapshot = self.snapshot();
+        let day = utc_day(now_secs());
+        snapshot.service_daily = ServiceDailyUsage {
+            day: day.clone(),
+            used: 0.0,
+        };
+        self.write_snapshot(snapshot).await?;
+        let mut service = lock(&self.service);
+        service.day = day;
+        service.used = 0.0;
+        *lock(&self.recovery_error) = None;
         Ok(())
     }
 
@@ -784,21 +796,27 @@ impl Meter {
     }
 
     pub async fn reset_usage(self: &Arc<Self>, id_or_name: &str) -> Result<bool, MeterError> {
-        {
-            let mut keys = lock(&self.keys);
-            let Some(id) = keys
+        let _reset = self.reset_lock.write().await;
+        let _writer = self.persist_lock.lock().await;
+        if let Some(error) = self.recovery_error() {
+            return Err(MeterError::Persist(error));
+        }
+        let id = {
+            let keys = lock(&self.keys);
+            let Some(state) = keys
                 .get(id_or_name)
                 .or_else(|| keys.values().find(|state| state.config.name == id_or_name))
-                .map(|state| state.id.clone())
             else {
                 return Ok(false);
             };
-            let state = keys
-                .get_mut(&id)
-                .expect("selected key exists under the same lock");
+            state.id.clone()
+        };
+        let mut snapshot = self.snapshot();
+        snapshot.api_keys.insert(id.clone(), ApiKeyUsage::default());
+        self.write_snapshot(snapshot).await?;
+        if let Some(state) = lock(&self.keys).get_mut(&id) {
             state.usage = ApiKeyUsage::default();
         }
-        self.persist().await?;
         Ok(true)
     }
 
@@ -851,7 +869,14 @@ impl Meter {
         // Capture the watermark before copying any state. Mutations arriving
         // during the copy or write must wait for a subsequent snapshot.
         let snapshot_generation = self.dirty_generation.load(Ordering::Acquire);
-        let persisted = Persisted {
+        self.write_snapshot(self.snapshot()).await?;
+        self.persisted_generation
+            .store(snapshot_generation, Ordering::Release);
+        Ok(())
+    }
+
+    fn snapshot(&self) -> Persisted {
+        Persisted {
             api_keys: lock(&self.keys)
                 .iter()
                 .map(|(id, state)| (id.clone(), state.usage.clone()))
@@ -864,7 +889,10 @@ impl Meter {
                 }
             },
             account_aiu_usage: lock(&self.account_aiu_usage).clone(),
-        };
+        }
+    }
+
+    async fn write_snapshot(&self, persisted: Persisted) -> Result<(), MeterError> {
         let bytes = tokio::task::spawn_blocking(move || serde_json::to_vec_pretty(&persisted))
             .await
             .map_err(|error| MeterError::Persist(format!("encode metering state: {error}")))?
@@ -872,10 +900,6 @@ impl Meter {
         crosslane_store::atomic::write_bytes_atomically(&self.path, &bytes, Some(0o600))
             .await
             .map_err(|error| MeterError::Persist(error.to_string()))?;
-        // Atomic writes include syncing both the file and its parent directory.
-        // Never advance this watermark on failure or before durable completion.
-        self.persisted_generation
-            .store(snapshot_generation, Ordering::Release);
         #[cfg(test)]
         self.persist_writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -953,6 +977,7 @@ impl CreditReservation {
     }
 
     pub async fn settle(mut self, record: UsageRecord) -> Result<(), MeterError> {
+        let reset_guard = self.meter.reset_lock.read().await;
         self.meter.record_account_aiu(&record);
         let mut durable_limit_state = {
             let mut service = lock(&self.meter.service);
@@ -969,6 +994,7 @@ impl CreditReservation {
             }
         }
         self.settled = true;
+        drop(reset_guard);
         if durable_limit_state {
             self.meter.persist().await
         } else {
@@ -1749,6 +1775,69 @@ mod tests {
         Meter::load(&path, &[])
             .await
             .expect("recovery state persisted");
+    }
+
+    #[tokio::test]
+    async fn settlement_during_a_slow_reset_is_recorded_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daily.json");
+        let config = authentication_config("ak_test", "secret");
+        let meter = Meter::empty(&path, std::slice::from_ref(&config));
+        meter.set_daily_limit(10.0);
+        meter
+            .reserve(Some("ak_test"), 4.0)
+            .unwrap()
+            .settle(usage(4.0))
+            .await
+            .unwrap();
+        let pending = meter.reserve(Some("ak_test"), 2.0).unwrap();
+        let writer = meter.persist_lock.lock().await;
+        let reset = meter.reset_usage("ak_test");
+        tokio::pin!(reset);
+        assert!(futures::poll!(reset.as_mut()).is_pending());
+        assert_eq!(meter.list()[0].usage.total_credits, 4.0);
+        let settlement = pending.settle(usage(2.0));
+        tokio::pin!(settlement);
+        assert!(futures::poll!(settlement.as_mut()).is_pending());
+        drop(writer);
+        let (reset, settlement) = tokio::join!(reset, settlement);
+        assert!(reset.unwrap());
+        settlement.unwrap();
+        let restored = Meter::load(&path, &[config]).await.unwrap();
+        assert_eq!(restored.list()[0].usage.total_credits, 2.0);
+        assert_eq!(restored.daily_snapshot().1, 6.0);
+        assert_eq!(meter.list()[0].reserved_credits, 0.0);
+    }
+
+    #[tokio::test]
+    async fn failed_resets_keep_limits_and_usage_in_memory_and_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daily.json");
+        let config = authentication_config("ak_test", "secret");
+        let meter = Meter::empty(&path, std::slice::from_ref(&config));
+        meter.set_daily_limit(5.0);
+        meter
+            .reserve(Some("ak_test"), 4.0)
+            .unwrap()
+            .settle(usage(4.0))
+            .await
+            .unwrap();
+        meter.rollover_daily().await.unwrap();
+        assert_eq!(meter.daily_snapshot().1, 4.0);
+        tokio::fs::remove_file(&path).await.unwrap();
+        tokio::fs::create_dir(&path).await.unwrap();
+        assert!(meter.reset_usage("ak_test").await.is_err());
+        assert!(meter.reset_daily().await.is_err());
+        assert_eq!(meter.list()[0].usage.total_credits, 4.0);
+        assert!(matches!(
+            meter.reserve(None, 2.0),
+            Err(MeterError::DailyLimitExceeded)
+        ));
+        tokio::fs::remove_dir(&path).await.unwrap();
+        meter.persist().await.unwrap();
+        let restarted = Meter::load(&path, &[config]).await.unwrap();
+        assert_eq!(restarted.daily_snapshot().1, 4.0);
+        assert_eq!(restarted.list()[0].usage.total_credits, 4.0);
     }
 
     #[tokio::test]
