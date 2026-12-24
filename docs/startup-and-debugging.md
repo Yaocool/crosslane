@@ -253,6 +253,12 @@ curl http://127.0.0.1:7651/health
 curl -i http://127.0.0.1:7651/ready
 ```
 
+`crosslane health` checks the management process. Docker setup uses
+`crosslane health --listeners` to check all enabled proxy listeners, including
+on a fresh installation with no accounts. Run `crosslane ready` to check each
+service's account pool as well. Tags, explicit bindings, and exclusions apply
+even when Kiro runs without an explicit `[[provider]]` section.
+
 These endpoints read local snapshots without contacting upstreams or refreshing credentials, and
 require no client key or product-specific User-Agent. With no proxy services, `/health` still
 returns `200`, while `/ready` returns `503` with reasons. For both Kiro and Copilot, health counts
@@ -333,6 +339,11 @@ mappings retain their provider selection. Model defaults that replace a request
 with a different model keep their original route; defaults for the same model
 or an equivalent alias still allow balancing. Responses continuations retain the
 provider that created `previous_response_id`, including for anonymous clients.
+For stored native Copilot responses, Crosslane also remembers the account in
+memory, scoped to the service, API key, and provider. A known continuation
+requires that account to remain enabled and in the current service pool.
+`store: false` skips this cache. A restart, eviction, or 30 minutes of inactivity
+can remove the association.
 Explicit cross-provider mappings still require the source provider's
 `allow_cross_provider_fallback`; automatic balancing uses the providers already
 allowed by the service and key. Correlate `upstream.provider.selected` and
@@ -431,6 +442,9 @@ to update catalogs immediately and `crosslane alert logs` to check delivery.
   delivery. On restart, unconfirmed messages are retried for destinations still
   subscribed. If the bot received a message just before a crash, it may receive
   it again.
+- Alerts show the original observation time in UTC. A replay lists models
+  that returned to the catalog or served a successful request before delivery.
+  Older pending entries without timestamps are labeled as historical alerts.
 - With an active subscription, `model_cache_refresh` waits at most five minutes
   between rounds by default. Shorter refresh intervals still apply. Set
   `model_check_interval_ms` in `[notify]` to adjust the interval (minimum
@@ -460,6 +474,26 @@ back to a plain webhook, use `crosslane alert edit feishu-ops --clear-feishu-sig
 Run `crosslane alert test feishu-ops` and check `crosslane alert logs` and the
 group for delivery. Both modes check the Feishu response code. A rejection
 such as `19021` is recorded as a failure even with HTTP 200.
+
+If Feishu rejects a quota or token refresh alert, the next check can send it
+again if the incident persists. This applies to each account in a rejected
+batch. Successful destinations retain their suppression state. `alert test`
+only checks delivery settings.
+
+## Shutdown and metering recovery
+
+On `SIGTERM`, the daemon stops accepting requests and waits up to 10 seconds
+for active requests across all proxy listeners before saving usage and
+statistics. Requests that exceed this grace period can still be interrupted.
+
+If `daily.json` is corrupt, the daemon retains the original file and attempts
+to create a `daily.json.corrupt-*` backup in the same directory. Management
+remains available while proxy requests are blocked, including after a restart
+or a UTC day change. Prefer stopping the daemon, restoring `daily.json` from
+a valid backup, and restarting. If you accept losing the damaged ledger's
+history, run `crosslane tasks run daily_reset` in recovery mode to initialize
+an empty ledger. In normal operation this command resets only the daily
+service balance. Failed reset writes leave the previous usage in force.
 
 ## Logs and troubleshooting
 

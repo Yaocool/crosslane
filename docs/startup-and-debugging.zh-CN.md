@@ -220,6 +220,11 @@ curl http://127.0.0.1:7651/health
 curl -i http://127.0.0.1:7651/ready
 ```
 
+`crosslane health` 检查管理进程是否响应。Docker 部署脚本使用 `crosslane health --listeners`
+检查所有已启用的代理服务是否成功监听，首次安装时可以还没有账号。要同时验证每个服务的
+账号池，请运行 `crosslane ready`。即使没有显式配置 `[[provider]]`，检查也会应用 Kiro
+账号的标签、手工绑定和排除规则。
+
 这些接口只读取本地快照，不联系上游、不刷新凭证，也无需客户端 Key 或特定客户端
 User-Agent。没有业务服务时，`/health` 仍返回 `200`，`/ready` 返回 `503` 并说明原因。
 `/health` 对 Kiro 和 Copilot 都只统计账号自身 `tags` 为空的账号，包含其中停用或不可用
@@ -283,6 +288,9 @@ Messages、Chat Completions、Responses 及 `count_tokens` 使用相同调度入
 `kiro/MODEL_ID`、`copilot/MODEL_ID` 和显式模型映射保留指定来源语义。
 将请求改成另一模型的默认模型覆盖也沿用原有路径；覆盖为同一模型或等价别名时仍可均衡。
 带 `previous_response_id` 的 Responses 请求沿用创建该 ID 的来源，包括匿名客户端。
+Crosslane 在内存中按服务、API key 和来源保存原生 Copilot 响应对应的账号。
+命中记录时，续聊只能使用该账号，且仍需满足当前账号池规则。停用或移出该账号会导致续聊失败。
+`store: false` 不保留记录。重启、缓存淘汰或闲置 30 分钟后，Crosslane 可能无法识别原账号。
 显式跨来源模型映射仍需开启源 provider 的 `allow_cross_provider_fallback`；
 自动均衡使用服务与 Key 已允许的来源范围。用日志事件 `upstream.provider.selected` 和
 `upstream.provider.failover` 配合 `trace_id` 查看均衡与切换过程。
@@ -355,6 +363,7 @@ events = ["token-refresh-failed", "account-model-unavailable"]
 - 以每个实例、账号首次成功获取的上游目录为基准。之后有模型 ID 消失时，告警列出消失的 ID 和变更前后数量。即使总数不变也会告警。单纯新增模型、发现失败、静态兜底和本地禁用不会触发目录告警。
 - 请求时上游明确返回模型不存在或不可用等错误，也会触发告警。即使 Copilot 自动切换后请求成功，仍会报告原账号的模型故障。按实例、账号和模型去重。模型重新出现在目录中或同一模型请求成功后，再次不可用可重新告警。
 - 目录基准和各目标待发的模型告警一同保存在数据目录的 `model-alerts.json`。队列满时稍后重试，投递失败时约 60 秒后重试。正常关闭时等待投递，重启后补发仍订阅该事件的目标未确认的消息。若机器人已收到消息但进程在记录确认前退出，可能收到重复消息。
+- 模型告警注明最初发现时间（UTC）。补发前已重新出现在目录或请求成功的模型会单独列出。旧版待发记录缺少时间时会标为历史补发。
 - 启用订阅时，后台任务 `model_cache_refresh` 在每轮完成后等待默认最多 5 分钟，已有更短的刷新周期仍生效。可在 `[notify]` 设置 `model_check_interval_ms`，最小值为 `60000`。Kiro API key 或关闭动态发现时没有定期上游目录比对，仍可通过实际请求发现模型错误。
 
 ## 飞书机器人告警
@@ -378,6 +387,20 @@ events = ["account-model-unavailable"]
 
 运行 `crosslane alert test feishu-ops` 后，查看群消息和 `crosslane alert logs`。
 两种方式都检查飞书返回的业务码。即使 HTTP 状态为 200，飞书返回 `19021` 等错误码时仍记录为失败。
+
+飞书拒收额度或 Token 刷新告警后，下次检查仍有相同故障时可以再次发送。批量消息中每个账号
+都会重新检查，已接收告警的目标继续去重。`alert test` 只测试投递配置。
+
+## 停机与计量恢复
+
+收到 `SIGTERM` 后，进程停止接收新请求，各代理服务并行等待已有请求完成，最长等待 10 秒，
+随后保存用量和统计数据。超过等待时间的请求仍可能中断。
+
+`daily.json` 损坏时，守护进程保留原文件，并尝试在同一目录创建 `daily.json.corrupt-*` 备份。
+管理接口仍可使用，业务请求会被阻止。重启和 UTC 零点切换都保留保护状态。
+优先停机并用有效备份还原 `daily.json` 后重启。若确认可以舍弃损坏账本中的历史用量，
+可在恢复状态下手动执行 `crosslane tasks run daily_reset` 建立空账本。正常运行时该命令
+只重置服务当天用量。重置写盘失败不会释放原有额度。
 
 ## 日志与排障
 
