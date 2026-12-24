@@ -1628,7 +1628,9 @@ async fn handle_openai_with_context(
             };
             let mut context = client_context.clone();
             async move {
-                let result = handle_openai_route(
+                // Batched chat re-enters this path for each candidate. Keep the
+                // large per-route future out of both levels of the dispatcher.
+                let result = Box::pin(handle_openai_route(
                     service,
                     trace_id,
                     path,
@@ -1639,7 +1641,7 @@ async fn handle_openai_with_context(
                     connection,
                     admission,
                     &mut context,
-                )
+                ))
                 .await;
                 result
                     .map(|response| (response, context.clone()))
