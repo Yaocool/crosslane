@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 
 pub mod account;
+pub mod account_models;
 pub mod admin;
 pub mod runtime;
 

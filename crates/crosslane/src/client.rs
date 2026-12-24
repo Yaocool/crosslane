@@ -33,7 +33,14 @@ impl AdminClient {
         method: &str,
         params: serde_json::Value,
     ) -> Result<T> {
-        self.call_with_response_timeout(method, params, response_timeout(method))
+        // A forced account catalog refresh runs the same batch as the
+        // model_cache_refresh task. Keep cached list calls on the normal budget.
+        let timeout = if method == method::V2_ACCOUNT_LIST && params["refresh_models"] == true {
+            response_timeout(method::TASK_RUN)
+        } else {
+            response_timeout(method)
+        };
+        self.call_with_response_timeout(method, params, timeout)
             .await
     }
 

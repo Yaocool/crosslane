@@ -2429,3 +2429,72 @@ async fn account_plan_summary_uses_subscription_kind_independently_of_title() {
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn model_list_accounts_groups_exact_sets_and_distinguishes_unknown_from_empty() {
+    let account = |id: &str, models: &[&str], source: &str| {
+        json!({
+            "provider_id":"team-a", "provider_kind":"copilot","id":id,"display_name":id,
+            "enabled":true,"health":"available","auth_state":"ready",
+            "supported_models":models,"details":{"model_source":source}
+        })
+    };
+    let listing = json!({
+        "schema_version":2,"scope":{"provider":"team-a"},"complete":true,
+        "accounts":[
+            account("one", &["model-b","model-a","model-b"], "upstream"),
+            account("two", &["model-a","model-b"], "stale"),
+            account("three", &["model-x","model-a"], "upstream"),
+            account("four", &[], "upstream"),
+            account("five", &[], "unknown")
+        ]
+    });
+    let (output, requests) = run(
+        &[
+            "model",
+            "list",
+            "accounts",
+            "--provider",
+            "team-a",
+            "--provider-kind",
+            "copilot",
+            "--refresh",
+        ],
+        vec![listing.clone()],
+    )
+    .await;
+    assert_success(&output);
+    assert_eq!(requests[0].method, method::V2_ACCOUNT_LIST);
+    assert_eq!(
+        requests[0].params,
+        json!({"provider":"team-a","provider_kind":"copilot","model_view":true,"refresh_models":true})
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let groups = result["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 4);
+    assert_eq!(groups[0]["models"], json!(["model-a", "model-b"]));
+    assert_eq!(groups[0]["model_count"], 2);
+    assert_eq!(groups[0]["account_count"], 2);
+    assert_eq!(groups[0]["accounts"][1]["id"], "two");
+    assert!(groups
+        .iter()
+        .any(|g| g["models"] == json!(["model-a", "model-x"])));
+    assert!(groups
+        .iter()
+        .any(|g| g["model_count"] == 0 && g["models"] == json!([])));
+    assert!(groups.last().unwrap()["model_count"].is_null());
+    let (output, requests) = run_human(
+        &["--provider", "team-a", "models", "list", "account"],
+        vec![listing],
+    )
+    .await;
+    assert_success(&output);
+    assert_eq!(requests[0].params["provider"], "team-a");
+    assert_eq!(requests[0].params["refresh_models"], false);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.matches("model-b").count(), 1, "{text}");
+    assert!(
+        text.contains("team-a/two") && text.contains("模型未知") && text.contains("0 个模型"),
+        "{text}"
+    );
+}

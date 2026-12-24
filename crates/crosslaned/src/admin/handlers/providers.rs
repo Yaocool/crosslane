@@ -84,6 +84,10 @@ async fn account_list(state: &Arc<AppState>, params: Value, refresh: bool) -> Ha
         enabled_only: Option<bool>,
         status: Option<String>,
         sort: Option<String>,
+        #[serde(default)]
+        model_view: bool,
+        #[serde(default)]
+        refresh_models: bool,
     }
     let params: Params = if params.is_null() {
         Params::default()
@@ -98,40 +102,67 @@ async fn account_list(state: &Arc<AppState>, params: Value, refresh: bool) -> Ha
     let mut accounts = Vec::new();
     let mut errors = BTreeMap::new();
     for descriptor in descriptors {
+        let start = accounts.len();
+        let refresh_error =
+            if refresh && params.model_view && params.refresh_models && descriptor.enabled {
+                crate::tasks::refresh_models_for(state, Some(descriptor.id.as_str()))
+                    .await
+                    .err()
+            } else {
+                None
+            };
         match descriptor.kind.as_str() {
-            "kiro" => accounts.extend(kiro_accounts(state, &descriptor).await),
+            "kiro" => accounts.extend(kiro_accounts(state, &descriptor, params.model_view).await),
             "copilot" => match state.providers.copilot(&descriptor.id).await {
                 Some(runtime) => {
-                    if refresh {
-                        runtime.refresh_account_info(None, false).await;
-                    }
-                    accounts.extend(
-                    runtime
-                        .account_summaries()
-                        .await
-                        .into_iter()
-                        .map(|account| {
-                            let (enabled, health) =
-                                copilot_account_state(descriptor.enabled, &account);
-                            ProviderAccountSummary {
-                                provider_id: account.provider_id,
-                                provider_kind: account.provider_kind,
-                                id: account.id,
-                                display_name: account.login,
-                                email: account.email,
-                                label: account.label,
-                                enabled,
-                                health: health.into(),
-                                auth_state: account.auth_state,
-                                tags: account.tags,
-                                quota_current: None,
-                                quota_limit: None,
-                                quota_unit: None,
-                                supported_models: account.supported_models,
-                                details: json!({"endpoint":account.endpoint,"last_error":account.last_error,"created_at":account.created_at,"info":account.info}),
+                    let mut catalogs = if params.model_view {
+                        Some(runtime.account_catalogs().await)
+                    } else {
+                        if refresh {
+                            runtime.refresh_account_info(None, false).await;
+                        }
+                        None
+                    };
+                    for account in runtime.account_summaries().await {
+                        let (enabled, health) = copilot_account_state(descriptor.enabled, &account);
+                        let mut details = json!({
+                            "endpoint":account.endpoint,
+                            "last_error":account.last_error,
+                            "created_at":account.created_at,
+                            "info":account.info
+                        });
+                        let supported_models = if let Some(catalogs) = &mut catalogs {
+                            if let Some(catalog) = catalogs.remove(&account.id) {
+                                details["model_source"] =
+                                    json!(if catalog.stale { "stale" } else { "upstream" });
+                                details["model_updated_at"] = json!(catalog.updated_at);
+                                details["model_refresh_error"] = json!(catalog.last_refresh_error);
+                                catalog.ids
+                            } else {
+                                details["model_source"] = json!("unknown");
+                                Vec::new()
                             }
-                        }),
-                    );
+                        } else {
+                            account.supported_models
+                        };
+                        accounts.push(ProviderAccountSummary {
+                            provider_id: account.provider_id,
+                            provider_kind: account.provider_kind,
+                            id: account.id,
+                            display_name: account.login,
+                            email: account.email,
+                            label: account.label,
+                            enabled,
+                            health: health.into(),
+                            auth_state: account.auth_state,
+                            tags: account.tags,
+                            quota_current: None,
+                            quota_limit: None,
+                            quota_unit: None,
+                            supported_models,
+                            details,
+                        });
+                    }
                 }
                 None => {
                     errors.insert(
@@ -145,6 +176,13 @@ async fn account_list(state: &Arc<AppState>, params: Value, refresh: bool) -> Ha
                     descriptor.id.to_string(),
                     format!("provider driver {} is unsupported", descriptor.kind),
                 );
+            }
+        }
+        // The refresh task treats an empty pool as an error. A list query
+        // has nothing to refresh for providers with no enabled accounts.
+        if let Some(error) = refresh_error {
+            if accounts[start..].iter().any(|account| account.enabled) {
+                errors.insert(descriptor.id.to_string(), error.to_string());
             }
         }
     }
@@ -780,6 +818,7 @@ fn copilot_account_state(
 async fn kiro_accounts(
     state: &Arc<AppState>,
     descriptor: &ProviderDescriptor,
+    model_view: bool,
 ) -> Vec<ProviderAccountSummary> {
     let config = state.config.current();
     let pool = state.pool();
@@ -790,9 +829,26 @@ async fn kiro_accounts(
         } else {
             "disabled".into()
         };
-        let supported_models = match pool.get(&account.id).await {
-            Some(runtime) if runtime.has_model_cache().await => runtime.supported_models().await,
-            _ => Vec::new(),
+        let catalog = match pool.get(&account.id).await {
+            Some(runtime) => runtime.model_catalog().await,
+            None => None,
+        };
+        let (supported_models, source) = match catalog {
+            _ if model_view
+                && (!config.models.dynamic_discovery
+                    || account.credentials.auth_method
+                        == crosslane_core::account::AuthMethod::ApiKey) =>
+            {
+                (
+                    crosslane_kiro::static_models_for_account(&account)
+                        .into_iter()
+                        .map(|model| model.model_id)
+                        .collect(),
+                    json!("static"),
+                )
+            }
+            Some(catalog) => (catalog.ids, json!(catalog.source)),
+            None => (Vec::new(), json!("unknown")),
         };
         output.push(ProviderAccountSummary {
             provider_id: descriptor.id.to_string(),
@@ -820,6 +876,7 @@ async fn kiro_accounts(
             quota_unit: Some("kiro_credits".into()),
             supported_models,
             details: json!({
+                "model_source":source,
                 "region":account.credentials.region,
                 "auth_method":account.credentials.auth_method,
                 "machine_id":account.machine_id,

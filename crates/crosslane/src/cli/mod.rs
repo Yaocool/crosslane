@@ -183,6 +183,18 @@ fn validate_scope(cli: &Cli, require_provider: bool) -> Result<(), String> {
     ) {
         return Err("--provider 与 --clear-providers 不能同时使用".into());
     }
+    if matches!(
+        &cli.command,
+        Some(Command::Models {
+            command: Some(crate::ModelsCommand::List {
+                command: Some(_),
+                mapped: true,
+                ..
+            })
+        })
+    ) {
+        return Err("按账号查看模型时不支持 --mapped，请使用 model list --mapped 查看映射".into());
+    }
     for provider in cli
         .provider
         .iter()

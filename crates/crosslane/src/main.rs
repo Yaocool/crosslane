@@ -269,7 +269,7 @@ enum Command {
     /// 查看、解析及全局禁用/启用 Kiro/Copilot 模型。
     #[command(
         visible_alias = "model",
-        after_help = "示例：\n  crosslane models list --provider kiro --refresh\n  crosslane models list --provider copilot --refresh\n  crosslane models list --provider all --mapped\n  crosslane models resolve MODEL_ID --provider copilot\n\n操作说明：crosslane guide models"
+        after_help = "示例：\n  crosslane models list --provider kiro --refresh\n  crosslane models list --provider copilot --refresh\n  crosslane models list --provider all --mapped\n  crosslane model list accounts --refresh\n  crosslane models resolve MODEL_ID --provider copilot\n\n操作说明：crosslane guide models"
     )]
     Models {
         #[command(subcommand)]
@@ -452,6 +452,17 @@ enum ProviderCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum ModelListCommand {
+    /// 按账号列出模型。模型 ID 集合相同的账号合并显示。
+    #[command(
+        visible_alias = "account",
+        alias = "by-account",
+        after_help = "默认查看缓存，未发现模型的账号单独标注。\n\n示例：\n  crosslane model list accounts\n  crosslane model list accounts --provider kiro --refresh"
+    )]
+    Accounts,
+}
+
+#[derive(Debug, Subcommand)]
 enum ModelsCommand {
     /// 全局禁用模型：所有提供源、协议、回退和内部探测均禁止调用。
     #[command(
@@ -473,20 +484,28 @@ enum ModelsCommand {
     },
     /// 列出一个或全部提供源发现的模型、输入上下文与输出上限。
     #[command(
-        after_help = "示例：\n  crosslane models list --provider kiro --refresh\n  crosslane models list --provider copilot --refresh\n  crosslane models list --provider all --mapped"
+        after_help = "示例：\n  crosslane models list --provider kiro --refresh\n  crosslane models list --provider copilot --refresh\n  crosslane models list --provider all --mapped\n  crosslane model list accounts --refresh"
     )]
     List {
+        #[command(subcommand)]
+        command: Option<ModelListCommand>,
         /// 同时显示每个模型经过映射规则后的结果。
         #[arg(long)]
         mapped: bool,
         /// 先立即执行一次上游模型发现，再显示结果。
-        #[arg(long)]
+        #[arg(long, global = true)]
         refresh: bool,
         /// 仅显示一个提供源实例；默认聚合全部来源。
-        #[arg(long, default_value = "all")]
+        #[arg(
+            long,
+            short = 'p',
+            global = true,
+            default_value = "all",
+            env = "CROSSLANE_PROVIDER"
+        )]
         provider: String,
         /// 按驱动类型筛选，与实例 ID 无关。
-        #[arg(long, value_parser = ["kiro", "copilot"])]
+        #[arg(long, global = true, value_parser = ["kiro", "copilot"])]
         provider_kind: Option<String>,
     },
     /// 查询客户端 model ID 在指定提供源中的映射与最终模型。
@@ -1519,12 +1538,22 @@ async fn main() -> Result<()> {
                     .await?;
             }
             Some(ModelsCommand::List {
+                command,
                 mapped,
                 refresh,
                 provider,
                 provider_kind,
             }) => {
-                if provider == "kiro" && provider_kind.is_none() {
+                if let Some(ModelListCommand::Accounts) = command {
+                    crate::commands::account_models::show(
+                        &mut client,
+                        &provider,
+                        provider_kind.as_deref(),
+                        refresh,
+                        cli.json,
+                    )
+                    .await?;
+                } else if provider == "kiro" && provider_kind.is_none() {
                     if refresh {
                         refresh_kiro_models(&mut client).await?;
                     }
