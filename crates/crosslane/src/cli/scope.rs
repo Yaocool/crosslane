@@ -161,7 +161,7 @@ pub(super) fn decorate(command: &mut Command, path: &mut Vec<String>, global_arg
     } else if host_lifecycle {
         "由 Docker 宿主机上的 crosslane wrapper 执行。"
     } else if matches!(segments, ["alert", ..]) {
-        "告警目标和通知平台是共享资源，不按 provider 筛选；当前可订阅的账号额度/token 事件来自 Kiro。"
+        "告警目标不按 provider 筛选。模型告警支持 Kiro 和 Copilot，额度和 Token 刷新事件来自 Kiro。"
     } else {
         match scope {
         Scope::Resource => "使用命令自身的 ID/名称参数定位或创建资源；不接受 --provider 筛选，CROSSLANE_PROVIDER 不影响本操作。",

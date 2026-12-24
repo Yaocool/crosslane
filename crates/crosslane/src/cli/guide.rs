@@ -82,7 +82,7 @@ const TOPICS: &[(&str, &str)] = &[
     ("tasks", "Kiro/Copilot/全局周期任务"),
     ("stats", "持久化统计与时间范围"),
     ("logs", "Service 请求、Admin 审计与日志文件"),
-    ("alert", "Kiro 异常事件和通知目标"),
+    ("alert", "账号模型、Kiro 额度和 Token 告警及通知目标"),
     ("models", "动态模型发现与解析"),
     ("model-map", "模型映射匹配规则"),
     ("config", "Kiro/Copilot/全局配置范围与编辑"),
@@ -177,9 +177,9 @@ add/upgrade/downgrade/cancel 默认实际提交；加 --dry-run 只读预览，�
         "provider" => {
             r#"命令适用范围
   两者共用：provider、status、ready、account add/list/show/rm/enable/disable/tag/export/refresh/probe/reset-health/services、pool、models、model-map、service、apikey、stats、logs show/follow；--provider 可放在任意子命令前后，也可设置 CROSSLANE_PROVIDER；列表与 --all 操作默认聚合全部来源，单账号按 ID 自动识别；export 保持旧 Kiro 格式，需 --provider all 才导出全部。
-  Kiro 专项：account add-sso/add-api-key/import/overage/regen-machine-id、diagnose、subscriptions、pool --explain 评分、alert 事件、tasks token_refresh/status_check/health_recheck。
+  Kiro 专项：account add-sso/add-api-key/import/overage/regen-machine-id、diagnose、subscriptions、pool --explain 评分、额度和 Token 刷新告警、tasks token_refresh/status_check/health_recheck。
   Copilot 专项：account add --provider copilot --auth device-flow（或 --token-stdin）；OAuth/endpoint 设置属于 Copilot provider 实例。
-  全局：health、version、config、logs trace/files/path、daemon 生命周期；其中 config 模块各有适用范围，见 crosslane guide config。
+  全局：health、version、config、alert 通知目标、logs trace/files/path、daemon 生命周期；其中 config 模块各有适用范围，见 crosslane guide config。
 
 资源归属：provider 是上游实例，account 是上游账号，apikey 是客户端访问凭据，service 是业务监听和账号池，model-map 是模型路由规则。配置的实际实例 ID 用 provider list 查看。
 参数说明：crosslane help service edit / crosslane service help edit / crosslane service edit -h；局部命令树：crosslane help account --all。无参数的顶层命令组显示帮助；account overage 保留旧版默认 show 行为。
@@ -261,8 +261,8 @@ Copilot API 地址优先使用账号 token 返回的 endpoint；仅当缺失且�
         }
         "config" => {
             r#"配置默认位于 $CROSSLANE_HOME/config.toml；全局设置无需为 Kiro/Copilot 分别复制。
-  全局：server、log、admin、status-http。
-  Kiro 专项：upstream、pool、features、models、context、storage、sso、model-thinking-mode、notify、webhook。
+  全局：server、log、admin、status-http、notify、webhook。
+  Kiro 专项：upstream、pool、features、models、context、storage、sso、model-thinking-mode。
   Copilot 专项：[[provider]] 中 kind="copilot" 的 [provider.settings]（client_id、OAuth、endpoint、身份头）、[provider.pool]、[provider.models]、[provider.routing]。
   按来源：provider、model-mapping、api-key、proxy-service；用实例 ID、providers/allowed_providers 和 default_provider 限定。
   混合：tasks 中 token_refresh/status_check 属于 Kiro，stats_persist 为全局任务；model_cache_refresh 可按来源运行。
@@ -290,7 +290,7 @@ Copilot API 地址优先使用账号 token 返回的 endpoint；仅当缺失且�
             "`crosslane logs show` 和 `crosslane logs follow` 查看近期 Service 请求。--provider 精确匹配实例 ID，--account 精确匹配日志中的 account_id。查看全部来源时省略 --provider 并取消设置 CROSSLANE_PROVIDER。--level 按 HTTP 状态筛选，--json 每条请求输出一行 JSON。\n`crosslane logs trace TRACE_ID` 从已保留的 Service/daemon 文件查链路，TRACE_ID 来自 x-trace-id 响应头。\n`crosslane logs admin show --request-id ADMIN_ID` 查询独立的 Admin 日志，ADMIN_ID 来自 HTTP Admin 的 x-request-id 响应头。也可直接运行 `crosslane logs admin`。Admin 的 --level 按文件级别筛选，HTTP 审计事件记录在 info 文件中。`logs files` 和 `logs path` 加 --admin 可定位 Admin 文件。"
         }
         "alert" => {
-            "`crosslane alert events` 当前列出的额度保护、额度耗尽、服务额度耗尽和 token 刷新失败事件来自 Kiro 账号池；不能作为 Copilot Enterprise 席位、授权或额度监控。`alert platforms/config` 和 `add/edit/delete/list/test/logs` 管理这些事件的通知目标；通知平台本身是共享机制，但当前没有 Copilot 专项告警事件。通知目标通过名称定位，不接受 --provider；CROSSLANE_PROVIDER 不影响告警操作。"
+            "`crosslane alert events` 列出可订阅事件。Kiro 和 Copilot 都支持 `account-model-unavailable`，检测账号目录中消失的模型 ID 和上游明确返回的模型不可用错误。运行 `crosslane config edit webhook` 向目标的 events 数组追加事件。使用 `alert edit --event` 时请列出全部需要保留的事件。目录检查周期见 notify.model_check_interval_ms，默认 5 分钟。额度保护、额度耗尽、服务额度耗尽和 Token 刷新失败事件来自 Kiro 账号池，不能作为 Copilot Enterprise 席位、授权或额度监控。通知目标通过名称定位，CROSSLANE_PROVIDER 不影响告警操作。"
         }
         "models" => {
             "`crosslane model list accounts` 按账号列出模型，相同的 ID 集合只展示一次。可加 `--provider <ID>` 或 `--provider-kind copilot` 筛选，`--refresh` 刷新所选来源的模型目录。`crosslane models list` 默认聚合全部来源；`--provider kiro --refresh` 和 `--provider copilot --refresh` 分别刷新并查看 Kiro、Copilot 的模型、输入上下文和输出上限，`-` 表示上游未返回对应元数据。`--mapped` 同时显示显式映射结果。`crosslane models resolve <MODEL_ID> --provider <ID>` 显示指定来源中的映射与最终模型；还可配合 `--api-key` 和 `--refresh`。`model` 与 `models` 等价。`model disable/enable <MODEL_ID...>` 全局禁用/启用模型（跨全部 provider，使用不带来源前缀的 ID；若有 CROSSLANE_PROVIDER 请覆盖 --provider all）。禁用规则保存在 models.disabled，热更新生效，配置重置保留。CLI 列表标记不可用，公共列表隐藏；直接请求、映射、默认模型、回退、重试和内部探测均在发送前拦截。已发送请求无法撤回。"

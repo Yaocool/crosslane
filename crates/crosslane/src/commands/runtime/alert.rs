@@ -200,7 +200,7 @@ struct AlertEventInfo {
     condition: &'static str,
 }
 
-fn alert_event_catalog() -> [AlertEventInfo; 4] {
+fn alert_event_catalog() -> [AlertEventInfo; 5] {
     [
         AlertEventInfo {
             event: AlertEvent::AccountCreditProtected.as_str(),
@@ -224,6 +224,11 @@ fn alert_event_catalog() -> [AlertEventInfo; 4] {
             event: AlertEvent::TokenRefreshFailed.as_str(),
             provider_scope: "kiro",
             condition: "后台或请求触发的 Token 刷新失败；同一账号刷新成功前只告警一次。",
+        },
+        AlertEventInfo {
+            event: AlertEvent::AccountModelUnavailable.as_str(),
+            provider_scope: "kiro,copilot",
+            condition: "账号的上游模型目录缺少之前的 ID，或请求时上游明确报告模型不可用。按实例、账号和模型去重，恢复后可再次告警。",
         },
     ]
 }
@@ -325,6 +330,6 @@ pub fn show_alert_config(json: bool) -> Result<()> {
     println!("告警模式  异常期间只发送一次，恢复后再次异常才重新告警");
     println!("账号聚合  同一目标的同类型多账号事件合并发送");
     println!("消息格式  Markdown");
-    println!("事件类型  账号剩余额度保护、单账号额度耗尽、服务全部账号额度耗尽、Token 刷新失败");
+    println!("事件类型  账号剩余额度保护、单账号额度耗尽、服务全部账号额度耗尽、Token 刷新失败、账号模型不可用");
     Ok(())
 }

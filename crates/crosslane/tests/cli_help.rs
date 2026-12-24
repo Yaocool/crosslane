@@ -516,10 +516,14 @@ fn provider_guidance_and_config_catalog_show_actual_scopes_offline() {
     let alerts = run(workspace.path(), &["--json", "alert", "events"]);
     assert!(alerts.status.success(), "{}", stderr(&alerts));
     let alerts: serde_json::Value = serde_json::from_str(&stdout(&alerts)).unwrap();
+    let alerts = alerts.as_array().unwrap();
     assert!(alerts
-        .as_array()
-        .unwrap()
         .iter()
+        .any(|event| event["event"] == "account-model-unavailable"
+            && event["provider_scope"] == "kiro,copilot"));
+    assert!(alerts
+        .iter()
+        .filter(|event| event["event"] != "account-model-unavailable")
         .all(|event| event["provider_scope"] == "kiro"));
 }
 

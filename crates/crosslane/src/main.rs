@@ -257,10 +257,10 @@ enum Command {
         #[command(subcommand)]
         command: Option<crate::commands::runtime::ServiceCommand>,
     },
-    /// Kiro 额度和 token 刷新告警及通知目标管理。
+    /// 账号模型、Kiro 额度和 token 刷新告警及通知目标管理。
     #[command(
         name = "alert",
-        after_help = "当前四类账号额度/token 刷新事件来自 Kiro 账号池，不代表 Copilot 授权、席位或额度告警。\n\n示例：\n  crosslane alert events\n  crosslane alert list\n  crosslane alert logs\n\n操作说明：crosslane guide alert"
+        after_help = "账号模型不可用告警支持 Kiro 和 Copilot。额度/token 刷新事件来自 Kiro 账号池，不代表 Copilot 授权、席位或额度告警。\n\n示例：\n  crosslane alert events\n  crosslane alert list\n  crosslane alert logs\n\n操作说明：crosslane guide alert"
     )]
     Alert {
         #[command(subcommand)]

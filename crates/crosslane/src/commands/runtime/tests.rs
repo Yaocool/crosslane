@@ -517,8 +517,6 @@ fn config_module_scopes_distinguish_kiro_provider_and_global_settings() {
         "context",
         "storage",
         "sso",
-        "notify",
-        "webhook",
         "model-thinking-mode",
     ] {
         assert_eq!(resolve_config_module(name).unwrap().scope, "kiro", "{name}");
@@ -530,7 +528,7 @@ fn config_module_scopes_distinguish_kiro_provider_and_global_settings() {
             "{name}"
         );
     }
-    for name in ["server", "log", "admin"] {
+    for name in ["server", "log", "admin", "notify", "webhook"] {
         assert_eq!(
             resolve_config_module(name).unwrap().scope,
             "global",

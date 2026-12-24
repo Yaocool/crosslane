@@ -387,6 +387,8 @@ pub enum AlertEvent {
     ServiceQuotaExhausted,
     /// Kiro 账号 Token 自动或请求触发刷新失败。
     TokenRefreshFailed,
+    /// Kiro/Copilot 账号的模型从目录消失或上游明确返回模型不可用。
+    AccountModelUnavailable,
 }
 
 impl AlertEvent {
@@ -396,6 +398,7 @@ impl AlertEvent {
             Self::AccountQuotaExhausted => "account-quota-exhausted",
             Self::ServiceQuotaExhausted => "service-quota-exhausted",
             Self::TokenRefreshFailed => "token-refresh-failed",
+            Self::AccountModelUnavailable => "account-model-unavailable",
         }
     }
 }
@@ -433,10 +436,10 @@ impl AlertPlatform {
 
 #[derive(Debug, Subcommand)]
 pub enum AlertCommand {
-    /// 查看 Kiro 一次性异常告警策略。
+    /// 查看一次性异常告警策略。
     #[command(after_help = "示例：\n  crosslane alert config")]
     Config,
-    /// 列出 Kiro 可订阅事件及其触发条件。
+    /// 列出可订阅事件及其触发条件。
     #[command(after_help = "示例：\n  crosslane alert events\n  crosslane --json alert events")]
     Events,
     /// 列出支持的通知平台及平台专用参数。
@@ -447,9 +450,9 @@ pub enum AlertCommand {
     /// 列出全部告警通知目标。
     #[command(after_help = "示例：\n  crosslane alert list\n  crosslane --json alert list")]
     List,
-    /// 为 Kiro 异常事件添加告警目标。
+    /// 为异常事件添加告警目标。
     #[command(
-        after_help = "`--platform` 表示接收 Webhook 的通知平台；先用 `crosslane alert platforms` 查看平台说明。\n用 `crosslane alert events` 查看事件说明。多选可重复传入 --event，也可使用逗号分隔。\n\n示例：\n  crosslane alert add --name alerts --platform dingtalk --webhook-url 'https://oapi.dingtalk.com/robot/send?access_token=replace-me' --dingtalk-sign 'SEC-replace-me' --event account-credit-protected --event account-quota-exhausted\n  crosslane alert add --name alerts --platform feishu --webhook-url https://example/hook --event account-credit-protected,account-quota-exhausted,service-quota-exhausted"
+        after_help = "`--platform` 表示接收 Webhook 的通知平台；先用 `crosslane alert platforms` 查看平台说明。\n用 `crosslane alert events` 查看事件说明。多选可重复传入 --event，也可使用逗号分隔。\n\n示例：\n  crosslane alert add --name alerts --platform dingtalk --webhook-url 'https://oapi.dingtalk.com/robot/send?access_token=replace-me' --dingtalk-sign 'SEC-replace-me' --event account-credit-protected --event account-quota-exhausted\n  crosslane alert add --name alerts --platform feishu --webhook-url https://example/hook --event account-credit-protected,account-quota-exhausted,service-quota-exhausted,account-model-unavailable"
     )]
     Add {
         /// 告警目标的唯一名称。
@@ -485,7 +488,7 @@ pub enum AlertCommand {
         #[arg(long)]
         custom_template: Option<String>,
     },
-    /// 编辑 Kiro 异常事件告警目标。
+    /// 编辑异常事件告警目标。
     #[command(
         after_help = "目标名称既可写成位置参数，也可通过 --name 指定。\n`--event` 会整体替换原订阅；可重复传入或使用逗号分隔。\n\n示例：\n  crosslane alert edit alerts --webhook-url https://example/new-hook\n  crosslane alert edit alerts --dingtalk-sign 'SEC-replace-me'\n  crosslane alert edit --name alerts --event token-refresh-failed --event service-quota-exhausted\n  crosslane alert edit --name alerts --platform feishu"
     )]
@@ -2466,8 +2469,8 @@ const CONFIG_MODULES: &[ConfigModule] = &[
         name: "notify",
         key: "notify",
         category: "告警",
-        scope: "kiro",
-        description: "Kiro 告警兼容配置",
+        scope: "global",
+        description: "模型告警检查周期和旧版告警配置",
         preferred_command: "crosslane alert config",
         aliases: &["alert", "alerts"],
         is_array: false,
@@ -2526,8 +2529,8 @@ const CONFIG_MODULES: &[ConfigModule] = &[
         name: "webhook",
         key: "webhook",
         category: "告警",
-        scope: "kiro",
-        description: "Kiro 异常事件告警投递目标",
+        scope: "global",
+        description: "Kiro/Copilot 告警投递目标",
         preferred_command: "crosslane alert",
         aliases: &["webhooks"],
         is_array: true,
