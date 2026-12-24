@@ -271,7 +271,10 @@ async fn apply_deltas(path: &Path, accounts: &mut Vec<Account>) -> Result<()> {
     };
     let mut paths = Vec::new();
     while let Some(entry) = entries.next_entry().await? {
-        if entry.file_type().await?.is_file() {
+        // Ignore unpublished temporary files left by interrupted atomic writes.
+        if entry.path().extension().is_some_and(|ext| ext == "json")
+            && entry.file_type().await?.is_file()
+        {
             paths.push(entry.path());
         }
     }
@@ -480,6 +483,12 @@ mod tests {
         assert_eq!(tokio::fs::read(&path).await.expect("same base"), base);
         let delta = delta_directory(&path).join("acc_00000001.json");
         assert!(delta.exists());
+        tokio::fs::write(
+            delta.with_file_name(".acc_00000001.json.42.partial.tmp"),
+            "{",
+        )
+        .await
+        .unwrap();
 
         let loaded = AccountStore::load(&path).await.expect("delta reload");
         assert_eq!(
@@ -487,6 +496,11 @@ mod tests {
                 .find("acc_00000001")
                 .and_then(|account| account.label.as_deref()),
             Some("changed")
+        );
+        tokio::fs::write(&delta, "{").await.unwrap();
+        assert!(
+            AccountStore::load(&path).await.is_err(),
+            "reject corrupt published deltas"
         );
     }
 }
