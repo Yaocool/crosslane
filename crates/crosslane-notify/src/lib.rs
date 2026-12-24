@@ -14,7 +14,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -25,6 +25,7 @@ pub enum WebhookEventKind {
     AccountQuotaExhausted,
     ServiceQuotaExhausted,
     TokenRefreshFailed,
+    AccountModelUnavailable,
     Test,
 }
 
@@ -35,6 +36,7 @@ impl WebhookEventKind {
             Self::AccountQuotaExhausted => "account-quota-exhausted",
             Self::ServiceQuotaExhausted => "service-quota-exhausted",
             Self::TokenRefreshFailed => "token-refresh-failed",
+            Self::AccountModelUnavailable => "account-model-unavailable",
             Self::Test => "test",
         }
     }
@@ -52,7 +54,7 @@ impl WebhookEventKind {
                 Self::TokenRefreshFailed => {
                     matches!(configured, "token-expired" | "account-banned")
                 }
-                Self::Test => false,
+                Self::AccountModelUnavailable | Self::Test => false,
             }
     }
 }
@@ -118,6 +120,14 @@ pub struct DeliveryLog {
 struct Delivery {
     target: WebhookConfig,
     event: WebhookEvent,
+    receipts: Vec<oneshot::Sender<bool>>,
+}
+
+/// The caller retains a durable copy until the destination acknowledges it.
+pub enum TrackedDelivery {
+    Queued(oneshot::Receiver<bool>),
+    Busy,
+    Unsubscribed,
 }
 
 #[derive(Debug)]
@@ -228,6 +238,48 @@ impl Notifier {
         self.emit_matching(None, event)
     }
 
+    fn subscribers(&self, kind: WebhookEventKind) -> impl Iterator<Item = &WebhookConfig> {
+        self.targets.iter().filter(move |target| {
+            target.enabled
+                && target
+                    .events
+                    .iter()
+                    .any(|event| kind.matches_subscription(event))
+        })
+    }
+
+    /// Persist only opaque destination identities. A rename or signing-key
+    /// rotation keeps pending notifications, a changed URL never inherits them.
+    pub fn model_destinations(&self) -> impl Iterator<Item = String> + '_ {
+        self.subscribers(WebhookEventKind::AccountModelUnavailable)
+            .map(target_incident_identity)
+    }
+
+    pub fn enqueue_model_alert(&self, destination: &str, event: WebhookEvent) -> TrackedDelivery {
+        debug_assert_eq!(event.kind, WebhookEventKind::AccountModelUnavailable);
+        let Some(target) = self
+            .subscribers(event.kind)
+            .find(|target| target_incident_identity(target) == destination)
+        else {
+            return TrackedDelivery::Unsubscribed;
+        };
+        let (receipt, result) = oneshot::channel();
+        if let Some(sender) = self.senders.get(&target.name) {
+            if sender
+                .try_send(Delivery {
+                    target: target.clone(),
+                    event,
+                    receipts: vec![receipt],
+                })
+                .is_ok()
+            {
+                return TrackedDelivery::Queued(result);
+            }
+        }
+        warn!(webhook = %target.name, "webhook queue unavailable, retaining pending model alert");
+        TrackedDelivery::Busy
+    }
+
     pub fn emit_to(&self, name: &str, event: WebhookEvent) -> usize {
         self.emit_matching(Some(name), event)
     }
@@ -255,7 +307,9 @@ impl Notifier {
             {
                 continue;
             }
-            let mark = if is_test {
+            // Model changes are deduplicated per provider/account/model by
+            // the observer. An account-wide mark would hide subsequent losses.
+            let mark = if is_test || event.kind == WebhookEventKind::AccountModelUnavailable {
                 SuppressionMark::None
             } else {
                 let Some(mark) = self.mark_send(target, &event) else {
@@ -272,6 +326,7 @@ impl Notifier {
                 .try_send(Delivery {
                     target: target.clone(),
                     event: event.clone(),
+                    receipts: Vec::new(),
                 })
                 .is_ok()
             {
@@ -596,7 +651,10 @@ async fn worker(
             break;
         };
         let delivery = collect_account_event_batch(&mut receiver, &mut pending, delivery).await;
-        deliver(client.clone(), Arc::clone(&history), delivery).await;
+        let success = deliver(&client, &history, &delivery).await;
+        for receipt in delivery.receipts {
+            let _ = receipt.send(success);
+        }
     }
 }
 
@@ -636,18 +694,31 @@ fn is_matching_account_event(kind: WebhookEventKind, delivery: &Delivery) -> boo
 }
 
 fn aggregate_account_events(mut deliveries: Vec<Delivery>) -> Delivery {
-    let count = deliveries.len();
+    if deliveries.len() == 1 {
+        return deliveries.remove(0);
+    }
+    // A single account can report several distinct model losses in one window.
+    let mut seen = HashMap::<String, usize>::new();
+    let mut messages = Vec::<String>::new();
+    for delivery in &deliveries {
+        let account = delivery.event.account_id.clone().unwrap_or_default();
+        let index = *seen.entry(account).or_insert(messages.len());
+        if index == messages.len() {
+            messages.push(delivery.event.message.clone());
+        } else {
+            messages[index].push_str("\n\n");
+            messages[index].push_str(&delivery.event.message);
+        }
+    }
+    let count = messages.len();
     let mut first = deliveries.remove(0);
+    for delivery in deliveries {
+        first.receipts.extend(delivery.receipts);
+    }
     if count == 1 {
+        first.event.message = messages.remove(0);
         return first;
     }
-    let mut messages = Vec::with_capacity(count);
-    messages.push(first.event.message.clone());
-    messages.extend(
-        deliveries
-            .into_iter()
-            .map(|delivery| delivery.event.message),
-    );
     first.event.title = format!("{}（{count} 个账号）", first.event.title);
     first.event.message = format!(
         "- **涉及账号：** {count} 个\n\n{}",
@@ -662,13 +733,17 @@ fn aggregate_account_events(mut deliveries: Vec<Delivery>) -> Delivery {
     first
 }
 
-async fn deliver(client: Client, history: Arc<Mutex<VecDeque<DeliveryLog>>>, delivery: Delivery) {
+async fn deliver(
+    client: &Client,
+    history: &Mutex<VecDeque<DeliveryLog>>,
+    delivery: &Delivery,
+) -> bool {
     for attempt in 0..3 {
-        match send(&client, &delivery.target, &delivery.event).await {
+        match send(client, &delivery.target, &delivery.event).await {
             Ok(()) => {
                 debug!(webhook = %delivery.target.name, event = delivery.event.kind.as_str(), "webhook delivered");
-                record_delivery(&history, &delivery, true, attempt + 1, None);
-                break;
+                record_delivery(history, delivery, true, attempt + 1, None);
+                return true;
             }
             Err(error) if attempt < 2 && error.retryable_before_delivery => {
                 warn!(webhook = %delivery.target.name, %error, attempt, "webhook retrying");
@@ -677,16 +752,17 @@ async fn deliver(client: Client, history: Arc<Mutex<VecDeque<DeliveryLog>>>, del
             Err(error) => {
                 warn!(webhook = %delivery.target.name, %error, "webhook delivery failed");
                 record_delivery(
-                    &history,
-                    &delivery,
+                    history,
+                    delivery,
                     false,
                     attempt + 1,
                     Some(error.to_string()),
                 );
-                break;
+                return false;
             }
         }
     }
+    false
 }
 
 fn record_delivery(
@@ -1000,6 +1076,7 @@ mod tests {
             Delivery {
                 target: target.clone(),
                 event,
+                receipts: Vec::new(),
             }
         };
 
@@ -1028,6 +1105,7 @@ mod tests {
             Delivery {
                 target: target.clone(),
                 event,
+                receipts: Vec::new(),
             }
         };
         let (sender, mut receiver) = mpsc::channel(4);
@@ -1043,6 +1121,7 @@ mod tests {
             .send(Delivery {
                 target: target.clone(),
                 event: exhausted,
+                receipts: Vec::new(),
             })
             .await
             .expect("different event kind");

@@ -637,10 +637,12 @@ impl Default for StorageConfig {
     }
 }
 
-/// 旧版告警节流参数，仅为兼容已有配置保留。
+/// 账号模型检查和旧版告警兼容配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotifyConfig {
+    /// 订阅模型告警时，两轮目录刷新之间的最长等待时间。
+    pub model_check_interval_ms: u64,
     /// 旧版初始低额度档位；当前一次性异常告警不使用。
     pub low_credit_threshold_percent: f64,
     /// 旧版最大告警档位数；当前一次性异常告警不使用。
@@ -652,6 +654,7 @@ pub struct NotifyConfig {
 impl Default for NotifyConfig {
     fn default() -> Self {
         Self {
+            model_check_interval_ms: 300_000,
             low_credit_threshold_percent: 10.0,
             max_notifications: 5,
             suppress_window_ms: 1_800_000,
@@ -1631,6 +1634,9 @@ impl Config {
                 return Err(ConfigError::RatioOutOfRange { field, value });
             }
         }
+        if self.notify.model_check_interval_ms < 60_000 {
+            return invalid_config("notify.model_check_interval_ms", "must be at least 60000");
+        }
         for (field, value) in [(
             "notify.low_credit_threshold_percent",
             self.notify.low_credit_threshold_percent / 100.0,
@@ -2296,6 +2302,7 @@ impl Config {
                         | "account-quota-exhausted"
                         | "service-quota-exhausted"
                         | "token-refresh-failed"
+                        | "account-model-unavailable"
                         // Legacy aliases remain valid so upgrades do not
                         // invalidate an existing webhook configuration.
                         | "low-credit"
@@ -2727,9 +2734,11 @@ compression_threshold = 100
 incremental_write = true
 
 # ----------------------------------------------------------------------------
-# Kiro 告警策略兼容项
+# 模型告警与旧版告警策略兼容项
 # ----------------------------------------------------------------------------
 [notify]
+# 订阅 account-model-unavailable 时，模型刷新间隔取此值与现有缓存周期中的较短者。最低 60000 毫秒。
+model_check_interval_ms = 300000
 # 旧版低额度阈值，兼容已有配置；当前一次性异常告警不使用。
 low_credit_threshold_percent = 10.0
 # 旧版低额度递进档位数，兼容已有配置；当前一次性异常告警不使用。
@@ -2948,9 +2957,9 @@ login_timeout_secs = 120
 # 是否启用该目标。
 # enabled = true
 # 订阅事件；可选 account-credit-protected、account-quota-exhausted、
-# service-quota-exhausted、token-refresh-failed。空数组表示不订阅任何事件。
+# service-quota-exhausted、token-refresh-failed、account-model-unavailable。空数组表示不订阅任何事件。
 # 旧名称 low-credit、quota-exhausted、service-degraded、token-expired、account-banned 仍兼容。
-# events = ["account-credit-protected", "account-quota-exhausted", "service-quota-exhausted", "token-refresh-failed"]
+# events = ["account-credit-protected", "account-quota-exhausted", "service-quota-exhausted", "token-refresh-failed", "account-model-unavailable"]
 # 钉钉加签密钥；仅 kind="dingtalk" 且机器人开启加签时需要。
 # dingtalk_sign = "SEC-replace-me"
 # 飞书签名密钥，仅 kind="feishu" 且自定义机器人开启签名校验时需要。
