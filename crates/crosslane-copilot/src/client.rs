@@ -445,6 +445,21 @@ pub struct PreparedTokenImport {
     models: Vec<ProviderModel>,
 }
 
+/// Observes confirmed account catalogs and rejected attempts that would
+/// otherwise be invisible to the gateway after automatic failover.
+#[async_trait]
+pub trait CatalogObserver: Send + Sync {
+    fn observe(&self, provider: &str, account: &str, login: &str, models: BTreeSet<String>);
+    fn removed(&self, provider: &str, account: &str);
+    async fn rejected(
+        &self,
+        provider: &str,
+        account: &str,
+        model: &str,
+        body: ProviderResponseBody,
+    );
+}
+
 fn generation_models(models: &[ProviderModel]) -> BTreeSet<String> {
     models
         .iter()
@@ -456,6 +471,7 @@ fn generation_models(models: &[ProviderModel]) -> BTreeSet<String> {
 /// One configured Copilot provider instance with isolated accounts and token cache.
 pub struct CopilotProvider {
     import_generation: Uuid,
+    catalog_observer: Option<Arc<dyn CatalogObserver>>,
     model_policy: Arc<crosslane_provider::ModelPolicy>,
     id: ProviderId,
     enabled: bool,
@@ -506,6 +522,7 @@ impl CopilotProvider {
             .collect();
         Ok(Self {
             import_generation: Uuid::new_v4(),
+            catalog_observer: None,
             model_policy: Arc::new(crosslane_provider::ModelPolicy::default()),
             tokenizer: std::sync::OnceLock::new(),
             id,
@@ -537,6 +554,11 @@ impl CopilotProvider {
         self
     }
 
+    pub fn with_catalog_observer(mut self, observer: Arc<dyn CatalogObserver>) -> Self {
+        self.catalog_observer = Some(observer);
+        self
+    }
+
     /// Use the same protocols and staleness bound as generation scheduling.
     pub async fn account_catalogs(&self) -> BTreeMap<String, AccountCatalog> {
         let now = now_secs();
@@ -565,6 +587,40 @@ impl CopilotProvider {
                 )
             })
             .collect()
+    }
+
+    fn observe_catalog(&self, account: &CopilotAccount, models: &[ProviderModel]) {
+        if let Some(observer) = &self.catalog_observer {
+            if self.enabled && account.enabled {
+                observer.observe(
+                    self.id.as_str(),
+                    &account.id,
+                    &account.login,
+                    generation_models(models),
+                );
+            }
+        }
+    }
+
+    async fn observe_rejected_attempt(
+        &self,
+        account: &CopilotAccount,
+        model: &str,
+        response: reqwest::Response,
+    ) {
+        if let Some(observer) = &self.catalog_observer {
+            let stream = response
+                .bytes_stream()
+                .map(|chunk| chunk.map_err(transport_error));
+            observer
+                .rejected(
+                    self.id.as_str(),
+                    &account.id,
+                    model,
+                    ProviderResponseBody::Stream(Box::pin(stream)),
+                )
+                .await;
+        }
     }
 
     /// Trusted OAuth origin for browser-side credential entry.
@@ -953,6 +1009,7 @@ impl CopilotProvider {
                 "failed to persist initial Copilot model cache"
             );
         }
+        self.observe_catalog(&account, &cache.accounts[&account.id].models);
         Ok(self.account_summary(&account))
     }
 
@@ -1105,6 +1162,9 @@ impl CopilotProvider {
                 "failed to persist Copilot model-cache removal"
             );
         }
+        if let Some(observer) = &self.catalog_observer {
+            observer.removed(self.id.as_str(), &account.id);
+        }
         Ok(self.account_summary(&account))
     }
 
@@ -1183,6 +1243,9 @@ impl CopilotProvider {
                 %error,
                 "failed to persist refreshed Copilot model cache"
             );
+        }
+        if summary.enabled {
+            self.observe_catalog(&account, &cache.accounts[&account.id].models);
         }
         drop(_mutation);
         self.refresh_account_info(Some(&account.id), true).await;
@@ -2142,6 +2205,10 @@ impl CopilotProvider {
                 };
                 let status = response.status();
                 if status == reqwest::StatusCode::UNAUTHORIZED && !retried_auth {
+                    if fixed_path.is_none() {
+                        self.observe_rejected_attempt(&account, &request.model, response)
+                            .await;
+                    }
                     retried_auth = true;
                     self.token_cache.write().await.remove(&account.id);
                     token = match self.api_token(&account).await {
@@ -2174,6 +2241,10 @@ impl CopilotProvider {
                     if provider_status_allows_failover(status) && excluded.len() < account_count {
                         last_error = Some(error);
                         drop(permit);
+                        if fixed_path.is_none() {
+                            self.observe_rejected_attempt(&account, &request.model, response)
+                                .await;
+                        }
                         break;
                     }
                     self.set_provider_runtime_error(Some(error.to_string()));
@@ -2382,6 +2453,11 @@ impl CopilotProvider {
         }
         *self.model_cache.write().await = cache_snapshot;
         *stored = next_accounts;
+        for account in stored.iter() {
+            if let Some((_, models)) = discovered.get(&account.id) {
+                self.observe_catalog(account, models);
+            }
+        }
         drop(stored);
         drop(_mutation);
 

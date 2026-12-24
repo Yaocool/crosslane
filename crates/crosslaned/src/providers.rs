@@ -26,6 +26,7 @@ pub struct ProviderManager {
     registry: Arc<ProviderRegistry>,
     copilots: RwLock<BTreeMap<ProviderId, CopilotEntry>>,
     kiro_models: Arc<ModelCache>,
+    catalog_observer: Option<Arc<dyn crosslane_copilot::CatalogObserver>>,
     pub browser_logins: browser_login::BrowserLoginManager,
 }
 
@@ -41,6 +42,7 @@ impl ProviderManager {
             registry: Arc::new(ProviderRegistry::new()),
             copilots: RwLock::new(BTreeMap::new()),
             kiro_models,
+            catalog_observer: None,
             browser_logins: browser_login::BrowserLoginManager::default(),
         }
     }
@@ -51,6 +53,14 @@ impl ProviderManager {
 
     pub fn with_model_policy(mut self, policy: Arc<crosslane_provider::ModelPolicy>) -> Self {
         self.model_policy = policy;
+        self
+    }
+
+    pub(crate) fn with_catalog_observer(
+        mut self,
+        observer: Arc<dyn crosslane_copilot::CatalogObserver>,
+    ) -> Self {
+        self.catalog_observer = Some(observer);
         self
     }
 
@@ -69,21 +79,10 @@ impl ProviderManager {
                     config: config.clone(),
                 })),
                 "copilot" => {
-                    let runtime = if let Some(current) = existing.get(&id) {
-                        if current.config == provider {
-                            Ok(Arc::clone(&current.runtime))
-                        } else {
-                            CopilotProvider::load(
-                                id.clone(),
-                                provider.enabled,
-                                CopilotSettings::from_config(&provider),
-                                provider_accounts_path(data_dir, &id),
-                            )
-                            .await
-                            .map(|runtime| {
-                                Arc::new(runtime.with_model_policy(Arc::clone(&self.model_policy)))
-                            })
-                        }
+                    let runtime = if let Some(current) =
+                        existing.get(&id).filter(|entry| entry.config == provider)
+                    {
+                        Ok(Arc::clone(&current.runtime))
                     } else {
                         CopilotProvider::load(
                             id.clone(),
@@ -93,7 +92,12 @@ impl ProviderManager {
                         )
                         .await
                         .map(|runtime| {
-                            Arc::new(runtime.with_model_policy(Arc::clone(&self.model_policy)))
+                            let mut runtime =
+                                runtime.with_model_policy(Arc::clone(&self.model_policy));
+                            if let Some(observer) = &self.catalog_observer {
+                                runtime = runtime.with_catalog_observer(observer.clone());
+                            }
+                            Arc::new(runtime)
                         })
                     };
                     match runtime {

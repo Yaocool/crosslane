@@ -147,7 +147,8 @@ pub struct AppState {
     kiro: RwLock<KiroClient>,
     model_policy: Arc<crosslane_provider::ModelPolicy>,
     pub meter: Arc<Meter>,
-    notifier: RwLock<Notifier>,
+    notifier: Arc<RwLock<Notifier>>,
+    pub(crate) model_alerts: Arc<crate::alerts::ModelAlerts>,
     pub tokenizer: TokenCountCache,
     pub web_search_replay: WebSearchReplayCodec,
     pub stats: Arc<StatsStore>,
@@ -302,8 +303,15 @@ impl AppState {
         let admission_limit = current.server.max_concurrent_requests.max(1);
         let connection_limit = current.server.max_connections.max(1);
         let models = Arc::new(ModelCache::default());
+        let notifier = Arc::new(RwLock::new(notifier));
+        let model_alerts = Arc::new(crate::alerts::ModelAlerts::new(
+            notifier.clone(),
+            config.clone(),
+            paths.data_dir.join("model-alerts.json"),
+        ));
         let providers = Arc::new(
             crate::providers::ProviderManager::new(Arc::clone(&models))
+                .with_catalog_observer(model_alerts.clone())
                 .with_model_policy(Arc::clone(&model_policy)),
         );
         Ok(Self {
@@ -314,7 +322,8 @@ impl AppState {
             kiro: RwLock::new(kiro),
             model_policy,
             meter,
-            notifier: RwLock::new(notifier),
+            notifier,
+            model_alerts,
             tokenizer: TokenCountCache::new(512).map_err(anyhow::Error::msg)?,
             web_search_replay,
             stats,
@@ -723,6 +732,11 @@ impl AppState {
         }
         *runtime = next.clone();
         self.config.replace(next.clone());
+        if crate::tasks::model_refresh_interval_ms(previous)
+            != crate::tasks::model_refresh_interval_ms(next)
+        {
+            self.request_model_refresh();
+        }
         if ide_changed || previous.upstream.cli_version != next.upstream.cli_version {
             tracing::info!(
                 ide_version = %next.upstream.ide_version,
@@ -762,7 +776,8 @@ impl AppState {
         read_lock(&self.kiro).clone()
     }
 
-    /// All discovery paths update the same per-account cache.
+    /// All discovery paths update the same per-account cache. Static catalogs
+    /// remain usable for routing but never replace the alert baseline.
     pub(crate) async fn discover_account_models(
         &self,
         pool: &AccountPool,
@@ -771,7 +786,17 @@ impl AppState {
         let (models, source) = self.kiro().discover_models(account).await?;
         if let Some(runtime) = pool.get(&account.id).await {
             let ids = models.iter().map(|model| model.model_id.clone());
-            runtime.set_model_catalog(ids, source).await;
+            runtime.set_model_catalog(ids.clone(), source).await;
+            if source == crosslane_kiro::ModelSource::Upstream
+                && runtime.account.read().await.enabled
+            {
+                self.model_alerts.catalog(
+                    "kiro",
+                    &account.id,
+                    account.display_name(),
+                    ids.collect(),
+                );
+            }
         }
         Ok(models)
     }
@@ -847,7 +872,7 @@ impl AppState {
         payload: &KiroPayload,
     ) -> Result<KiroResponse, KiroError> {
         let result = client.generate(account, payload, None).await;
-        self.record_generation_feedback(&result);
+        self.record_generation_feedback(account, payload, &result);
         result
     }
 
@@ -862,7 +887,7 @@ impl AppState {
         let result = client
             .generate_at_endpoint_isolated(account, payload, endpoint)
             .await;
-        self.record_generation_feedback(&result);
+        self.record_generation_feedback(account, payload, &result);
         result
     }
 
@@ -878,12 +903,33 @@ impl AppState {
             .generate_runtime_isolated(account, payload, previous_endpoint)
             .await;
         if let Some(result) = &result {
-            self.record_generation_feedback(result);
+            self.record_generation_feedback(account, payload, result);
         }
         result
     }
 
-    fn record_generation_feedback(&self, result: &Result<KiroResponse, KiroError>) {
+    fn record_generation_feedback(
+        &self,
+        account: &Account,
+        payload: &KiroPayload,
+        result: &Result<KiroResponse, KiroError>,
+    ) {
+        if let Err(error) = result {
+            if error.endpoint != "model-policy"
+                && error.status.is_some()
+                && crate::alerts::model_unavailable(&error.message)
+            {
+                self.model_alerts.unavailable(
+                    "kiro",
+                    &account.id,
+                    &payload
+                        .conversation_state
+                        .current_message
+                        .user_input_message
+                        .model_id,
+                );
+            }
+        }
         match result {
             Ok(response) => self
                 .adaptive_feedback

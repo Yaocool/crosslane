@@ -1470,6 +1470,11 @@ async fn finish_accounting(
         context.diagnostics.upstream_status = Some(200);
     }
     if failure.is_none() {
+        context.state.model_alerts.success(
+            "kiro",
+            &context.lease.account_id(),
+            &context.kiro_model,
+        );
         context
             .state
             .pool()

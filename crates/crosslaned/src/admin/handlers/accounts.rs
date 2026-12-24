@@ -638,6 +638,7 @@ pub(super) async fn handle_account_remove(
 }
 
 pub(super) fn account_removed(state: &Arc<AppState>, removed: &str) {
+    state.model_alerts.forget("kiro", removed);
     state.kiro().endpoint_cache().clear_account(removed);
     state.notifier().resolve_incident(
         crosslane_notify::WebhookEventKind::AccountQuotaExhausted,
@@ -997,20 +998,34 @@ pub(super) async fn probe_account_inner(
     let mut options = crosslane_translate::TranslationOptions::new(model, "CLI");
     options.enable_request_redaction = state.config.current().features.enable_request_redaction;
     let payload = crosslane_translate::openai_to_kiro(&request, &options);
-    let result = match state.kiro().generate(&account, &payload, None).await {
-        Ok(response) => {
-            let (endpoint, response, _upstream_permit) = response.into_parts();
-            match state.kiro().collect_events(response).await {
-                Ok(events) => serde_json::json!({
-                    "ok":events.iter().any(|event| matches!(event, crosslane_kiro::KiroEvent::AssistantResponse { .. })),
-                    "endpoint":endpoint.name
-                }),
-                Err(error) => {
-                    serde_json::json!({"ok":false,"error":crosslane_translate::sanitize_error_message(&error.to_string())})
-                }
+    let probe = async {
+        let response = state.kiro().generate(&account, &payload, None).await?;
+        let (endpoint, response, _upstream_permit) = response.into_parts();
+        let events = state.kiro().collect_events(response).await?;
+        Ok::<_, crosslane_kiro::KiroError>((endpoint, events))
+    }
+    .await;
+    let result = match probe {
+        Ok((endpoint, events)) => {
+            let ok = events
+                .iter()
+                .any(|event| matches!(event, crosslane_kiro::KiroEvent::AssistantResponse { .. }));
+            if ok && account.enabled {
+                state
+                    .model_alerts
+                    .success("kiro", &account.id, &request.model);
             }
+            serde_json::json!({"ok":ok, "endpoint":endpoint.name})
         }
         Err(error) => {
+            if account.enabled
+                && error.endpoint != "model-policy"
+                && crate::alerts::model_unavailable(&error.message)
+            {
+                state
+                    .model_alerts
+                    .unavailable("kiro", &account.id, &request.model);
+            }
             serde_json::json!({"ok":false,"error":crosslane_translate::sanitize_error_message(&error.to_string())})
         }
     };

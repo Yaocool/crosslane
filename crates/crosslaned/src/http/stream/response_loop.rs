@@ -807,6 +807,9 @@ pub fn response(
                 let is_auth = failure_details.is_auth_error();
                 let is_quota = failure_details.is_quota_error();
                 let is_throttle = failure_details.is_throttle_error();
+                if crate::alerts::model_unavailable(&failure_text) {
+                    context.state.model_alerts.unavailable("kiro", &failed_account_id, &context.kiro_model);
+                }
                 let is_model_unavailable = failure_details.is_model_unavailable();
                 let is_model_capacity_error = is_throttle || is_model_unavailable;
                 let is_request_rejection = failure_details.is_request_rejection();

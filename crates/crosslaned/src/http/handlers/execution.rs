@@ -1569,6 +1569,24 @@ pub(super) fn merge_round_usage(
         .saturating_add(addition.reasoning_tokens);
 }
 
+fn record_model_result<T>(
+    state: &AppState,
+    account: &str,
+    model: &str,
+    result: &Result<T, ExecuteError>,
+) {
+    match result {
+        Ok(_) => state.model_alerts.success("kiro", account, model),
+        Err(ExecuteError::Upstream(error))
+            if error.endpoint != "model-policy"
+                && crate::alerts::model_unavailable(&error.message) =>
+        {
+            state.model_alerts.unavailable("kiro", account, model);
+        }
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn nonstream_claude(
     state: Arc<AppState>,
@@ -1666,6 +1684,7 @@ pub(super) async fn nonstream_claude(
         Some(&mut confirmed_usage),
     )
     .await;
+    record_model_result(&state, &lease.account_id(), &kiro_model, &collected);
     let (mut decoded, endpoint, current_round_output_tokens) = match collected {
         Ok(value) => value,
         Err(error) => {
@@ -1883,7 +1902,7 @@ pub(super) async fn nonstream_openai(
         path: &path,
         streaming: false,
     };
-    let (mut decoded, endpoint, current_round_output_tokens) = collect_nonstream_rounds(
+    let collected = collect_nonstream_rounds(
         &state,
         &trace_id,
         &lease,
@@ -1909,8 +1928,10 @@ pub(super) async fn nonstream_openai(
         #[cfg(feature = "crs")]
         None,
     )
-    .await
-    .map_err(|error| upstream_error(error, ErrorFormat::OpenAi))?;
+    .await;
+    record_model_result(&state, &lease.account_id(), &kiro_model, &collected);
+    let (mut decoded, endpoint, current_round_output_tokens) =
+        collected.map_err(|error| upstream_error(error, ErrorFormat::OpenAi))?;
     tool_names
         .restore_decoded(&mut decoded, &tool_name_trace)
         .map_err(|_| ApiError::tool_name_mismatch(ErrorFormat::OpenAi))?;

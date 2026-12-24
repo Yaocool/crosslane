@@ -132,6 +132,14 @@ impl TaskRegistry {
 }
 
 pub fn spawn(state: Arc<AppState>, shutdown: CancellationToken) {
+    spawn_supervised(
+        "model_alert_delivery",
+        state.clone(),
+        shutdown.clone(),
+        |state, shutdown| async move {
+            state.model_alerts.run(shutdown).await;
+        },
+    );
     spawn_account_file_watcher(Arc::clone(&state), shutdown.clone());
     spawn_token_refresh(Arc::clone(&state), shutdown.clone());
     spawn_adaptive_admission(Arc::clone(&state), shutdown.clone());
@@ -319,7 +327,7 @@ fn spawn_model_refresh(state: Arc<AppState>, shutdown: CancellationToken) {
     );
 }
 
-fn model_refresh_interval_ms(config: &crosslane_core::config::Config) -> u64 {
+pub(crate) fn model_refresh_interval_ms(config: &crosslane_core::config::Config) -> u64 {
     let mut intervals = config
         .effective_providers()
         .into_iter()
@@ -333,6 +341,16 @@ fn model_refresh_interval_ms(config: &crosslane_core::config::Config) -> u64 {
         && config.models.dynamic_discovery
     {
         intervals.push(config.models.cache_ttl_ms);
+    }
+    if !intervals.is_empty()
+        && config.webhook.iter().any(|target| {
+            target.enabled
+                && target.events.iter().any(|event| {
+                    event == crosslane_notify::WebhookEventKind::AccountModelUnavailable.as_str()
+                })
+        })
+    {
+        intervals.push(config.notify.model_check_interval_ms);
     }
     intervals
         .into_iter()
@@ -556,6 +574,7 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 }
 
 async fn persist_usage(state: &Arc<AppState>) {
+    state.model_alerts.flush().await;
     let mut errors = Vec::new();
     if let Err(error) = state.meter.persist().await {
         warn!(%error, "failed to persist API key usage");
@@ -586,7 +605,10 @@ async fn persist_usage(state: &Arc<AppState>) {
 /// A bounded wait prevents a broken filesystem from hanging service shutdown.
 pub(crate) async fn flush_before_shutdown(state: &Arc<AppState>) {
     const FINAL_PERSIST_TIMEOUT: Duration = Duration::from_secs(30);
-    if tokio::time::timeout(FINAL_PERSIST_TIMEOUT, persist_usage(state))
+    let checkpoint = async {
+        tokio::join!(persist_usage(state), state.model_alerts.drain());
+    };
+    if tokio::time::timeout(FINAL_PERSIST_TIMEOUT, checkpoint)
         .await
         .is_err()
     {
@@ -965,6 +987,29 @@ mod tests {
             token_limits: None,
             additional_model_request_fields_schema: None,
         }
+    }
+
+    #[test]
+    fn only_subscribed_model_alerts_shorten_the_refresh_interval() {
+        let mut config = Config::default();
+        assert_eq!(model_refresh_interval_ms(&config), 3_600_000);
+        config.webhook.push(
+            serde_json::from_value(serde_json::json!({
+                "name":"models","kind":"custom","url":"http://127.0.0.1/test",
+                "events":["account-model-unavailable"]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(model_refresh_interval_ms(&config), 300_000);
+        config.notify.model_check_interval_ms = 90_000;
+        assert_eq!(model_refresh_interval_ms(&config), 90_000);
+        config.models.cache_ttl_ms = 60_000;
+        assert_eq!(model_refresh_interval_ms(&config), 60_000);
+        config.models.cache_ttl_ms = 600_000;
+        config.webhook[0].enabled = false;
+        assert_eq!(model_refresh_interval_ms(&config), 600_000);
+        config.notify.model_check_interval_ms = 1;
+        assert!(config.validate().is_err());
     }
 
     #[test]

@@ -618,7 +618,15 @@ pub(super) async fn execute_provider(
     // not as additional client requests. Keep pinned-provider responses intact.
     let protocol_error = if route.automatic && response.status.is_success() {
         match &response.body {
-            ProviderResponseBody::Full(bytes) => ProviderUsage::from_bytes(bytes).error,
+            ProviderResponseBody::Full(bytes) => {
+                let usage = ProviderUsage::from_bytes(bytes);
+                // A protocol failure may be retried on another provider and
+                // never reach the normal request accounting path below.
+                if usage.error.is_some() && !count_tokens {
+                    usage.report_model_failure(&state, &metadata);
+                }
+                usage.error
+            }
             _ => None,
         }
     } else {
@@ -671,6 +679,17 @@ pub(super) async fn execute_provider(
                     .await;
                 }
             }
+        }
+        if !count_tokens && !response.status.is_success() {
+            state
+                .model_alerts
+                .rejected_attempt(
+                    &metadata.provider_id,
+                    &metadata.account_id,
+                    &metadata.model,
+                    response.body,
+                )
+                .await;
         }
         return Err(error);
     }
@@ -925,10 +944,21 @@ struct ProviderUsage {
     reasoning_tokens: u64,
     billing: Option<ProviderBilling>,
     error: Option<String>,
+    model_unavailable: bool,
     completed_response_id: Option<String>,
 }
 
 impl ProviderUsage {
+    fn report_model_failure(&self, state: &AppState, metadata: &ProviderRequestMetadata) {
+        if self.model_unavailable {
+            state.model_alerts.unavailable(
+                &metadata.provider_id,
+                &metadata.account_id,
+                &metadata.model,
+            );
+        }
+    }
+
     fn from_bytes(bytes: &[u8]) -> Self {
         serde_json::from_slice::<Value>(bytes)
             .ok()
@@ -953,9 +983,12 @@ impl ProviderUsage {
         if value.get("estimated").and_then(Value::as_bool) == Some(true) {
             return Self::default();
         }
+        let error = provider_response_error(value);
+        let model_unavailable = crate::alerts::model_error_response(value, error.as_deref());
         let mut usage = Self {
+            model_unavailable,
             billing: copilot_billing(value),
-            error: provider_response_error(value),
+            error,
             completed_response_id: completed_response_id(value),
             ..Self::default()
         };
@@ -1052,6 +1085,7 @@ impl ProviderUsage {
     }
 
     fn merge(&mut self, other: Self) {
+        self.model_unavailable |= other.model_unavailable;
         self.reported |= other.reported;
         self.input_tokens = self.input_tokens.max(other.input_tokens);
         self.output_tokens = self.output_tokens.max(other.output_tokens);
@@ -1318,6 +1352,20 @@ async fn record_provider_request(
     stream_error: Option<String>,
     reservation: CreditReservation,
 ) {
+    if !metadata.path.ends_with("/count_tokens") && !metadata.account_id.is_empty() {
+        if usage.model_unavailable {
+            usage.report_model_failure(state, metadata);
+        } else if (200..300).contains(&metadata.status)
+            && stream_error.is_none()
+            && usage.error.is_none()
+        {
+            state.model_alerts.success(
+                &metadata.provider_id,
+                &metadata.account_id,
+                &metadata.model,
+            );
+        }
+    }
     let stream_error = stream_error.or_else(|| usage.error.take());
     let status =
         if stream_error.as_deref() == Some("downstream cancelled before transport completion") {
@@ -2114,6 +2162,20 @@ data: {"choices":[],"copilot_usage":{"total_nano_aiu":12345,"cost_per_batch":9}}
             br#"{"response":{"usage":{"input_tokens":1,"output_tokens":2},"copilot_usage":{"total_nano_aiu":3}}}"#,
         );
         assert_eq!(usage.billing.expect("nested billing").amount, Some(3));
+    }
+
+    #[test]
+    fn model_failures_survive_stream_usage_updates() {
+        let mut scanner = ProviderUsageScanner::default();
+        scanner.push(b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"model_unavailable\"}}}\n\n");
+        scanner.push(b"data: {\"usage\":{\"completion_tokens\":2}}\n\n");
+        assert!(scanner.finish().model_unavailable);
+        assert!(
+            !ProviderUsage::from_bytes(
+                br#"{"choices":[{"message":{"content":"model_unavailable"}}]}"#
+            )
+            .model_unavailable
+        );
     }
 
     #[test]
