@@ -646,8 +646,9 @@ async fn mapped_terra_thinking_keeps_signatures_scoped_to_their_own_round() {
             let prompt = wire["conversationState"]["currentMessage"]["userInputMessage"]["content"]
                 .as_str().unwrap();
             let mut frames = if prompt.ends_with("first turn") {
+                let native = if prompt.ends_with("native first turn") { "first summary" } else { "..." };
                 let mut frames = event_stream_frame("reasoningContentEvent",
-                    json!({"text":"...","signature":"first-sig"}));
+                    json!({"text":native,"signature":"first-sig"}));
                 frames.extend(event_stream_frame("assistantResponseEvent",
                     json!({"content":"<thinking>overview</thinking>"})));
                 if prompt.ends_with("text before first turn") {
@@ -669,9 +670,13 @@ async fn mapped_terra_thinking_keeps_signatures_scoped_to_their_own_round() {
                 .insert_header("content-type", "application/vnd.amazon.eventstream")
                 .set_body_bytes(frames)
         })
-        .expect(8)
+        .expect(12)
         .mount(&mock).await;
-    for (prompt, has_text) in [("first turn", false), ("text before first turn", true)] {
+    for (prompt, has_text) in [
+        ("first turn", false),
+        ("text before first turn", true),
+        ("native first turn", false),
+    ] {
         for stream in [false, true] {
             let request = json!({
                 "model":CLIENT_MODEL,"max_tokens":8192,"stream":stream,
@@ -703,10 +708,12 @@ async fn mapped_terra_thinking_keeps_signatures_scoped_to_their_own_round() {
             } else {
                 serde_json::from_str::<Value>(&body).unwrap()["content"].clone()
             };
-            let mut expected = vec![
-                json!({"type":"thinking","thinking":"overview","signature":""}),
-                json!({"type":"thinking","thinking":"","signature":"first-sig"}),
-            ];
+            let first = if prompt == "native first turn" {
+                json!({"type":"thinking","thinking":"first summary","signature":"first-sig"})
+            } else {
+                json!({"type":"thinking","thinking":"overview","signature":""})
+            };
+            let mut expected = vec![first];
             if has_text {
                 expected.push(json!({"type":"text","text":"working"}));
             }
@@ -947,6 +954,21 @@ async fn mapped_terra_keeps_the_original_alias_on_late_stream_errors() {
     daemon.stop().await;
 }
 
+// This order was observed on Terra. A client that only looks at the last
+// thinking block must see the public summary even when the signature is last.
+fn answer_with_late_marker() -> Vec<u8> {
+    let mut frames = event_stream_frame("assistantResponseEvent", json!({"content":"最终回答"}));
+    frames.extend(event_stream_frame(
+        "reasoningContentEvent",
+        json!({"text":"…","signature":"native-sig"}),
+    ));
+    frames.extend(event_stream_frame(
+        "messageMetadataEvent",
+        json!({"usage":{"inputTokens":100,"outputTokens":20}}),
+    ));
+    frames
+}
+
 #[tokio::test]
 async fn mapped_terra_thinking_uses_a_public_summary_when_native_text_is_missing() {
     let _http_guard = HTTP_TEST_LOCK.lock().await;
@@ -977,6 +999,12 @@ async fn mapped_terra_thinking_uses_a_public_summary_when_native_text_is_missing
                     json!({"signature":"native-sig"}),
                 ));
             } else if prompt.ends_with("native") {
+                if prompt.ends_with("signed-then-native") {
+                    frames.extend(event_stream_frame(
+                        "reasoningContentEvent",
+                        json!({"text":"…","signature":"placeholder-sig"}),
+                    ));
+                }
                 frames.extend(event_stream_frame(
                     "reasoningContentEvent",
                     json!({"text":"已有摘要","signature":"native-sig"}),
@@ -993,16 +1021,27 @@ async fn mapped_terra_thinking_uses_a_public_summary_when_native_text_is_missing
                     json!({"content":part}),
                 ));
             }
-            frames.extend(generation_body("最终回答"));
+            if prompt.ends_with("late") {
+                frames.extend(answer_with_late_marker());
+            } else {
+                frames.extend(generation_body("最终回答"));
+            }
             ResponseTemplate::new(200)
                 .insert_header("content-type", "application/vnd.amazon.eventstream")
                 .set_body_bytes(frames)
         })
-        .expect(8)
+        .expect(12)
         .mount(&mock)
         .await;
     for stream in [false, true] {
-        for kind in ["dots", "empty", "native", "alternate"] {
+        for kind in [
+            "late",
+            "dots",
+            "empty",
+            "native",
+            "alternate",
+            "signed-then-native",
+        ] {
             let request = json!({
                 "model":CLIENT_MODEL,"max_tokens":8192,"stream":stream,
                 "thinking":{"type":"adaptive","display":"updates"},
@@ -1015,14 +1054,14 @@ async fn mapped_terra_thinking_uses_a_public_summary_when_native_text_is_missing
                     && !body.contains("..."),
                 "{body}"
             );
-            let has_native = matches!(kind, "native" | "alternate");
+            assert!(!body.contains("placeholder-sig"), "{body}");
+            let has_native = matches!(kind, "native" | "alternate" | "signed-then-native");
             let summary = if has_native {
                 "已有摘要"
             } else {
                 "先比较输入和输出。"
             };
-            let has_sig = kind != "empty";
-            assert_eq!(body.contains("native-sig"), has_sig, "{body}");
+            assert_eq!(body.contains("native-sig"), has_native, "{kind}: {body}");
             if stream {
                 let events: Vec<Value> = body
                     .lines()
@@ -1037,7 +1076,16 @@ async fn mapped_terra_thinking_uses_a_public_summary_when_native_text_is_missing
                 };
                 assert_eq!(deltas("thinking"), summary, "{body}");
                 assert_eq!(deltas("text"), "最终回答", "{body}");
-                if has_sig {
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e["content_block"]["type"] == "thinking")
+                        .count(),
+                    1,
+                    "{body}"
+                );
+                assert_eq!(body.contains("signature_delta"), has_native, "{body}");
+                if has_native {
                     let index = |field: &str| {
                         events
                             .iter()
@@ -1046,11 +1094,7 @@ async fn mapped_terra_thinking_uses_a_public_summary_when_native_text_is_missing
                             .as_u64()
                             .unwrap()
                     };
-                    assert_eq!(
-                        index("thinking") == index("signature"),
-                        has_native,
-                        "{body}"
-                    );
+                    assert_eq!(index("thinking"), index("signature"), "{body}");
                 }
                 assert!(body.contains("event: message_stop"));
             } else {
@@ -1064,9 +1108,87 @@ async fn mapped_terra_thinking_uses_a_public_summary_when_native_text_is_missing
                     blocks.last().unwrap(),
                     &json!({"type":"text","text":"最终回答"})
                 );
-                assert_eq!(blocks.len(), if kind == "dots" { 3 } else { 2 });
+                assert_eq!(blocks.len(), 2);
             }
         }
     }
     daemon.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CROSSLANE_CLAUDE_CODE_BIN with --bare and --output-format stream-json"]
+async fn real_claude_code_keeps_the_mapped_summary_as_the_last_thinking_block() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let cli = std::env::var("CROSSLANE_CLAUDE_CODE_BIN").unwrap();
+    let isolated = tempfile::tempdir().unwrap();
+    let mock = MockServer::start().await;
+    let (daemon, port) = mapped_terra(&mock).await;
+    let mut frames = event_stream_frame(
+        "assistantResponseEvent",
+        json!({"content":"<thinking>先核对数据。</thinking>"}),
+    );
+    frames.extend(answer_with_late_marker());
+    Mock::given(method("POST"))
+        .and(path("/generateAssistantResponse"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/vnd.amazon.eventstream")
+                .set_body_bytes(frames),
+        )
+        .mount(&mock)
+        .await;
+    let mut command = Command::new(cli);
+    command
+        .env_clear()
+        .current_dir(isolated.path())
+        .env("HOME", isolated.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("CLAUDE_CONFIG_DIR", isolated.path().join("config"))
+        .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
+        .env("ANTHROPIC_API_KEY", daemon.api_key.as_deref().unwrap())
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("DISABLE_AUTOUPDATER", "1")
+        .args([
+            "--bare",
+            "-p",
+            "--model",
+            CLIENT_MODEL,
+            "--setting-sources",
+            "",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--mcp-config",
+            r#"{"mcpServers":{}}"#,
+            "--no-session-persistence",
+            "--max-turns",
+            "1",
+            "--verbose",
+            "--output-format",
+            "stream-json",
+            "hi",
+        ])
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(30), command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    daemon.stop().await;
+    assert!(output.status.success());
+    let events: Vec<Value> = output
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .collect();
+    let result = events.iter().find(|e| e["type"] == "result").unwrap();
+    assert_eq!(result["is_error"], false);
+    assert_eq!(result["result"], "最终回答");
+    let thinking = events
+        .iter()
+        .filter(|value| value["type"] == "assistant")
+        .flat_map(|m| m["message"]["content"].as_array().unwrap())
+        .filter(|b| b["type"] == "thinking")
+        .map(|b| b["thinking"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(thinking, ["先核对数据。"]);
 }

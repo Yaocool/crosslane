@@ -1515,7 +1515,14 @@ impl DecodedResponse {
                     self.redacted_thinking.push(redacted);
                 }
             }
-            KiroEvent::TaggedSummary { content } => self.tagged_summary.push_str(&content),
+            KiroEvent::TaggedSummary { content } => {
+                // An oversized placeholder signature may already have been
+                // flushed. It cannot sign this summary or later native text.
+                if self.reasoning.is_empty() {
+                    self.reasoning_signature = None;
+                }
+                self.tagged_summary.push_str(&content);
+            }
             KiroEvent::Citations { citations } => self.citations.extend(citations),
             KiroEvent::ToolUse {
                 id,

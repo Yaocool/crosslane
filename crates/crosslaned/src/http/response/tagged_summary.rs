@@ -28,11 +28,28 @@ pub(super) struct TaggedSummary {
 }
 
 impl TaggedSummary {
+    fn pending_is_placeholder(&self) -> bool {
+        matches!(self.pending_native.trim(), "" | "..." | "…")
+    }
+
+    fn discard_placeholder(&mut self) {
+        self.pending_native.clear();
+        self.signature = None;
+    }
+
     pub(super) fn observe_native(&mut self, content: &mut String, signature: &mut Option<String>) {
-        if self.native_visible || (self.prefix == Prefix::Answer && !self.emitted) {
+        if self.native_visible || (self.prefix != Prefix::Waiting && !self.emitted) {
             return;
         }
         if !content.is_empty() {
+            // A signature ends the marker. Unsigned dots can still be the
+            // beginning of real text split across several events.
+            if self.signature.is_some()
+                && self.pending_is_placeholder()
+                && !content.trim().is_empty()
+            {
+                self.discard_placeholder();
+            }
             if self.pending_native.len() + content.len() <= MAX_MARKER_BYTES
                 && matches!(content.trim(), "" | "." | ".." | "..." | "…")
             {
@@ -48,8 +65,17 @@ impl TaggedSummary {
                 self.pending_native.clear();
             }
         }
+        // Kiro can send its placeholder and signature after the answer. The
+        // signature cannot authenticate the public summary. Forwarding it on
+        // its own would also make the last thinking block empty.
+        if self.emitted && !self.native_visible && self.pending_is_placeholder() {
+            if signature.is_some() || self.signature.is_some() {
+                self.discard_placeholder();
+            }
+            *signature = None;
+            return;
+        }
         if !self.native_visible
-            && self.prefix == Prefix::Waiting
             && self.signature.as_ref().map_or(0, String::len)
                 + signature.as_ref().map_or(0, String::len)
                 <= MAX_PENDING_SIGNATURE_BYTES
@@ -84,19 +110,18 @@ impl TaggedSummary {
                     .find(THINKING_END_TAG)
                     .filter(|end| *end <= MAX_PREFIX_BYTES)
                 {
-                    // A native marker can span the closing tag. Wait for its
-                    // next fragment only while there is no answer to release.
-                    if !finish
-                        && matches!(self.pending_native.trim(), "." | "..")
-                        && body.len() == end + THINKING_END_TAG.len()
-                    {
-                        return false;
-                    }
                     let summary = body[..end].trim();
-                    if !self.native_visible
-                        && matches!(self.pending_native.trim(), "" | "..." | "…")
-                        && !matches!(summary, "" | "..." | "…")
-                    {
+                    // At the end of a turn, a lone "." or ".." is native text.
+                    let partial_marker = !self.pending_is_placeholder();
+                    let has_native_text = self.native_visible || (finish && partial_marker);
+                    if !has_native_text && !matches!(summary, "" | "..." | "…") {
+                        // A split marker can straddle the tag and the first
+                        // answer bytes. At the buffer limit release both the
+                        // overview and answer, holding only the ambiguous dots.
+                        if partial_marker && body.len() <= MAX_PREFIX_BYTES + THINKING_END_TAG.len()
+                        {
+                            return false;
+                        }
                         out.push(KiroEvent::TaggedSummary {
                             content: summary.to_owned(),
                         });
@@ -115,21 +140,18 @@ impl TaggedSummary {
             }
         }
 
-        // Keep opaque signatures in a native block separate from public text.
-        // When no substitute arrived, forward the original placeholder as-is.
-        // Flush once when the tag closes. A later marker may arrive in
-        // several events before the first byte of the answer.
-        if !self.emitted || finish || was_waiting {
-            if self.emitted && matches!(self.pending_native.trim(), "" | "..." | "…") {
-                self.pending_native.clear();
-            }
-            if !self.pending_native.is_empty() || self.signature.is_some() {
-                out.push(KiroEvent::Reasoning {
-                    content: std::mem::take(&mut self.pending_native),
-                    signature: self.signature.take(),
-                    redacted_content: None,
-                });
-            }
+        // Discard a complete placeholder together with its signature. Without
+        // a substitute, preserve both. A later marker may span several events.
+        if self.emitted && (was_waiting || finish) && self.pending_is_placeholder() {
+            self.discard_placeholder();
+        } else if (!self.emitted || finish)
+            && (!self.pending_native.is_empty() || self.signature.is_some())
+        {
+            out.push(KiroEvent::Reasoning {
+                content: std::mem::take(&mut self.pending_native),
+                signature: self.signature.take(),
+                redacted_content: None,
+            });
         }
         if self.prefix == Prefix::Separator {
             let skip = text
@@ -267,27 +289,66 @@ mod tests {
 
     #[test]
     fn a_marker_may_span_the_end_of_the_summary() {
+        for answer in ["", "\nanswer"] {
+            let mut filter = mapped_filter();
+            let mut events = Vec::new();
+            for part in [".", ".."] {
+                events.extend(filter.push(KiroEvent::Reasoning {
+                    content: part.into(),
+                    signature: (part == "..").then(|| "placeholder".into()),
+                    redacted_content: None,
+                }));
+                if part == "." {
+                    events.extend(filter.push(KiroEvent::AssistantResponse {
+                        content: format!("<thinking>summary</thinking>{answer}"),
+                    }));
+                }
+            }
+            events.extend(filter.finish());
+            let mut expected = vec![KiroEvent::TaggedSummary {
+                content: "summary".into(),
+            }];
+            if !answer.is_empty() {
+                expected.push(KiroEvent::AssistantResponse {
+                    content: "answer".into(),
+                });
+            }
+            assert_eq!(events, expected);
+        }
+    }
+
+    #[test]
+    fn an_unfinished_marker_cannot_buffer_an_unbounded_answer() {
         let mut filter = mapped_filter();
-        let mut events = Vec::new();
-        for part in [".", ".."] {
-            events.extend(filter.push(KiroEvent::Reasoning {
-                content: part.into(),
+        assert!(filter
+            .push(KiroEvent::Reasoning {
+                content: ".".into(),
                 signature: None,
                 redacted_content: None,
-            }));
-            if part == "." {
-                events.extend(filter.push(KiroEvent::AssistantResponse {
-                    content: "<thinking>summary</thinking>".into(),
-                }));
-            }
-        }
-        events.extend(filter.finish());
+            })
+            .is_empty());
+        let answer = "a".repeat(MAX_PREFIX_BYTES);
+        let events = filter.push(KiroEvent::AssistantResponse {
+            content: format!("<thinking>summary</thinking>{answer}"),
+        });
         assert_eq!(
             events,
-            vec![KiroEvent::TaggedSummary {
-                content: "summary".into()
-            }]
+            vec![
+                KiroEvent::TaggedSummary {
+                    content: "summary".into()
+                },
+                KiroEvent::AssistantResponse { content: answer },
+            ]
         );
+        assert!(filter.pending.is_empty());
+        assert!(filter
+            .push(KiroEvent::Reasoning {
+                content: "..".into(),
+                signature: Some("placeholder".into()),
+                redacted_content: None,
+            })
+            .is_empty());
+        assert!(filter.finish().is_empty());
     }
 
     #[test]
@@ -326,6 +387,95 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_suppresses_only_the_placeholder_signature_at_any_position() {
+        let reply = [
+            KiroEvent::AssistantResponse {
+                content: "<thinking>summary".into(),
+            },
+            KiroEvent::AssistantResponse {
+                content: "</thinking>".into(),
+            },
+            KiroEvent::AssistantResponse {
+                content: "answer".into(),
+            },
+        ];
+        for position in 0..=reply.len() {
+            for marker in ["", "…", "..."] {
+                let mut filter = mapped_filter();
+                let mut input = reply.to_vec();
+                input.insert(
+                    position,
+                    KiroEvent::Reasoning {
+                        content: marker.into(),
+                        signature: Some("orphan".into()),
+                        redacted_content: Some("opaque".into()),
+                    },
+                );
+                input.push(KiroEvent::Reasoning {
+                    content: String::new(),
+                    signature: Some("tail".into()),
+                    redacted_content: None,
+                });
+                let mut events: Vec<_> = input
+                    .into_iter()
+                    .flat_map(|event| filter.push(event))
+                    .collect();
+                events.extend(filter.finish());
+                assert_eq!(events.len(), 3, "{position} {marker:?}: {events:?}");
+                assert!(events.contains(&KiroEvent::Reasoning {
+                    content: String::new(),
+                    signature: None,
+                    redacted_content: Some("opaque".into()),
+                }));
+                assert!(events.contains(&KiroEvent::TaggedSummary {
+                    content: "summary".into()
+                }));
+                assert!(events.contains(&reply[2]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_signed_placeholder_does_not_contaminate_later_native_text_or_its_signature() {
+        let reply = KiroEvent::AssistantResponse {
+            content: "<thinking>summary</thinking>answer".into(),
+        };
+        for (reply_first, marker) in [(false, "..."), (false, ""), (true, "…"), (true, "")] {
+            let mut filter = mapped_filter();
+            let mut events = Vec::new();
+            if reply_first {
+                events.extend(filter.push(reply.clone()));
+            }
+            for (content, signature) in [
+                (marker, Some("placeholder")),
+                ("native", Some("real")),
+                ("", Some("-tail")),
+            ] {
+                events.extend(filter.push(KiroEvent::Reasoning {
+                    content: content.into(),
+                    signature: signature.map(str::to_owned),
+                    redacted_content: None,
+                }));
+            }
+            if !reply_first {
+                events.extend(filter.push(reply.clone()));
+            }
+            events.extend(filter.finish());
+            let mut decoded = DecodedResponse::default();
+            for event in events {
+                decoded.push(event).unwrap();
+            }
+            assert_eq!(decoded.reasoning_signature.as_deref(), Some("real-tail"));
+            assert_eq!(decoded.reasoning, "native");
+            assert_eq!(
+                decoded.tagged_summary,
+                if reply_first { "summary" } else { "" }
+            );
+            assert_eq!(decoded.text, "answer");
+        }
+    }
+
+    #[test]
     fn pending_signature_is_bounded_without_losing_any_bytes() {
         let mut filter = mapped_filter();
         let mut decoded = DecodedResponse::default();
@@ -341,6 +491,34 @@ mod tests {
         }
         assert_eq!(decoded.reasoning_signature, Some(format!("{fragment}tail")));
         assert!(filter.finish().is_empty());
+    }
+
+    #[test]
+    fn a_flushed_placeholder_signature_cannot_be_reused_after_replacement() {
+        let mut filter = mapped_filter();
+        let mut decoded = DecodedResponse::default();
+        for event in [
+            KiroEvent::Reasoning {
+                content: "...".into(),
+                signature: Some("s".repeat(MAX_PENDING_SIGNATURE_BYTES + 1)),
+                redacted_content: None,
+            },
+            KiroEvent::AssistantResponse {
+                content: "<thinking>summary</thinking>answer".into(),
+            },
+            KiroEvent::Reasoning {
+                content: "native".into(),
+                signature: Some("real".into()),
+                redacted_content: None,
+            },
+        ] {
+            for item in filter.push(event) {
+                decoded.push(item).unwrap();
+            }
+        }
+        assert_eq!(decoded.tagged_summary, "summary");
+        assert_eq!(decoded.reasoning, "native");
+        assert_eq!(decoded.reasoning_signature.as_deref(), Some("real"));
     }
 
     #[test]
