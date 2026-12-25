@@ -554,18 +554,11 @@ fn openai_event(
             };
             json!({"content":format!("{prefix}{content}")})
         }
-        KiroEvent::Reasoning {
-            content,
-            signature: _,
-            redacted_content: _,
-        } => match thinking_format {
-            ThinkingOutputFormat::Openai => {
-                let mut delta = json!({});
-                if !content.is_empty() {
-                    delta["reasoning_content"] = json!(content);
-                }
-                delta
-            }
+        // Chat has no signature or redacted block. Metadata alone must not
+        // open a visible tag, in particular when display is omitted.
+        KiroEvent::Reasoning { content, .. } if content.is_empty() => return Vec::new(),
+        KiroEvent::Reasoning { content, .. } => match thinking_format {
+            ThinkingOutputFormat::Openai => json!({"reasoning_content":content}),
             ThinkingOutputFormat::Claude => {
                 let prefix = if state.openai_thinking_open {
                     ""

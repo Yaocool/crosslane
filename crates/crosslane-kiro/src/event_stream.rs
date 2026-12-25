@@ -252,12 +252,7 @@ fn to_event(headers: BTreeMap<String, String>, value: Value) -> KiroEvent {
         "reasoningContentEvent" => {
             let body = value.get("reasoningContentEvent").unwrap_or(&value);
             KiroEvent::Reasoning {
-                content: body
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .or_else(|| body.get("content").and_then(Value::as_str))
-                    .unwrap_or_default()
-                    .into(),
+                content: reasoning_text(body).into(),
                 signature: body
                     .get("signature")
                     .and_then(Value::as_str)
@@ -357,6 +352,23 @@ fn detected_event_type(value: &Value) -> Option<&'static str> {
             .is_some()
             .then_some("citationEvent")
     })
+}
+
+/// Both fields carry native text. Preserve the original marker if this event
+/// has no usable alternative, including when a later chunk continues it.
+fn reasoning_text(body: &Value) -> &str {
+    let text = body.get("text").and_then(Value::as_str).unwrap_or_default();
+    let content = body
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if text.is_empty()
+        || (matches!(text.trim(), "" | "..." | "…") && !matches!(content.trim(), "" | "..." | "…"))
+    {
+        content
+    } else {
+        text
+    }
 }
 
 fn native_error_message(value: &Value) -> String {
@@ -541,6 +553,57 @@ mod tests {
         );
         let mut buffer = BytesMut::from(&bytes[..bytes.len() - 1]);
         assert!(EventStreamDecoder.decode_eof(&mut buffer).is_err());
+    }
+
+    #[test]
+    fn reasoning_uses_native_content_when_text_is_empty_or_only_an_ellipsis() {
+        for (text, content, expected) in [
+            ("", "summary", "summary"),
+            ("...", "summary", "summary"),
+            ("…", "摘要", "摘要"),
+            (" … ", "摘要", "摘要"),
+            (" \n", "summary", "summary"),
+            (" ... ", "", " ... "),
+            ("...", "", "..."),
+            ("...", "  ", "..."),
+            ("…", "...", "…"),
+            ("...more", "alternate", "...more"),
+            ("查", "alternate", "查"),
+            ("primary", "secondary", "primary"),
+            ("", "", ""),
+        ] {
+            assert_eq!(
+                to_event(
+                    BTreeMap::new(),
+                    serde_json::json!({"reasoningContentEvent":{
+                        "text":text,"content":content,"signature":"sig","redactedContent":"opaque"
+                    }})
+                ),
+                KiroEvent::Reasoning {
+                    content: expected.into(),
+                    signature: Some("sig".into()),
+                    redacted_content: Some("opaque".into()),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_frames_never_invent_a_placeholder_from_missing_text() {
+        for payload in [
+            serde_json::json!({}),
+            serde_json::json!({"text":null}),
+            serde_json::json!({"signature":"sig"}),
+            serde_json::json!({"redactedContent":"opaque"}),
+            serde_json::json!({"text":"","content":{"data":"opaque"}}),
+        ] {
+            let bytes = frame("reasoningContentEvent", payload);
+            let mut buffer = BytesMut::from(bytes.as_slice());
+            assert!(matches!(
+                EventStreamDecoder.decode(&mut buffer).unwrap(),
+                Some(KiroEvent::Reasoning { content, .. }) if content.is_empty()
+            ));
+        }
     }
 
     #[test]

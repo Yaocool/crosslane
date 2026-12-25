@@ -928,14 +928,16 @@ fn validate_claude_block(
                     "thinking blocks require an assistant role and string content",
                 );
             }
-            if block
-                .get("signature")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
+            // Kiro may return a summary without a signature. Its Messages
+            // representation has an explicit empty string in both JSON and
+            // SSE. These blocks are omitted from Kiro history by assistant_parts.
+            if block["signature"]
+                .as_str()
+                .is_none_or(|signature| signature.is_empty() && block["thinking"] == "")
             {
                 return invalid(
                     format!("{field}.signature"),
-                    "signed thinking history requires the opaque signature returned by Claude",
+                    "thinking history requires a string signature and cannot be entirely empty",
                 );
             }
         }

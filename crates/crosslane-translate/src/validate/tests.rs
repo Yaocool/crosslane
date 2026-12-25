@@ -94,6 +94,26 @@ fn claude_stop_sequences_are_bounded() {
 }
 
 #[test]
+fn thinking_history_accepts_unsigned_summaries_but_rejects_malformed_blocks() {
+    let mut request = request();
+    request.messages[0].role = "assistant".into();
+    for (text, signature, valid) in [
+        ("summary", serde_json::json!(""), true),
+        ("", serde_json::json!("native-signature"), true),
+        ("", serde_json::json!(""), false),
+        ("summary", Value::Null, false),
+        ("summary", serde_json::json!(1), false),
+    ] {
+        request.messages[0].content = serde_json::json!([{
+            "type":"thinking", "thinking":text, "signature":signature
+        }]);
+        assert_eq!(validate_claude(&request).is_ok(), valid);
+    }
+    request.messages[0].content = serde_json::json!([{"type":"thinking","thinking":"summary"}]);
+    assert!(validate_claude(&request).is_err());
+}
+
+#[test]
 fn claude_top_k_zero_and_thinking_variants_follow_the_messages_contract() {
     let mut input = request();
     input.max_tokens = 4_096;
