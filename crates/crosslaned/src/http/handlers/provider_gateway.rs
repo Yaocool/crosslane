@@ -339,6 +339,7 @@ pub(super) fn ensure_model_enabled(
             format!("model_disabled: model {unqualified} is globally disabled"),
             format,
         );
+        error.log_context.mapped_model = unqualified.to_owned();
         error.error_code = "model_disabled";
         error.error_stage = "model_policy";
         return Err(error);
@@ -443,12 +444,14 @@ pub(super) fn authorize_model(
     if super::model_is_allowed(&key.allowed_models, provider_id, model) {
         Ok(())
     } else {
-        Err(ApiError::new(
+        let mut error = ApiError::new(
             StatusCode::FORBIDDEN,
             format!("model {qualified} is not allowed for this API key"),
             format,
         )
-        .with_provider_id(provider_id))
+        .with_provider_id(provider_id);
+        error.log_context.mapped_model = model.to_owned();
+        Err(error)
     }
 }
 

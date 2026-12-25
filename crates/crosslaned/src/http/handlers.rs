@@ -551,11 +551,13 @@ pub async fn count_tokens(State(service): State<ServiceHttpState>, request: Requ
         }
     };
     let mut client_context = ClientContext::default();
+    let mut model = String::new();
     let result = async {
         let (headers, body, _body_reservations) =
             read_bounded_body(&state, request, ErrorFormat::Claude)
                 .await
                 .map_err(|error| error.with_provider_id_if_empty(&default_provider))?;
+        model = entrypoints::request_model_hint(&body);
         client_context = super::client_context::extract(&headers, &body);
         let provider_hint = provider_gateway::request_provider_hint(
             &state.config.current(),
@@ -616,8 +618,19 @@ pub async fn count_tokens(State(service): State<ServiceHttpState>, request: Requ
         Ok(response) => response,
         Err(error) => {
             let error = error.with_client_context(&client_context);
-            record_failed_request(&state, &trace_id, &path, &user_agent, "", started, &error);
-            error.with_request_id(&trace_id).into_response()
+            record_failed_request(
+                &state,
+                &trace_id,
+                &path,
+                &user_agent,
+                &model,
+                started,
+                &error,
+            );
+            error
+                .with_request_id(&trace_id)
+                .with_client_model(&model)
+                .into_response()
         }
     }
 }
@@ -2553,12 +2566,16 @@ fn upstream_error(error: ExecuteError, format: ErrorFormat) -> ApiError {
             error.log_context.model_path = vec![limit.model];
             error
         }
-        ExecuteError::ModelNotAllowed { provider_id, model } => ApiError::new(
-            StatusCode::FORBIDDEN,
-            format!("model {provider_id}/{model} is not allowed for this API key"),
-            format,
-        )
-        .with_provider_id(&provider_id),
+        ExecuteError::ModelNotAllowed { provider_id, model } => {
+            let mut error = ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!("model {provider_id}/{model} is not allowed for this API key"),
+                format,
+            )
+            .with_provider_id(&provider_id);
+            error.log_context.kiro_model = model;
+            error
+        }
         ExecuteError::CrossProviderRoute {
             source_provider,
             target_provider,
@@ -2800,6 +2817,35 @@ impl ApiError {
         let mut error = Self::new(StatusCode::METHOD_NOT_ALLOWED, "method not allowed", format);
         error.allow = Some(allow);
         error
+    }
+
+    /// Apply the requested alias only after recording the original failure.
+    fn with_client_model(mut self, requested: &str) -> Self {
+        if let std::borrow::Cow::Owned(message) = crosslane_translate::error::client_model_error(
+            &self.message,
+            requested,
+            &self.log_context.mapped_model,
+            &self.log_context.kiro_model,
+        ) {
+            self.message = message.into();
+        }
+        self
+    }
+
+    fn with_kiro_route(
+        mut self,
+        mapped: &str,
+        resolved: &str,
+        path: &[String],
+        rule: Option<&str>,
+    ) -> Self {
+        if self.log_context.mapped_model.is_empty() {
+            self.log_context.mapped_model = mapped.to_owned();
+            self.log_context.kiro_model = resolved.to_owned();
+            self.log_context.model_path = path.to_vec();
+            self.log_context.model_mapping_rule = rule.map(str::to_owned);
+        }
+        self
     }
 
     fn with_request_id(mut self, request_id: &str) -> Self {

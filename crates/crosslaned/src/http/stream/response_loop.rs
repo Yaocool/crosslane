@@ -6,11 +6,11 @@ use super::super::tool_names::{ClientToolNames, ToolNameTrace, TOOL_NAME_MISMATC
 use super::CLIENT_CANCELLED_ERROR;
 use super::{
     accumulate_usage, apply_stream_stop, auto_continue_payload, build_claude_state,
-    classified_stream_error, classify_stream_failure, claude_initial_events, client_visible_event,
-    event_is_tool_search, event_is_web_search, event_kind, finish_accounting, header, json,
-    now_secs, prepend_pending_initial, record_account_scoped_stream_failure, repair_json,
-    restore_tool_event_name, should_buffer_tool_event, sse, stream_error, stream_event,
-    stream_finish, tool_search_continue_payload_batch, web_search_continue_payload_batch,
+    classify_stream_failure, claude_initial_events, client_visible_event, event_is_tool_search,
+    event_is_web_search, event_kind, finish_accounting, header, json, now_secs,
+    prepend_pending_initial, record_account_scoped_stream_failure, repair_json,
+    restore_tool_event_name, should_buffer_tool_event, sse, stream_event, stream_finish,
+    tool_search_continue_payload_batch, web_search_continue_payload_batch,
     web_search_replay_failure, Body, Bytes, BytesMut, ClaudeToolSearchBudget, ClaudeWebSearchTrace,
     DecodedResponse, Decoder, EventStreamDecoder, HashSet, HeaderValue, Infallible, KiroEvent,
     KiroResponse, KiroToolUse, Response, StatusCode, StopSequenceFilter, StreamContext, StreamExt,
@@ -396,11 +396,7 @@ pub fn response(
             let mut pending_initial_checkpoint =
                 guards_tool_result_round.then(|| pending_initial.clone());
             if let Some(message) = failed.as_deref() {
-                yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                    &protocol,
-                    &context.request_id,
-                    message,
-                )));
+                yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, message, None)));
                 break 'rounds;
             }
             let mut leak_filter = ToolLeakFilter::for_payload(context.enable_tool_leak_filter, &payload)
@@ -509,7 +505,7 @@ pub fn response(
                                                             let _ = decoded.push(event);
                                                             failed = Some(message.to_owned());
                                                             stream_failure = None;
-                                                            yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(&protocol, &context.request_id, message)));
+                                                            yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, message, None)));
                                                             break 'rounds;
                                                         }
                                                     };
@@ -560,7 +556,7 @@ pub fn response(
                                                             let _ = decoded.push(event);
                                                             failed = Some(message.to_owned());
                                                             stream_failure = None;
-                                                            yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(&protocol, &context.request_id, message)));
+                                                            yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, message, None)));
                                                             break 'rounds;
                                                         }
                                                     };
@@ -707,7 +703,7 @@ pub fn response(
                                     let _ = decoded.push(event);
                                     failed = Some(message.to_owned());
                                     stream_failure = None;
-                                    yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(&protocol, &context.request_id, message)));
+                                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, message, None)));
                                     break 'rounds;
                                 }
                             };
@@ -750,7 +746,7 @@ pub fn response(
                                     let _ = decoded.push(event);
                                     failed = Some(message.to_owned());
                                     stream_failure = None;
-                                    yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(&protocol, &context.request_id, message)));
+                                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, message, None)));
                                     break 'rounds;
                                 }
                             };
@@ -1001,7 +997,7 @@ pub fn response(
                             Ok(tokens) => tokens,
                             Err(error) => {
                                 failed = Some(error.clone());
-                                yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(&protocol, &context.request_id, &error)));
+                                yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &error, None)));
                                 break 'rounds;
                             }
                         };
@@ -1136,12 +1132,7 @@ pub fn response(
                             .await;
                         if candidate_ids.is_empty() {
                             if let Some(message) = failed.as_deref() {
-                                yield Ok::<Bytes, Infallible>(Bytes::from(classified_stream_error(
-                                    &protocol,
-                                    message,
-                                    &context.request_id,
-                                    stream_failure.as_ref(),
-                                )));
+                                yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, message, stream_failure.as_ref())));
                             }
                             break 'rounds;
                         }
@@ -1169,11 +1160,7 @@ pub fn response(
                                 }
                                 stream_failure = None;
                                 failed = Some(error.to_string());
-                                yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                                    &protocol,
-                                    &context.request_id,
-                                    &error.to_string(),
-                                )));
+                                yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &error.to_string(), None)));
                                 break 'rounds;
                             }
                         };
@@ -1246,7 +1233,7 @@ pub fn response(
                                 Ok(tokens) => tokens,
                                 Err(error) => {
                                     failed = Some(error.clone());
-                                    yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(&protocol, &context.request_id, &error)));
+                                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &error, None)));
                                     break 'rounds;
                                 }
                             }
@@ -1327,11 +1314,7 @@ pub fn response(
                                             &error,
                                         );
                                         failed = Some(message.clone());
-                                        yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                                            &protocol,
-                                            &context.request_id,
-                                            &message,
-                                        )));
+                                        yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &message, None)));
                                         break 'rounds;
                                     }
                                 }
@@ -1396,12 +1379,7 @@ pub fn response(
                     }
                 }
                 if let Some(message) = failed.as_deref() {
-                    yield Ok::<Bytes, Infallible>(Bytes::from(classified_stream_error(
-                        &protocol,
-                        message,
-                        &context.request_id,
-                        stream_failure.as_ref(),
-                    )));
+                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, message, stream_failure.as_ref())));
                 }
                 break 'rounds;
             }
@@ -1414,7 +1392,7 @@ pub fn response(
                     ) {
                         failed = Some(message.to_owned());
                         stream_failure = None;
-                        yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(&protocol, &context.request_id, message)));
+                        yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, message, None)));
                         break 'rounds;
                     }
                 } else {
@@ -1522,9 +1500,7 @@ pub fn response(
                             if let Err(error) = context.reservation.extend(estimate) {
                                 let message = error.to_string();
                                 failed = Some(message.clone());
-                                yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                                    &protocol, &context.request_id, &message,
-                                )));
+                                yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &message, None)));
                                 break 'rounds;
                             }
                             tracing::warn!(
@@ -1587,9 +1563,7 @@ pub fn response(
                                         classify_stream_failure(&message, None),
                                     ).await;
                                     failed = Some(message.clone());
-                                    yield Ok::<Bytes, Infallible>(Bytes::from(classified_stream_error(
-                                        &protocol, &message, &context.request_id, None,
-                                    )));
+                                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &message, None)));
                                     break 'rounds;
                                 }
                             }
@@ -1637,11 +1611,7 @@ pub fn response(
                         Err(error) => {
                             let message = error.to_string();
                             failed = Some(message.clone());
-                            yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                                &protocol,
-                                &context.request_id,
-                                &message,
-                            )));
+                            yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &message, None)));
                             break 'rounds;
                         }
                     }
@@ -1657,11 +1627,7 @@ pub fn response(
                     if let Err(error) = context.reservation.extend(continuation_estimate) {
                         let message = error.to_string();
                         failed = Some(message.clone());
-                        yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                            &protocol,
-                            &context.request_id,
-                            &message,
-                        )));
+                        yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &message, None)));
                         break 'rounds;
                     }
                     let account = context.lease.account().await;
@@ -1721,11 +1687,7 @@ pub fn response(
                             )
                             .await;
                             failed = Some(message.clone());
-                            yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                                &protocol,
-                                &context.request_id,
-                                &message,
-                            )));
+                            yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &message, None)));
                             break 'rounds;
                         }
                     }
@@ -1748,11 +1710,7 @@ pub fn response(
                         "upstream repeated an empty assistant turn"
                     );
                     failed = Some(message.into());
-                    yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                        &protocol,
-                        &context.request_id,
-                        message,
-                    )));
+                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, message, None)));
                     break 'rounds;
                 }
             }
@@ -1811,11 +1769,7 @@ pub fn response(
                                         &error,
                                     );
                                     failed = Some(message.clone());
-                                    yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                                        &protocol,
-                                        &context.request_id,
-                                        &message,
-                                    )));
+                                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &message, None)));
                                     break 'rounds;
                                 }
                             }
@@ -1860,11 +1814,7 @@ pub fn response(
                                         &error,
                                     );
                                     failed = Some(message.clone());
-                                    yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                                        &protocol,
-                                        &context.request_id,
-                                        &message,
-                                    )));
+                                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &message, None)));
                                     break 'rounds;
                                 }
                             }
@@ -1886,11 +1836,7 @@ pub fn response(
                     Ok(budget) => budget,
                     Err(error) => {
                         failed = Some(error.clone());
-                        yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                            &protocol,
-                            &context.request_id,
-                            &error,
-                        )));
+                        yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &error, None)));
                         break 'rounds;
                     }
                 };
@@ -1968,7 +1914,7 @@ pub fn response(
                             Err(error) => {
                                 let message = format!("web_search is not supported: {}", crosslane_translate::sanitize_error_message(&error.message));
                                 failed = Some(message.clone());
-                                yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(&protocol, &context.request_id, &message)));
+                                yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &message, None)));
                                 break 'rounds;
                             },
                         }
@@ -1986,11 +1932,7 @@ pub fn response(
                     Ok(tokens) => tokens as u64,
                     Err(error) => {
                         failed = Some(error.clone());
-                        yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                            &protocol,
-                            &context.request_id,
-                            &error,
-                        )));
+                        yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &error, None)));
                         break 'rounds;
                     }
                 };
@@ -2038,11 +1980,7 @@ pub fn response(
                 ) {
                     let error = error.to_string();
                     failed = Some(error.clone());
-                    yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                        &protocol,
-                        &context.request_id,
-                        &error,
-                    )));
+                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &error, None)));
                     break 'rounds;
                 }
 
@@ -2052,9 +1990,7 @@ pub fn response(
                     Ok(stats) => stats,
                     Err(error) => {
                         failed = Some(error.clone());
-                        yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                            &protocol, &context.request_id, &error,
-                        )));
+                        yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &error, None)));
                         break 'rounds;
                     }
                 };
@@ -2121,9 +2057,7 @@ pub fn response(
                                     &context.trace_id, &context.request_id, &context.user_agent, &error,
                                 );
                                 failed = Some(message.clone());
-                                yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                                    &protocol, &context.request_id, &message,
-                                )));
+                                yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &message, None)));
                                 break 'rounds;
                             }
                         }
@@ -2134,11 +2068,7 @@ pub fn response(
                     Ok(metrics) => metrics,
                     Err(error) => {
                         failed = Some(error.clone());
-                        yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                            &protocol,
-                            &context.request_id,
-                            &error,
-                        )));
+                        yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &error, None)));
                         break 'rounds;
                     }
                 };
@@ -2172,11 +2102,7 @@ pub fn response(
                 };
                 if let Some(error) = budget_error {
                     failed = Some(error.clone());
-                    yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                        &protocol,
-                        &context.request_id,
-                        &error,
-                    )));
+                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &error, None)));
                     break 'rounds;
                 }
                 let model = payload.conversation_state.current_message.user_input_message.model_id.clone();
@@ -2191,11 +2117,7 @@ pub fn response(
                         limit.input_tokens, limit.maximum
                     );
                     failed = Some(error.clone());
-                    yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                        &protocol,
-                        &context.request_id,
-                        &error,
-                    )));
+                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &error, None)));
                     break 'rounds;
                 }
                 context.input_tokens = next_input_tokens;
@@ -2207,11 +2129,7 @@ pub fn response(
                 );
                 if let Err(error) = context.reservation.extend(continuation_estimate) {
                     failed = Some(error.to_string());
-                    yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                        &protocol,
-                        &context.request_id,
-                        &error.to_string(),
-                    )));
+                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &error.to_string(), None)));
                     break 'rounds;
                 }
                 let account = context.lease.account().await;
@@ -2256,11 +2174,7 @@ pub fn response(
                         )
                         .await;
                         failed = Some(message.clone());
-                        yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                            &protocol,
-                            &context.request_id,
-                            &message,
-                        )));
+                        yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &message, None)));
                         break 'rounds;
                     }
                 }
@@ -2292,11 +2206,7 @@ pub fn response(
                                         &error,
                                     );
                                     failed = Some(message.clone());
-                                    yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                                        &protocol,
-                                        &context.request_id,
-                                        &message,
-                                    )));
+                                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &message, None)));
                                     break 'rounds;
                                 }
                             }
@@ -2344,7 +2254,7 @@ pub fn response(
                             Err(error) => {
                                 let message = format!("web_search is not supported: {}", crosslane_translate::sanitize_error_message(&error.message));
                                 failed = Some(message.clone());
-                                yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(&protocol, &context.request_id, &message)));
+                                yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &message, None)));
                                 break 'rounds;
                             },
                         }
@@ -2365,11 +2275,7 @@ pub fn response(
                                     &error,
                                 );
                                 failed = Some(message.clone());
-                                yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                                    &protocol,
-                                    &context.request_id,
-                                    &message,
-                                )));
+                                yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &message, None)));
                                 break 'rounds;
                             }
                         }
@@ -2414,11 +2320,7 @@ pub fn response(
                     Err(error) => {
                         let error = error.to_string();
                         failed = Some(error.clone());
-                        yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                            &protocol,
-                            &context.request_id,
-                            &error,
-                        )));
+                        yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &error, None)));
                         break 'rounds;
                     }
                 }
@@ -2430,11 +2332,7 @@ pub fn response(
                 );
                 if let Err(error) = context.reservation.extend(continuation_estimate) {
                     failed = Some(error.to_string());
-                    yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                        &protocol,
-                        &context.request_id,
-                        &error.to_string(),
-                    )));
+                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &error.to_string(), None)));
                     break 'rounds;
                 }
                 let account = context.lease.account().await;
@@ -2478,11 +2376,7 @@ pub fn response(
                         )
                         .await;
                         failed = Some(message.clone());
-                        yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                            &protocol,
-                            &context.request_id,
-                            &message,
-                        )));
+                        yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &message, None)));
                         break 'rounds;
                     }
                 }
@@ -2537,11 +2431,7 @@ pub fn response(
                 Err(error) => {
                     let error = error.to_string();
                     failed = Some(error.clone());
-                    yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                        &protocol,
-                        &context.request_id,
-                        &error,
-                    )));
+                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &error, None)));
                     break 'rounds;
                 }
             }
@@ -2553,11 +2443,7 @@ pub fn response(
             );
             if let Err(error) = context.reservation.extend(continuation_estimate) {
                 failed = Some(error.to_string());
-                yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                    &protocol,
-                    &context.request_id,
-                    &error.to_string(),
-                )));
+                yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &error.to_string(), None)));
                 break 'rounds;
             }
             let account = context.lease.account().await;
@@ -2601,11 +2487,7 @@ pub fn response(
                     )
                     .await;
                     failed = Some(message.clone());
-                    yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                        &protocol,
-                        &context.request_id,
-                        &message,
-                    )));
+                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &message, None)));
                     break 'rounds;
                 }
             }
@@ -2658,11 +2540,7 @@ pub fn response(
                         &error,
                     );
                     failed = Some(message.clone());
-                    yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                        &protocol,
-                        &context.request_id,
-                        &message,
-                    )));
+                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &message, None)));
                 }
             }
         }
@@ -2677,11 +2555,7 @@ pub fn response(
                 streaming: true,
             }) {
                 failed = Some(message.to_owned());
-                yield Ok::<Bytes, Infallible>(Bytes::from(stream_error(
-                    &protocol,
-                    &context.request_id,
-                    message,
-                )));
+                yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, message, None)));
             }
         }
         if failed.is_none() {

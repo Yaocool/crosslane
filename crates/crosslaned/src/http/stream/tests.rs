@@ -373,13 +373,21 @@ fn transport_and_event_decode_failures_do_not_penalize_accounts() {
     assert!(!corrupt.account_error());
 }
 
+fn stream_error(protocol: &StreamProtocol, request_id: &str, message: &str) -> String {
+    stream_error_response(
+        protocol,
+        message,
+        classify_stream_failure(message, None),
+        request_id,
+    )
+}
+
 #[test]
 fn classified_stream_errors_include_stable_code_and_request_id_without_done() {
-    let claude = classified_stream_error(
+    let claude = stream_error(
         &StreamProtocol::Claude,
-        "Kiro Amazon Q returned Some(503): Internal Server Error",
         "req_test",
-        None,
+        "Kiro Amazon Q returned Some(503): Internal Server Error",
     );
     assert!(claude.contains("\"code\":\"upstream_unavailable\""));
     assert!(claude.contains("\"request_id\":\"req_test\""));
@@ -391,11 +399,10 @@ fn classified_stream_errors_include_stable_code_and_request_id_without_done() {
         assert!(claude.contains("request ID: req_test"));
     }
 
-    let openai = classified_stream_error(
+    let openai = stream_error(
         &StreamProtocol::OpenAi,
-        "Kiro Amazon Q returned Some(503): Internal Server Error",
         "req_test",
-        None,
+        "Kiro Amazon Q returned Some(503): Internal Server Error",
     );
     assert!(openai.contains("\"code\":\"upstream_unavailable\""));
     assert!(openai.contains("\"request_id\":\"req_test\""));

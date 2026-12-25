@@ -95,6 +95,40 @@ pub fn log_model(model: &str) -> String {
     redact_kiro_keys(model).into_owned()
 }
 
+/// Project model IDs in a supplier error onto the caller's model name.
+/// Never apply this to generated text, tool arguments, or internal diagnostics.
+pub fn client_model_error<'a>(
+    message: &'a str,
+    requested: &str,
+    mapped: &str,
+    resolved: &str,
+) -> std::borrow::Cow<'a, str> {
+    let targets = [mapped, resolved];
+    if requested.is_empty()
+        || targets
+            .iter()
+            .all(|id| id.is_empty() || id.eq_ignore_ascii_case(requested))
+    {
+        return message.into();
+    }
+    static MODEL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pattern = MODEL.get_or_init(|| {
+        regex::Regex::new(r"(?i)(?:kiro/)?([a-z0-9_-]+(?:\.[a-z0-9_-]+)*)")
+            .expect("Kiro model identifier pattern")
+    });
+    let alias = log_model(requested);
+    pattern.replace_all(message, |captures: &regex::Captures<'_>| {
+        if targets
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&captures[1]))
+        {
+            alias.clone()
+        } else {
+            captures[0].to_owned()
+        }
+    })
+}
+
 fn normalize_error_message(message: &str) -> String {
     // Quota/context branches intentionally preserve useful diagnostics. Strip
     // headless credentials before any branch can reflect upstream prose.
@@ -309,6 +343,19 @@ fn openai_error_type(status: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_errors_use_the_client_id_without_rewriting_other_identifiers() {
+        let original = "kiro/GPT-5.6-terra unavailable. gpt-5.6-terra-extra is distinct.";
+        assert_eq!(
+            client_model_error(original, "claude-opus-5-6", "alias", "gpt-5.6-terra"),
+            "claude-opus-5-6 unavailable. gpt-5.6-terra-extra is distinct."
+        );
+        assert_eq!(
+            client_model_error(original, "alias", "alias", "alias"),
+            original
+        );
+    }
 
     #[test]
     fn incomplete_summary_errors_are_not_misclassified_as_network_disconnects() {

@@ -1688,7 +1688,12 @@ pub(super) async fn nonstream_claude(
     let (mut decoded, endpoint, current_round_output_tokens) = match collected {
         Ok(value) => value,
         Err(error) => {
-            let error = upstream_error(error, ErrorFormat::Claude);
+            let error = upstream_error(error, ErrorFormat::Claude).with_kiro_route(
+                &mapped_model,
+                &kiro_model,
+                &model_path,
+                model_mapping_rule.as_deref(),
+            );
             #[cfg(feature = "crs")]
             let error = {
                 let mut error = error;
@@ -1705,12 +1710,6 @@ pub(super) async fn nonstream_claude(
                     }
                     if context.endpoint.is_empty() {
                         context.endpoint = endpoint;
-                    }
-                    if context.mapped_model.is_empty() {
-                        context.mapped_model = mapped_model.clone();
-                        context.kiro_model = kiro_model.clone();
-                        context.model_path = model_path;
-                        context.model_mapping_rule = model_mapping_rule;
                     }
                     if context.attempts.is_empty() {
                         context.attempts = attempts;
@@ -1930,8 +1929,14 @@ pub(super) async fn nonstream_openai(
     )
     .await;
     record_model_result(&state, &lease.account_id(), &kiro_model, &collected);
-    let (mut decoded, endpoint, current_round_output_tokens) =
-        collected.map_err(|error| upstream_error(error, ErrorFormat::OpenAi))?;
+    let (mut decoded, endpoint, current_round_output_tokens) = collected.map_err(|error| {
+        upstream_error(error, ErrorFormat::OpenAi).with_kiro_route(
+            &mapped_model,
+            &kiro_model,
+            &model_path,
+            model_mapping_rule.as_deref(),
+        )
+    })?;
     tool_names
         .restore_decoded(&mut decoded, &tool_name_trace)
         .map_err(|_| ApiError::tool_name_mismatch(ErrorFormat::OpenAi))?;

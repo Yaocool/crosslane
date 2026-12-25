@@ -4,7 +4,7 @@ use super::{
     handle_claude, handle_openai, log_model, logged_user_agent, now_secs, request_trace_id,
     sanitize_error_message, ApiError, AppState, Arc, BTreeSet, Body, Bytes, Duration, ErrorFormat,
     HeaderMap, Instant, IntoResponse, Request, RequestDiagnostics, RequestLog, Response,
-    ServiceHttpState, State, StatusCode, StreamExt, UpstreamAttemptLog, Uuid, Value,
+    ServiceHttpState, State, StatusCode, StreamExt, UpstreamAttemptLog, Uuid,
     MAX_ATTEMPT_LOG_SUMMARY_CHARS, MAX_STATS_MODEL_CHARS, UNKNOWN_STATS_MODEL,
 };
 
@@ -121,7 +121,10 @@ pub async fn claude_messages(
                 started,
                 &error,
             );
-            let response = error.with_request_id(&trace_id).into_response();
+            let response = error
+                .with_request_id(&trace_id)
+                .with_client_model(&model)
+                .into_response();
             #[cfg(feature = "crs")]
             if use_sse {
                 return crs::adapt_claude_stream_response(response, &trace_id, &model).await;
@@ -203,7 +206,10 @@ pub async fn openai_chat(State(service): State<ServiceHttpState>, request: Reque
                 started,
                 &error,
             );
-            error.with_request_id(&trace_id).into_response()
+            error
+                .with_request_id(&trace_id)
+                .with_client_model(&model)
+                .into_response()
         }
     }
 }
@@ -277,16 +283,18 @@ pub(super) async fn read_bounded_body(
     result
 }
 
-fn request_model_hint(body: &[u8]) -> String {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|value| {
-            value.get("model").and_then(Value::as_str).map(|model| {
-                log_model(model)
-                    .chars()
-                    .take(MAX_STATS_MODEL_CHARS)
-                    .collect()
-            })
+pub(super) fn request_model_hint(body: &[u8]) -> String {
+    #[derive(serde::Deserialize)]
+    struct RequestModel {
+        model: String,
+    }
+
+    serde_json::from_slice::<RequestModel>(body)
+        .map(|hint| {
+            log_model(&hint.model)
+                .chars()
+                .take(MAX_STATS_MODEL_CHARS)
+                .collect()
         })
         .unwrap_or_default()
 }

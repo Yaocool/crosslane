@@ -450,11 +450,18 @@ async fn dispatch_upstream(
             .chain([&actual_model, &mapped_model])
             .find(|model| live_config.is_model_disabled(model))
         {
-            return Err(ExecuteError::Upstream(crosslane_kiro::KiroError {
-                status: Some(400),
-                endpoint: "model-policy".into(),
-                message: format!("model_disabled: model {disabled} is globally disabled"),
-            }));
+            return Err(dispatch_error(
+                crosslane_kiro::KiroError {
+                    status: Some(400),
+                    endpoint: "model-policy".into(),
+                    message: format!("model_disabled: model {disabled} is globally disabled"),
+                },
+                &mapped_model,
+                &actual_model,
+                &model_path,
+                model_mapping_rule,
+                attempt_logs,
+            ));
         }
         if !super::super::model_is_allowed(allowed_models, "kiro", &actual_model) {
             return Err(ExecuteError::ModelNotAllowed {

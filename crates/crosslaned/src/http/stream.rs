@@ -1340,8 +1340,24 @@ fn stream_finish(
     }
 }
 
-fn stream_error(protocol: &StreamProtocol, request_id: &str, message: &str) -> String {
-    classified_stream_error(protocol, message, request_id, None)
+impl StreamContext {
+    fn error_event(
+        &self,
+        protocol: &StreamProtocol,
+        message: &str,
+        diagnostics: Option<&StreamFailureDiagnostics>,
+    ) -> String {
+        // Account retries can change the resolved target after message_start.
+        // Classify the original error and project only the public message.
+        let details = classify_stream_failure(message, diagnostics);
+        let public = crosslane_translate::error::client_model_error(
+            message,
+            &self.model,
+            &self.mapped_model,
+            &self.kiro_model,
+        );
+        stream_error_response(protocol, &public, details, &self.request_id)
+    }
 }
 
 fn web_search_replay_failure(
@@ -1358,16 +1374,6 @@ fn web_search_replay_failure(
         "failed to protect web-search replay data"
     );
     WEB_SEARCH_REPLAY_FAILURE_MESSAGE.to_owned()
-}
-
-fn classified_stream_error(
-    protocol: &StreamProtocol,
-    message: &str,
-    request_id: &str,
-    diagnostics: Option<&StreamFailureDiagnostics>,
-) -> String {
-    let details = classify_stream_failure(message, diagnostics);
-    stream_error_response(protocol, message, details, request_id)
 }
 
 fn stream_error_response(
