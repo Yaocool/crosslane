@@ -282,9 +282,8 @@ pub struct ModelRequestIntent {
     /// This intent cannot be supplied through client JSON or sent to Kiro.
     #[cfg(feature = "crs")]
     pub crs_tool_choice_none: bool,
-    /// Native Messages termination metadata is required for Claude tool turns.
-    /// This is proxy-local protocol intent, not a client-supplied wire field.
-    #[cfg(feature = "crs")]
+    /// The original request used Anthropic Messages. Used for Claude tool
+    /// termination in CRS and for model-mapped summaries in both builds.
     pub crs_native_messages: bool,
     /// Tool-free summary generation needs native completion/refusal metadata too.
     #[cfg(feature = "crs")]
@@ -292,6 +291,19 @@ pub struct ModelRequestIntent {
 }
 
 impl ModelRequestIntent {
+    /// Client opt-in before applying operator policy and target capabilities.
+    pub fn thinking_requested(&self) -> bool {
+        let mode = self
+            .thinking
+            .as_ref()
+            .map(|thinking| thinking.r#type.as_str());
+        !mode.is_some_and(|mode| mode.eq_ignore_ascii_case("disabled"))
+            && (self.effort.is_some()
+                || mode.is_some_and(|mode| {
+                    mode.eq_ignore_ascii_case("enabled") || mode.eq_ignore_ascii_case("adaptive")
+                }))
+    }
+
     pub(crate) fn preserves_tool_history_without_definitions(&self) -> bool {
         #[cfg(feature = "crs")]
         {

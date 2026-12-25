@@ -30,6 +30,22 @@ enum DispatchOutcome {
     Generated(Box<UpstreamExecution>),
 }
 
+fn log_thinking_decision(
+    trace_id: &str,
+    model: &str,
+    decision: &crosslane_translate::model::ThinkingDecision,
+) {
+    tracing::debug!(
+        event = "proxy.adaptive_thinking.decided",
+        trace_id,
+        model = %log_model(model),
+        enabled = decision.enabled,
+        reason = ?decision.reason,
+        effort = decision.effort.as_deref(),
+        "adaptive thinking decision"
+    );
+}
+
 #[cfg(feature = "crs")]
 struct FrozenSummaryAttempt {
     account: crosslane_core::account::Account,
@@ -471,7 +487,7 @@ async fn dispatch_upstream(
         }
         let account = lease.account().await;
         let account_name = account.display_name().to_owned();
-        state.prepare_model_request(&mut request_payload);
+        let thinking = state.prepare_model_request(&mut request_payload);
         if preflight_only {
             return Ok(DispatchOutcome::Prepared(Box::new(PreparedUpstream {
                 lease,
@@ -483,6 +499,7 @@ async fn dispatch_upstream(
                 payload: request_payload,
             })));
         }
+        log_thinking_decision(trace_id, &actual_model, &thinking);
         input_tokens = super::super::truncate_context_if_requested(
             state,
             &mut request_payload,
@@ -866,7 +883,8 @@ async fn dispatch_upstream(
                                 push_model_path(&mut model_path, &mapped_model);
                                 push_model_path(&mut model_path, &actual_model);
                                 set_payload_model(&mut request_payload, &actual_model);
-                                state.prepare_model_request(&mut request_payload);
+                                let thinking = state.prepare_model_request(&mut request_payload);
+                                log_thinking_decision(trace_id, &actual_model, &thinking);
                                 #[cfg(feature = "crs")]
                                 super::super::super::crs::log_generation_request(
                                     &request_payload,

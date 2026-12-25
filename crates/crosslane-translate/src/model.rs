@@ -593,6 +593,18 @@ pub struct ThinkingDecision {
     pub effort: Option<String>,
 }
 
+impl ThinkingDecision {
+    /// Only explicit policy decisions survive model resolution. An alias may
+    /// lack a schema even when the account's final target supports thinking.
+    /// The accepted attempt must still have sent native thinking controls.
+    pub fn policy_allows_thinking(&self) -> bool {
+        matches!(
+            self.reason,
+            ThinkingReason::Standard | ThinkingReason::ModelControlsUnavailable
+        )
+    }
+}
+
 pub fn thinking_enabled_for_model(
     model: &str,
     modes: &std::collections::BTreeMap<String, bool>,
@@ -616,19 +628,8 @@ pub fn apply_adaptive_thinking(
 ) -> ThinkingDecision {
     // Rebuild from immutable client intent, never from a previous model's
     // transformed fields (which may have a different path or effort enum).
-    let intent = payload.model_request_intent.clone().unwrap_or_default();
-    let thinking = intent.thinking.as_ref();
-    let explicit_effort = intent.effort.as_deref();
-    let explicitly_disabled =
-        thinking.is_some_and(|thinking| thinking.r#type.eq_ignore_ascii_case("disabled"));
-    let client_enabled = !explicitly_disabled
-        && (explicit_effort.is_some()
-            || thinking.is_some_and(|thinking| {
-                matches!(
-                    thinking.r#type.to_ascii_lowercase().as_str(),
-                    "enabled" | "adaptive"
-                )
-            }));
+    let intent = payload.model_request_intent.as_ref();
+    let client_enabled = intent.is_some_and(|intent| intent.thinking_requested());
     // The reference never switches thinking off just because this is a tool
     // result or control turn. Keep only the explicit operator-level deny rule.
     let (enabled, reason) = should_enable_thinking(client_enabled, model_enabled);
@@ -644,6 +645,8 @@ pub fn apply_adaptive_thinking(
         };
     }
 
+    let thinking = intent.and_then(|intent| intent.thinking.as_ref());
+    let explicit_effort = intent.and_then(|intent| intent.effort.as_deref());
     let Some((fields, effort)) =
         native_thinking_fields(thinking, explicit_effort, additional_fields_schema)
     else {
@@ -822,6 +825,10 @@ mod tests {
                         let decision = apply_adaptive_thinking(&mut payload, schema.as_ref(), true);
                         assert!(!decision.enabled);
                         assert_eq!(
+                            decision.policy_allows_thinking(),
+                            control["thinking"]["type"] != "disabled"
+                        );
+                        assert_eq!(
                             decision.reason,
                             if control.pointer("/thinking/type")
                                 == Some(&serde_json::json!("disabled"))
@@ -867,6 +874,7 @@ mod tests {
         );
         let denied = apply_adaptive_thinking(&mut payload, Some(&schema), false);
         assert_eq!(denied.reason, ThinkingReason::ModelDisabled);
+        assert!(!denied.policy_allows_thinking());
         assert!(payload.additional_model_request_fields.is_none());
     }
 

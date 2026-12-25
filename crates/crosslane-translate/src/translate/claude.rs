@@ -338,7 +338,6 @@ pub fn claude_to_kiro(request: &ClaudeRequest, options: &TranslationOptions) -> 
             automatic_history_truncation: false,
             #[cfg(feature = "crs")]
             crs_tool_choice_none: request.crs_tools_disabled(),
-            #[cfg(feature = "crs")]
             crs_native_messages: true,
             #[cfg(feature = "crs")]
             crs_native_summary: false,

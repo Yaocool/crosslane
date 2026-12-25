@@ -1,6 +1,6 @@
 //! Periodic refresh and persistence scheduler.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
@@ -747,13 +747,13 @@ async fn refresh_kiro_models(
         state.models.abort_refresh();
         anyhow::bail!("no enabled account");
     }
-    let mut seen = HashSet::new();
+    let mut indices = HashMap::new();
     let mut discovered = Vec::new();
     let mut failures = Vec::new();
     for account in accounts {
         match state.discover_account_models(&pool, &account).await {
             Ok(models) => {
-                extend_discovered_models(&mut discovered, &mut seen, models);
+                extend_discovered_models(&mut discovered, &mut indices, models);
             }
             Err(error) => failures.push(format!("{}: {error}", account.id)),
         }
@@ -775,11 +775,19 @@ async fn refresh_kiro_models(
 
 fn extend_discovered_models(
     discovered: &mut Vec<crosslane_kiro::ModelInfo>,
-    seen: &mut HashSet<String>,
+    indices: &mut HashMap<String, usize>,
     models: Vec<crosslane_kiro::ModelInfo>,
 ) {
     for model in models {
-        if seen.insert(model.model_id.clone()) {
+        if let Some(&index) = indices.get(&model.model_id) {
+            // A static catalog can arrive first. Keep discovery order and
+            // first metadata, but let an exact-ID match fill a missing schema.
+            let schema = &mut discovered[index].additional_model_request_fields_schema;
+            if schema.is_none() {
+                *schema = model.additional_model_request_fields_schema;
+            }
+        } else {
+            indices.insert(model.model_id.clone(), discovered.len());
             discovered.push(model);
         }
     }
@@ -1022,15 +1030,15 @@ mod tests {
     #[test]
     fn discovered_models_keep_upstream_order_and_first_metadata() {
         let mut discovered = Vec::new();
-        let mut seen = HashSet::new();
+        let mut indices = HashMap::new();
         extend_discovered_models(
             &mut discovered,
-            &mut seen,
+            &mut indices,
             vec![model("model-b", "B first"), model("model-a", "A")],
         );
         extend_discovered_models(
             &mut discovered,
-            &mut seen,
+            &mut indices,
             vec![model("model-b", "B duplicate"), model("model-c", "C")],
         );
 
@@ -1042,6 +1050,30 @@ mod tests {
             ["model-b", "model-a", "model-c"]
         );
         assert_eq!(discovered[0].model_name, "B first");
+    }
+
+    #[test]
+    fn static_kiro_models_do_not_mask_discovered_thinking_controls() {
+        let fallback = model("gpt-5.6-terra", "Static Terra");
+        let mut live = model("gpt-5.6-terra", "Terra");
+        live.additional_model_request_fields_schema = Some(serde_json::json!({
+            "properties":{"reasoning":{"properties":{"effort":{"enum":["high"]}}}}
+        }));
+        for models in [
+            vec![fallback.clone(), live.clone()],
+            vec![live.clone(), fallback.clone()],
+        ] {
+            let mut discovered = Vec::new();
+            let mut indices = HashMap::new();
+            for item in models {
+                extend_discovered_models(&mut discovered, &mut indices, vec![item]);
+            }
+            assert_eq!(discovered.len(), 1);
+            assert_eq!(
+                discovered[0].additional_model_request_fields_schema,
+                live.additional_model_request_fields_schema
+            );
+        }
     }
 
     #[tokio::test]

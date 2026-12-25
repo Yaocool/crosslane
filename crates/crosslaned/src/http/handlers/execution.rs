@@ -205,7 +205,7 @@ pub(super) async fn collect_nonstream_rounds(
     mut compact: bool,
     max_output_tokens: Option<u32>,
     stop_sequences: &[String],
-    thinking_enabled: bool,
+    thinking_allowed: bool,
     tool_search: Option<&Arc<ClaudeToolSearchCatalog>>,
     max_tool_search_operations: u32,
     mut tool_search_operations: u32,
@@ -250,7 +250,7 @@ pub(super) async fn collect_nonstream_rounds(
         .count() as u32;
     loop {
         let dispatched_at = upstream.dispatched_at();
-        let effective_thinking = thinking_enabled && upstream.thinking_enabled();
+        let effective_thinking = thinking_allowed && upstream.thinking_enabled();
         let redaction = upstream.redaction_session().clone();
         payload.redaction_session = Some(redaction.clone());
         #[cfg(feature = "crs")]
@@ -1599,7 +1599,7 @@ pub(super) async fn nonstream_claude(
     path: String,
     user_agent: String,
     request: ClaudeRequest,
-    thinking_enabled: bool,
+    thinking_allowed: bool,
     mapped_model: String,
     kiro_model: String,
     model_path: Vec<String>,
@@ -1667,7 +1667,7 @@ pub(super) async fn nonstream_claude(
         compact,
         Some(request.max_tokens),
         &request.stop_sequences,
-        thinking_enabled,
+        thinking_allowed,
         tool_search.as_ref(),
         max_tool_search_operations,
         tool_search_operations,
@@ -1864,7 +1864,7 @@ pub(super) async fn nonstream_openai(
     path: String,
     user_agent: String,
     request: OpenAiRequest,
-    thinking_enabled: bool,
+    thinking_allowed: bool,
     mapped_model: String,
     kiro_model: String,
     model_path: Vec<String>,
@@ -1911,7 +1911,7 @@ pub(super) async fn nonstream_openai(
         false,
         max_tokens,
         &request.stop_sequences(),
-        thinking_enabled,
+        thinking_allowed,
         None,
         0,
         0,

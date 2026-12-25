@@ -917,16 +917,9 @@ async fn handle_claude_route_inner(
     let resolved_model = selected.kiro_model.clone();
     payload = selected.payload.clone();
     let mut prepared = Some(selected);
-    let decision = state.prepare_model_request(&mut payload);
-    tracing::debug!(
-        event = "proxy.adaptive_thinking.decided",
-        trace_id = %trace_id,
-        model = %resolved_model,
-        enabled = decision.enabled,
-        reason = ?decision.reason,
-        effort = decision.effort.as_deref(),
-        "adaptive thinking decision"
-    );
+    let thinking_allowed = state
+        .prepare_model_request(&mut payload)
+        .policy_allows_thinking();
     let accounting_started = Instant::now();
     let (mut metrics, token_count_started) = {
         let accounting_error = |error| {
@@ -1455,7 +1448,7 @@ async fn handle_claude_route_inner(
                 auto_continue_rounds: config.features.auto_continue_rounds.min(30),
                 buffer_tool_calls: config.features.buffer_tool_calls,
                 enable_tool_leak_filter: config.features.enable_tool_leak_filter,
-                thinking_enabled: decision.enabled,
+                thinking_allowed,
                 thinking_output_format: config.features.thinking_output_format,
                 include_usage_chunk: false,
                 #[cfg(feature = "crs")]
@@ -1489,7 +1482,7 @@ async fn handle_claude_route_inner(
         path,
         logged_user_agent(&headers),
         request,
-        decision.enabled,
+        thinking_allowed,
         mapped_model,
         kiro_model,
         model_path,
@@ -1950,15 +1943,9 @@ pub(super) async fn handle_openai_route(
         .resolved_model_info(&route.mapped)
         .and_then(|model| model.additional_model_request_fields_schema);
     let mut payload = openai_to_kiro(&request, &options);
-    let decision = state.prepare_model_request(&mut payload);
-    tracing::debug!(
-        event = "proxy.adaptive_thinking.decided",
-        trace_id = %trace_id,
-        enabled = decision.enabled,
-        reason = ?decision.reason,
-        effort = decision.effort.as_deref(),
-        "adaptive thinking decision"
-    );
+    let thinking_allowed = state
+        .prepare_model_request(&mut payload)
+        .policy_allows_thinking();
     prepare_kiro_payload(
         &mut payload,
         "request-preparation",
@@ -2251,7 +2238,7 @@ pub(super) async fn handle_openai_route(
                 auto_continue_rounds: config.features.auto_continue_rounds.min(30),
                 buffer_tool_calls: config.features.buffer_tool_calls,
                 enable_tool_leak_filter: config.features.enable_tool_leak_filter,
-                thinking_enabled: decision.enabled,
+                thinking_allowed,
                 thinking_output_format,
                 include_usage_chunk,
                 #[cfg(feature = "crs")]
@@ -2290,7 +2277,7 @@ pub(super) async fn handle_openai_route(
         path,
         logged_user_agent(&headers),
         request,
-        decision.enabled,
+        thinking_allowed,
         mapped_model,
         kiro_model,
         model_path,

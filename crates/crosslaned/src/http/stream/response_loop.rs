@@ -404,7 +404,7 @@ pub fn response(
             #[cfg(feature = "crs")]
             leak_filter.set_native_claude_refusals(matches!(protocol, StreamProtocol::Claude));
             let mut upstream_tool_names = std::collections::HashMap::new();
-            let mut thinking_filter = ThinkingContentFilter::new(context.thinking_enabled && effective_thinking)
+            let mut thinking_filter = ThinkingContentFilter::new(context.thinking_allowed && effective_thinking)
                 .with_omitted_summary(payload.thinking_summary_omitted());
             let mut visible_restorer =
                 super::super::visible_restore::VisibleTextRestorer::new(redaction.clone());

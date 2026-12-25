@@ -130,9 +130,9 @@ pub struct StreamContext {
     pub enable_tool_leak_filter: bool,
     #[cfg(feature = "crs")]
     pub redaction_notice: Option<String>,
-    /// Actual per-request decision. Beta headers only advertise capability and
-    /// remain present when Claude Code sends `thinking.type = "disabled"`.
-    pub thinking_enabled: bool,
+    /// Client and operator permission. Check model support on each accepted
+    /// attempt, since model resolution and retries may change the target.
+    pub thinking_allowed: bool,
     pub thinking_output_format: ThinkingOutputFormat,
     pub include_usage_chunk: bool,
     /// Kiro canonical web tool name -> original Claude server tool type.
