@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio_util::codec::Decoder;
 
-use super::super::response::DecodedResponse;
+use super::super::response::{reported_reasoning_tokens, DecodedResponse};
 
 const MAX_DISTINCT_VALUES: usize = 32;
 
@@ -131,6 +131,7 @@ pub(crate) struct KiroEventDiagnostics<'a> {
     assistant_bytes: u64,
     tool_input_bytes: u64,
     reasoning_bytes: u64,
+    reported_reasoning_tokens: Option<u64>,
     reasoning_may_be_ellipsis: bool,
     has_reasoning_signature: bool,
     has_redacted_thinking: bool,
@@ -170,6 +171,7 @@ impl<'a> KiroEventDiagnostics<'a> {
             assistant_bytes: 0,
             tool_input_bytes: 0,
             reasoning_bytes: 0,
+            reported_reasoning_tokens: None,
             reasoning_may_be_ellipsis: true,
             has_reasoning_signature: false,
             has_redacted_thinking: false,
@@ -191,6 +193,13 @@ impl<'a> KiroEventDiagnostics<'a> {
     /// Observe before filters while retaining the original event unchanged.
     pub(crate) fn observe(&mut self, event: &KiroEvent) {
         self.events = self.events.saturating_add(1);
+        // Keep missing usage distinct from an explicit zero and from the
+        // local token estimate, which can be derived from the summary itself.
+        if let KiroEvent::MessageMetadata { usage } | KiroEvent::Usage { usage } = event {
+            if let Some(tokens) = reported_reasoning_tokens(usage) {
+                self.reported_reasoning_tokens = Some(tokens);
+            }
+        }
         let kind = match event {
             KiroEvent::AssistantResponse { content } => {
                 self.assistant_bytes = self.assistant_bytes.saturating_add(content.len() as u64);
@@ -287,6 +296,7 @@ impl<'a> KiroEventDiagnostics<'a> {
             "assistant_bytes": self.assistant_bytes,
             "tool_input_bytes": self.tool_input_bytes,
             "reasoning_bytes": self.reasoning_bytes,
+            "reported_reasoning_tokens": self.reported_reasoning_tokens,
             "reasoning_only_ellipsis": self.reasoning_bytes == 3 && self.reasoning_may_be_ellipsis,
             "has_reasoning_signature": self.has_reasoning_signature,
             "has_redacted_thinking": self.has_redacted_thinking,
@@ -556,6 +566,37 @@ mod tests {
         assert_eq!(snapshot["filtered_output"]["has_stop_reason"], true);
         assert_eq!(snapshot["filtered_output"]["has_reasoning_signature"], true);
         assert!(!snapshot.to_string().contains("private"));
+    }
+
+    #[test]
+    fn reported_reasoning_tokens_are_independent_of_text_and_local_estimates() {
+        let mut observed = diagnostics();
+        let mut decoded = DecodedResponse::default();
+        decoded.usage.reasoning_tokens = 41;
+        observed.observe(&KiroEvent::MessageMetadata {
+            usage: json!({"reasoningTokens":-1, "reasoning_tokens":1.5}),
+        });
+        let snapshot = observed.snapshot(Some(&decoded), "complete");
+        assert_eq!(
+            snapshot.get("reported_reasoning_tokens"),
+            Some(&Value::Null)
+        );
+        observed.observe(&KiroEvent::Usage {
+            usage: json!({"reasoning_tokens":0}),
+        });
+        assert_eq!(
+            observed.snapshot(None, "complete")["reported_reasoning_tokens"],
+            0
+        );
+        observed.observe(&KiroEvent::MessageMetadata {
+            usage: json!({"usage":{"reasoningTokens":22}}),
+        });
+        observed.observe(&KiroEvent::Usage {
+            usage: json!({"outputTokens":80}),
+        });
+        let snapshot = observed.snapshot(Some(&decoded), "complete");
+        assert_eq!(snapshot["reported_reasoning_tokens"], 22);
+        assert_eq!(snapshot["reasoning_bytes"], 0);
     }
 
     #[test]

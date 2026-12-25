@@ -2111,8 +2111,7 @@ fn merge_usage(output: &mut UsageInfo, upstream: &mut UpstreamUsage, value: &Val
     // Cache-only metadata does not report the whole prompt. Leave it missing
     // so the shared fallback can estimate the remainder from the exact payload.
     output.input_tokens = input.unwrap_or_default();
-    output.reasoning_tokens = find_number(value, &["reasoningTokens", "reasoning_tokens"])
-        .unwrap_or(output.reasoning_tokens);
+    output.reasoning_tokens = reported_reasoning_tokens(value).unwrap_or(output.reasoning_tokens);
     if output.credits <= 0.0 {
         output.credits = find_float(
             value,
@@ -2133,6 +2132,10 @@ fn merge_usage(output: &mut UsageInfo, upstream: &mut UpstreamUsage, value: &Val
         .unwrap_or(output.credits);
     }
     input
+}
+
+pub(super) fn reported_reasoning_tokens(value: &Value) -> Option<u64> {
+    find_number(value, &["reasoningTokens", "reasoning_tokens"])
 }
 
 fn find_number(value: &Value, keys: &[&str]) -> Option<u64> {

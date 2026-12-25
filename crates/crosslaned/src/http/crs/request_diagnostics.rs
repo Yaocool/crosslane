@@ -17,6 +17,20 @@ fn logical_fingerprint(payload: &KiroPayload) -> Option<String> {
     Some(format!("{:x}", Sha256::digest(bytes)))
 }
 
+fn thinking_effort(payload: &KiroPayload) -> Option<&str> {
+    let fields = payload.additional_model_request_fields.as_ref()?;
+    fields
+        .pointer("/reasoning/effort")
+        .or_else(|| fields.pointer("/output_config/effort"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|effort| {
+            matches!(
+                *effort,
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            )
+        })
+}
+
 pub(in crate::http) fn log_generation_request(
     payload: &KiroPayload,
     trace_id: &str,
@@ -68,6 +82,7 @@ pub(in crate::http) fn log_generation_request(
         has_additional_model_fields = payload.additional_model_request_fields.is_some(),
         thinking_requested = payload.model_request_intent.as_ref().is_some_and(|intent| intent.thinking_requested()),
         thinking_enabled = payload.thinking_enabled(),
+        thinking_effort = thinking_effort(payload),
         thinking_summary_omitted = payload.thinking_summary_omitted(),
         tagged_summary_requested = payload.thinking_enabled() && payload.mapped_summary_requested(),
         "prepared logical Kiro request; fingerprint excludes profile and random conversation identifiers"
@@ -97,6 +112,21 @@ mod tests {
             "inferenceConfig":{"maxTokens":128000}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn effort_only_reports_recognized_values_on_the_selected_attempt() {
+        let mut request = payload();
+        assert_eq!(thinking_effort(&request), None);
+        for (fields, expected) in [
+            (json!({"reasoning":{"effort":"max"}}), Some("max")),
+            (json!({"reasoning":{"effort":"minimal"}}), Some("minimal")),
+            (json!({"output_config":{"effort":"medium"}}), Some("medium")),
+            (json!({"reasoning":{"effort":"private value"}}), None),
+        ] {
+            request.additional_model_request_fields = Some(fields);
+            assert_eq!(thinking_effort(&request), expected);
+        }
     }
 
     #[test]
