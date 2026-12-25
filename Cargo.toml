@@ -73,7 +73,7 @@ hyper-util = "=0.1.12"
 h2 = "=0.4.7"
 hyper-rustls = { version = "=0.27.2", default-features = false }
 indexmap = { version = "=2.6.0", features = ["serde"] }
-lru = "=0.12.4"
+lru = "=0.16.3"
 libc = "=0.2.189"
 reqwest = { version = "=0.12.7", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rustc-hash = "=2.0.0"
