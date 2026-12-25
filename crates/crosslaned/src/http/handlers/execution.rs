@@ -179,7 +179,10 @@ pub(super) fn push_nonstream_event(
 ) -> Result<bool, String> {
     if matches!(
         event,
-        KiroEvent::Reasoning { .. } | KiroEvent::Citations { .. } | KiroEvent::ToolUse { .. }
+        KiroEvent::Reasoning { .. }
+            | KiroEvent::TaggedSummary { .. }
+            | KiroEvent::Citations { .. }
+            | KiroEvent::ToolUse { .. }
     ) {
         visible_text.push_str(&stop_filter.finish());
     }
@@ -295,8 +298,7 @@ pub(super) async fn collect_nonstream_rounds(
                 .with_redaction(redaction);
         #[cfg(feature = "crs")]
         leak_filter.set_native_claude_refusals(tool_names.is_claude());
-        let mut thinking_filter = ThinkingContentFilter::new(effective_thinking)
-            .with_omitted_summary(payload.thinking_summary_omitted());
+        let mut thinking_filter = ThinkingContentFilter::for_payload(effective_thinking, &payload);
         let mut stop_filter = StopSequenceFilter::new(stop_sequences);
         let mut visible_text = String::new();
         let mut stop_matched = false;

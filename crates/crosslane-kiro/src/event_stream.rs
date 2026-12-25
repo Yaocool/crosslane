@@ -27,6 +27,11 @@ pub enum KiroEvent {
         signature: Option<String>,
         redacted_content: Option<String>,
     },
+    /// One complete, unsigned public summary extracted from mapped assistant
+    /// text by the response filter. Never decoded from a wire event name.
+    TaggedSummary {
+        content: String,
+    },
     Citations {
         citations: Vec<KiroCitation>,
     },

@@ -91,6 +91,7 @@ pub(super) fn empty_tool_result_disposition(
     let invalid_empty_continuation = decoded.text.trim().is_empty()
         && decoded.tools.is_empty()
         && ((decoded.reasoning.trim().is_empty()
+            && decoded.tagged_summary.is_empty()
             && decoded.reasoning_signature.is_none()
             && decoded.redacted_thinking.is_empty()
             && decoded.citations.is_empty())
@@ -835,16 +836,19 @@ async fn count_tokens_route(
         &authorization_model,
         ErrorFormat::Claude,
     )?;
-    let mut normal = TranslationOptions::new(route.mapped.clone(), "AI_EDITOR");
+    // Count using the same resolved model and compaction mode as generation.
+    // Both affect whether a mapped Messages turn gets a public summary hint.
+    let mut normal = TranslationOptions::new(authorization_model.clone(), "AI_EDITOR");
     normal.enable_request_redaction = config.features.enable_request_redaction;
     normal.enhance_system_prompt = config.features.enhance_system_prompt && !client_compaction;
     normal.enable_prompt_cache = config.features.enable_prompt_cache;
     normal.separate_compaction_instruction = client_compaction;
     normal.conversation_id = conversation_id;
     normal.additional_model_request_fields_schema = state
-        .resolved_model_info(&route.mapped)
+        .resolved_model_info(&authorization_model)
         .and_then(|model| model.additional_model_request_fields_schema);
     let mut original_payload = claude_to_kiro(&original_request, &normal);
+    original_payload.restore_summary_secrets = original_client_compaction;
     if original_client_compaction {
         crosslane_translate::prepare_compaction_source_history(&mut original_payload);
     }
@@ -866,6 +870,7 @@ async fn count_tokens_route(
         u64::try_from(original_input_tokens).unwrap_or(u64::MAX),
     );
     let mut effective_payload = claude_to_kiro(&effective_request, &normal);
+    effective_payload.restore_summary_secrets = client_compaction;
     if client_compaction {
         crosslane_translate::prepare_compaction_source_history(&mut effective_payload);
     }
@@ -896,11 +901,11 @@ async fn count_tokens_route(
         provider_id: "kiro".into(),
         model: route.mapped.clone(),
         original_model: request.model.clone(),
-        kiro_model: route.mapped.clone(),
+        kiro_model: authorization_model.clone(),
         account_id: String::new(),
         account_name: String::new(),
         endpoint: "local-tokenizer".into(),
-        model_path: vec![request.model.clone(), route.mapped.clone()],
+        model_path: vec![request.model.clone(), authorization_model],
         model_mapping_rule: route.rule.clone(),
         attempts: Vec::new(),
         duration_ms: started.elapsed().as_millis() as u64,

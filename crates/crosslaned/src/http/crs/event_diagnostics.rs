@@ -200,6 +200,7 @@ impl<'a> KiroEventDiagnostics<'a> {
                 self.reasoning_bytes = self.reasoning_bytes.saturating_add(content.len() as u64);
                 "reasoning"
             }
+            KiroEvent::TaggedSummary { .. } => "tagged_summary",
             KiroEvent::Citations { .. } => "citations",
             KiroEvent::MessageMetadata { usage } => {
                 let metadata = usage

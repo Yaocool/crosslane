@@ -416,6 +416,35 @@ impl KiroPayload {
             == Some("omitted")
     }
 
+    /// The actual attempt's thinking enablement is checked separately. A
+    /// retry can change targets after the initial request has been translated.
+    pub fn mapped_summary_requested(&self) -> bool {
+        let Some(intent) = &self.model_request_intent else {
+            return false;
+        };
+        if !intent.crs_native_messages
+            || self.restore_summary_secrets
+            || !intent.thinking_requested()
+            || self.thinking_summary_omitted()
+        {
+            return false;
+        }
+        let source = intent
+            .requested_model
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
+        let target = &self
+            .conversation_state
+            .current_message
+            .user_input_message
+            .model_id;
+        crosslane_core::model_policy::model_key(source).starts_with("claude-")
+            && target
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("gpt-"))
+    }
+
     /// Whether this particular upstream attempt requested visible reasoning.
     /// Omission is not a guarantee that the upstream model itself cannot think.
     pub fn thinking_enabled(&self) -> bool {

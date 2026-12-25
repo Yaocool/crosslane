@@ -579,14 +579,13 @@ impl TokenCountCache {
         payload.redaction_session = source.redaction_session.clone();
         // The local extractive checkpoint summarizes user data. Its output
         // should not spend the summary budget repeating transport instructions.
+        let summary_hint = source.thinking_enabled() && source.mapped_summary_requested();
         let content = &mut source
             .conversation_state
             .current_message
             .user_input_message
             .content;
-        if let Some(original) = content.strip_prefix(crate::transport::CREDENTIAL_REFERENCE_HINT) {
-            *content = original.to_owned();
-        }
+        crate::transport::strip_transport_hints(content, true, summary_hint);
         let current = &source.conversation_state.current_message.user_input_message;
         let model_id = current.model_id.clone();
         let origin = current.origin.clone();

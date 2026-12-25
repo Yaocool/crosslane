@@ -101,6 +101,7 @@ pub async fn fill_missing_usage_with_input(
         #[cfg(feature = "crs")]
         if decoded.text.is_empty()
             && decoded.reasoning.is_empty()
+            && decoded.tagged_summary.is_empty()
             && decoded.tools.is_empty()
             && decoded.refused_tools.is_empty()
         {
@@ -120,12 +121,15 @@ pub async fn fill_missing_usage_with_input(
                 })
             })
             .collect::<Vec<_>>();
-        let projection = json!({
+        let mut projection = json!({
             "text":decoded.text,
             "reasoning":decoded.reasoning,
             "tool_uses":tools,
-        })
-        .to_string();
+        });
+        if !decoded.tagged_summary.is_empty() {
+            projection["summary"] = json!(decoded.tagged_summary);
+        }
+        let projection = projection.to_string();
         let fallback_tokens = (projection.chars().count() as u64 / 4).max(1);
         decoded.usage.output_tokens = match state.tokenizer.count(projection).await {
             Ok(tokens) => tokens.max(1) as u64,
@@ -144,6 +148,7 @@ pub fn produced_output(decoded: &DecodedResponse) -> bool {
     }
     !decoded.text.is_empty()
         || !decoded.reasoning.is_empty()
+        || !decoded.tagged_summary.is_empty()
         || !decoded.tools.is_empty()
         || decoded.usage.output_tokens > 0
         || decoded.usage.credits > 0.0

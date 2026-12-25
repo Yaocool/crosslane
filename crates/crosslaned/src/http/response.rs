@@ -8,6 +8,8 @@ use crosslane_translate::{
 };
 use serde_json::{json, Value};
 
+mod tagged_summary;
+use tagged_summary::TaggedSummary;
 mod usage_observations;
 pub(crate) use usage_observations::UsageSources;
 use usage_observations::{NormalizedUsage, SuccessUsage};
@@ -29,6 +31,8 @@ pub struct DecodedResponse {
     pub text: String,
     pub reasoning: String,
     pub(super) prior_thinking: Vec<RoundThinking>,
+    /// Public text generated in the answer, never paired with a native signature.
+    pub tagged_summary: String,
     pub reasoning_signature: Option<String>,
     pub redacted_thinking: Vec<String>,
     pub citations: Vec<KiroCitation>,
@@ -71,6 +75,7 @@ pub struct DecodedResponse {
 pub(super) struct RoundThinking {
     before_event: usize,
     native: String,
+    summary: String,
     signature: Option<String>,
     redacted: Vec<String>,
     /// A hidden automatic tool call has no server event to carry its text.
@@ -82,6 +87,7 @@ impl DecodedResponse {
         RoundThinking {
             before_event,
             native: std::mem::take(&mut self.reasoning),
+            summary: std::mem::take(&mut self.tagged_summary),
             signature: self.reasoning_signature.take(),
             redacted: std::mem::take(&mut self.redacted_thinking),
             following_text: String::new(),
@@ -91,10 +97,14 @@ impl DecodedResponse {
 
 fn append_thinking_blocks(
     content: &mut Vec<Value>,
+    summary: &str,
     native: &str,
     signature: Option<&str>,
     redacted: &[String],
 ) {
+    if !summary.is_empty() {
+        content.push(json!({"type":"thinking","thinking":summary,"signature":""}));
+    }
     if !native.is_empty() || signature.is_some() {
         content.push(json!({
             "type":"thinking","thinking":native,"signature":signature.unwrap_or_default()
@@ -185,14 +195,14 @@ impl DecodedResponse {
     }
 
     fn has_generated_content(&self) -> bool {
-        !self.text.is_empty() || !self.reasoning.is_empty() || !self.tools.is_empty()
+        !self.text.is_empty()
+            || !self.reasoning.is_empty()
+            || !self.tagged_summary.is_empty()
+            || !self.tools.is_empty()
     }
 
     pub fn has_generated_output(&self) -> bool {
-        !self.text.is_empty()
-            || !self.reasoning.is_empty()
-            || !self.tools.is_empty()
-            || self.usage.output_tokens > 0
+        self.has_generated_content() || self.usage.output_tokens > 0
     }
 
     pub fn token_usage_source(&self) -> &'static str {
@@ -340,6 +350,7 @@ const THINKING_END_TAG: &str = "</thinking>";
 pub struct ThinkingContentFilter {
     enabled: bool,
     omit_summary: bool,
+    tagged_summary: Option<TaggedSummary>,
     pending: String,
     in_tagged_thinking: bool,
     position: MarkdownPosition,
@@ -350,6 +361,7 @@ impl ThinkingContentFilter {
         Self {
             enabled,
             omit_summary: false,
+            tagged_summary: None,
             pending: String::new(),
             in_tagged_thinking: false,
             position: MarkdownPosition::default(),
@@ -361,6 +373,15 @@ impl ThinkingContentFilter {
         self
     }
 
+    pub fn for_payload(enabled: bool, payload: &crosslane_translate::KiroPayload) -> Self {
+        let mut filter =
+            Self::new(enabled).with_omitted_summary(payload.thinking_summary_omitted());
+        if enabled && payload.mapped_summary_requested() {
+            filter.tagged_summary = Some(TaggedSummary::default());
+        }
+        filter
+    }
+
     pub fn push(&mut self, event: KiroEvent) -> Vec<KiroEvent> {
         match event {
             #[cfg(feature = "crs")]
@@ -369,6 +390,7 @@ impl ThinkingContentFilter {
             {
                 self.pending.clear();
                 self.in_tagged_thinking = false;
+                self.tagged_summary = None;
                 vec![KiroEvent::MessageMetadata { usage }]
             }
             KiroEvent::AssistantResponse { content } => {
@@ -377,9 +399,12 @@ impl ThinkingContentFilter {
             }
             KiroEvent::Reasoning {
                 mut content,
-                signature,
+                mut signature,
                 redacted_content,
             } => {
+                if let Some(summary) = &mut self.tagged_summary {
+                    summary.observe_native(&mut content, &mut signature);
+                }
                 let mut output = self.drain(false);
                 if self.omit_summary {
                     // Claude display:omitted hides text, not the native
@@ -398,10 +423,14 @@ impl ThinkingContentFilter {
                 output
             }
             event => {
-                // Metadata and native content events can be interleaved with
-                // text fragments, including fragments of either thinking tag.
-                // Only actual text delimiters or EOF end tagged reasoning.
-                let mut output = self.drain(false);
+                // A visible tool/citation ends the optional leading summary.
+                // Metadata can be interleaved anywhere, even inside a tag.
+                let end_prefix = self.tagged_summary.is_some()
+                    && matches!(
+                        event,
+                        KiroEvent::ToolUse { .. } | KiroEvent::Citations { .. }
+                    );
+                let mut output = self.drain(end_prefix);
                 output.push(event);
                 output
             }
@@ -414,6 +443,11 @@ impl ThinkingContentFilter {
 
     fn drain(&mut self, finish: bool) -> Vec<KiroEvent> {
         let mut output = Vec::new();
+        if let Some(summary) = &mut self.tagged_summary {
+            if !summary.drain(&mut self.pending, finish, &mut output) {
+                return output;
+            }
+        }
         loop {
             if self.in_tagged_thinking {
                 if let Some(end) = self.pending.find(THINKING_END_TAG) {
@@ -761,6 +795,7 @@ impl ToolLeakFilter {
                 KiroEvent::AssistantResponse { .. }
                     | KiroEvent::ToolUse { .. }
                     | KiroEvent::Reasoning { .. }
+                    | KiroEvent::TaggedSummary { .. }
                     | KiroEvent::Citations { .. }
             )
         {
@@ -1451,6 +1486,7 @@ impl DecodedResponse {
                 KiroEvent::AssistantResponse { .. }
                     | KiroEvent::ToolUse { .. }
                     | KiroEvent::Reasoning { .. }
+                    | KiroEvent::TaggedSummary { .. }
                     | KiroEvent::Citations { .. }
             )
         {
@@ -1479,6 +1515,7 @@ impl DecodedResponse {
                     self.redacted_thinking.push(redacted);
                 }
             }
+            KiroEvent::TaggedSummary { content } => self.tagged_summary.push_str(&content),
             KiroEvent::Citations { citations } => self.citations.extend(citations),
             KiroEvent::ToolUse {
                 id,
@@ -1605,6 +1642,7 @@ impl DecodedResponse {
             while let Some(round) = prior.next_if(|round| round.before_event <= position) {
                 append_thinking_blocks(
                     content,
+                    &round.summary,
                     &round.native,
                     round.signature.as_deref(),
                     &round.redacted,
@@ -1644,6 +1682,7 @@ impl DecodedResponse {
         append_prior(&mut content, self.claude_server_events.len());
         append_thinking_blocks(
             &mut content,
+            &self.tagged_summary,
             &self.reasoning,
             self.reasoning_signature.as_deref(),
             &self.redacted_thinking,

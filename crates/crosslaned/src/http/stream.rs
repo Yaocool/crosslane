@@ -480,7 +480,7 @@ fn event_kind(event: &KiroEvent) -> &'static str {
     match event {
         KiroEvent::AssistantResponse { .. } => "assistant_response",
         KiroEvent::ToolUse { .. } => "tool_use",
-        KiroEvent::Reasoning { .. } => "reasoning",
+        KiroEvent::Reasoning { .. } | KiroEvent::TaggedSummary { .. } => "reasoning",
         KiroEvent::Citations { .. } => "citations",
         KiroEvent::MessageMetadata { .. } => "message_metadata",
         KiroEvent::Usage { .. } => "usage",
@@ -825,6 +825,21 @@ impl ClaudeState {
                     "type":"content_block_delta","index":index,
                     "delta":{"type":"text_delta","text":content}
                 })));
+            }
+            KiroEvent::TaggedSummary { content } => {
+                // This complete block is unsigned. Close it before a native
+                // signature or redacted block can arrive on a later event.
+                let index = self.switch_block(
+                    &mut output,
+                    "tagged_summary",
+                    json!({"type":"thinking","thinking":"","signature":""}),
+                );
+                output.push(sse(&json!({
+                    "type":"content_block_delta","index":index,
+                    "delta":{"type":"thinking_delta","thinking":content}
+                })));
+                output.push(sse(&json!({"type":"content_block_stop","index":index})));
+                self.block = None;
             }
             KiroEvent::Reasoning {
                 content,

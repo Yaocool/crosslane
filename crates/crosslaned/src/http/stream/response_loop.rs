@@ -403,8 +403,7 @@ pub fn response(
             #[cfg(feature = "crs")]
             leak_filter.set_native_claude_refusals(matches!(protocol, StreamProtocol::Claude));
             let mut upstream_tool_names = std::collections::HashMap::new();
-            let mut thinking_filter = ThinkingContentFilter::new(context.thinking_allowed && effective_thinking)
-                .with_omitted_summary(payload.thinking_summary_omitted());
+            let mut thinking_filter = ThinkingContentFilter::for_payload(context.thinking_allowed && effective_thinking, &payload);
             let mut visible_restorer =
                 super::super::visible_restore::VisibleTextRestorer::new(redaction.clone());
             loop {
@@ -476,7 +475,7 @@ pub fn response(
                                                     break;
                                                 }
                                             }
-                                            if matches!(&event, KiroEvent::Reasoning { .. } | KiroEvent::Citations { .. } | KiroEvent::ToolUse { .. }) {
+                                            if matches!(&event, KiroEvent::Reasoning { .. } | KiroEvent::TaggedSummary { .. } | KiroEvent::Citations { .. } | KiroEvent::ToolUse { .. }) {
                                                 let pending = stop_filter.finish();
                                                 if !pending.is_empty() {
                                                     let confirms_valid_text = !pending.trim().is_empty();
@@ -529,7 +528,7 @@ pub fn response(
                                                     // Unbuffered ordinary tool arguments are already
                                                     // client-visible output and must keep streaming.
                                                     let confirms_valid_output = matches!(visible_event, KiroEvent::AssistantResponse { content } if !content.trim().is_empty())
-                                                        || (!tool_result_round && (matches!(visible_event, KiroEvent::Reasoning { content, .. } if !content.trim().is_empty())
+                                                        || (!tool_result_round && (matches!(visible_event, KiroEvent::Reasoning { content, .. } | KiroEvent::TaggedSummary { content } if !content.trim().is_empty())
                                                             || matches!(visible_event, KiroEvent::ToolUse { .. })));
                                                     let output = stream_event(
                                                         &protocol,
@@ -675,6 +674,7 @@ pub fn response(
                     if matches!(
                         &event,
                         KiroEvent::Reasoning { .. }
+                            | KiroEvent::TaggedSummary { .. }
                             | KiroEvent::Citations { .. }
                             | KiroEvent::ToolUse { .. }
                     ) {
@@ -722,7 +722,7 @@ pub fn response(
                             )
                         }) {
                             let confirms_valid_output = matches!(visible_event, KiroEvent::AssistantResponse { content } if !content.trim().is_empty())
-                                || (!tool_result_round && (matches!(visible_event, KiroEvent::Reasoning { content, .. } if !content.trim().is_empty())
+                                || (!tool_result_round && (matches!(visible_event, KiroEvent::Reasoning { content, .. } | KiroEvent::TaggedSummary { content } if !content.trim().is_empty())
                                     || matches!(visible_event, KiroEvent::ToolUse { .. })));
                             let output = stream_event(
                                 &protocol,
