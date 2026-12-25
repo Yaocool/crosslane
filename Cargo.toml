@@ -58,7 +58,7 @@ async-trait = "=0.1.82"
 axum = { version = "=0.7.5", features = ["json", "macros"] }
 axum-server = { version = "=0.6.0", features = ["tls-rustls"] }
 base64 = "=0.22.1"
-bytes = "=1.9.0"
+bytes = "=1.11.1"
 crc32fast = "=1.4.2"
 dashmap = "=6.0.1"
 flate2 = "=1.0.33"
