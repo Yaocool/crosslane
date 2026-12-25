@@ -321,7 +321,6 @@ pub fn response(
         let mut attempted_accounts = HashSet::new();
         let mut fallback_model = None::<String>;
         let mut accumulated_text = String::new();
-        let mut accumulated_reasoning = String::new();
         let mut payload = context.payload.clone();
         payload.redaction_session = Some(redaction.clone());
         let tool_names = match protocol {
@@ -1950,7 +1949,6 @@ pub fn response(
                 );
                 let round_text = std::mem::take(&mut decoded.text);
                 accumulated_text.push_str(&round_text);
-                accumulated_reasoning.push_str(&std::mem::take(&mut decoded.reasoning));
                 payload = tool_search_continue_payload_batch(&payload, &round_text, &searches);
                 empty_tool_result_retries = 0;
                 if !parallel_web_searches.is_empty() {
@@ -2296,7 +2294,6 @@ pub fn response(
                 );
                 let round_text = std::mem::take(&mut decoded.text);
                 accumulated_text.push_str(&round_text);
-                accumulated_reasoning.push_str(&std::mem::take(&mut decoded.reasoning));
                 payload = web_search_continue_payload_batch(&payload, &round_text, &searches);
                 empty_tool_result_retries = 0;
                 accumulate_usage(&mut accumulated_usage, &decoded.usage);
@@ -2406,7 +2403,13 @@ pub fn response(
             }).collect::<Vec<_>>();
             let round_text = std::mem::take(&mut decoded.text);
             accumulated_text.push_str(&round_text);
-            accumulated_reasoning.push_str(&std::mem::take(&mut decoded.reasoning));
+            // Usage was settled above. A hidden internal tool call does not
+            // close the active SSE block, so close it before another signature.
+            decoded.take_thinking(0);
+            if let Some((index, "thinking")) = claude.block {
+                claude.block = None;
+                yield Ok::<Bytes, Infallible>(Bytes::from(sse(&json!({"type":"content_block_stop","index":index}))));
+            }
             payload = auto_continue_payload(&payload, &round_text, tool_uses);
             empty_tool_result_retries = 0;
             decoded.tools.clear();
@@ -2512,9 +2515,7 @@ pub fn response(
             }
         }
         accumulated_text.push_str(&decoded.text);
-        accumulated_reasoning.push_str(&decoded.reasoning);
         decoded.text = accumulated_text;
-        decoded.reasoning = accumulated_reasoning;
         decoded.tool_searches = accumulated_searches;
         decoded.web_searches = accumulated_web_searches;
         let current_round_output_tokens = decoded.usage.output_tokens;

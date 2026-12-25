@@ -28,8 +28,9 @@ pub struct CompactionIterationUsage {
 pub struct DecodedResponse {
     pub text: String,
     pub reasoning: String,
+    pub(super) prior_thinking: Vec<RoundThinking>,
     pub reasoning_signature: Option<String>,
-    pub redacted_thinking: String,
+    pub redacted_thinking: Vec<String>,
     pub citations: Vec<KiroCitation>,
     pub tools: BTreeMap<String, ToolBuffer>,
     /// Cancelled calls remain private accounting evidence, never executable output.
@@ -62,6 +63,46 @@ pub struct DecodedResponse {
     pub refusal_details: Option<Value>,
     /// Custom Claude stop sequence matched by the proxy response filter.
     pub stop_sequence: Option<String>,
+}
+
+/// A signature belongs only to its own generation. Keep the server-tool
+/// position so JSON can emit the same block boundaries as the stream.
+#[derive(Debug)]
+pub(super) struct RoundThinking {
+    before_event: usize,
+    native: String,
+    signature: Option<String>,
+    redacted: Vec<String>,
+    /// A hidden automatic tool call has no server event to carry its text.
+    pub(super) following_text: String,
+}
+
+impl DecodedResponse {
+    pub(super) fn take_thinking(&mut self, before_event: usize) -> RoundThinking {
+        RoundThinking {
+            before_event,
+            native: std::mem::take(&mut self.reasoning),
+            signature: self.reasoning_signature.take(),
+            redacted: std::mem::take(&mut self.redacted_thinking),
+            following_text: String::new(),
+        }
+    }
+}
+
+fn append_thinking_blocks(
+    content: &mut Vec<Value>,
+    native: &str,
+    signature: Option<&str>,
+    redacted: &[String],
+) {
+    if !native.is_empty() || signature.is_some() {
+        content.push(json!({
+            "type":"thinking","thinking":native,"signature":signature.unwrap_or_default()
+        }));
+    }
+    for data in redacted {
+        content.push(json!({"type":"redacted_thinking","data":data}));
+    }
 }
 
 /// Metadata events can report different parts of one cumulative usage snapshot.
@@ -1434,7 +1475,8 @@ impl DecodedResponse {
                         .push_str(&signature);
                 }
                 if let Some(redacted) = redacted_content {
-                    self.redacted_thinking.push_str(&redacted);
+                    // Each opaque event is one complete block, as in SSE.
+                    self.redacted_thinking.push(redacted);
                 }
             }
             KiroEvent::Citations { citations } => self.citations.extend(citations),
@@ -1558,63 +1600,60 @@ impl DecodedResponse {
         if let Some(summary) = compaction_summary {
             content.push(json!({"type":"compaction","content":summary}));
         }
-        if !self.reasoning.is_empty() || self.reasoning_signature.is_some() {
-            if let Some(signature) = &self.reasoning_signature {
-                content.push(json!({
-                    "type":"thinking",
-                    "thinking":self.reasoning,
-                    "signature":signature
-                }));
-            } else if !self.reasoning.is_empty() {
-                // Tagged fallback reasoning has no upstream-verifiable
-                // signature. Return it as ordinary visible text so a client
-                // cannot mistake a locally fabricated token for a valid
-                // round-trippable Claude thinking block.
-                content.push(json!({
-                    "type":"text",
-                    "text":format!("<thinking>{}</thinking>", self.reasoning)
-                }));
+        let mut prior = self.prior_thinking.iter().peekable();
+        let mut append_prior = |content: &mut Vec<Value>, position| {
+            while let Some(round) = prior.next_if(|round| round.before_event <= position) {
+                append_thinking_blocks(
+                    content,
+                    &round.native,
+                    round.signature.as_deref(),
+                    &round.redacted,
+                );
+                if !round.following_text.is_empty() {
+                    content.push(json!({"type":"text","text":round.following_text}));
+                }
+            }
+        };
+        for (index, event) in self.claude_server_events.iter().enumerate() {
+            append_prior(&mut content, index);
+            match event {
+                ClaudeServerEvent::ToolSearch {
+                    index,
+                    preceding_text,
+                } => {
+                    if !preceding_text.is_empty() {
+                        content.push(json!({"type":"text","text":preceding_text}));
+                    }
+                    if let Some(search) = self.tool_searches.get(*index) {
+                        append_tool_search_blocks(&mut content, search);
+                    }
+                }
+                ClaudeServerEvent::WebSearch {
+                    index,
+                    preceding_text,
+                } => {
+                    if !preceding_text.is_empty() {
+                        content.push(json!({"type":"text","text":preceding_text}));
+                    }
+                    if let Some(search) = self.web_searches.get(*index) {
+                        append_web_search_blocks(&mut content, search, web_search_replay)?;
+                    }
+                }
             }
         }
-        if !self.redacted_thinking.is_empty() {
-            content.push(json!({
-                "type":"redacted_thinking",
-                "data":self.redacted_thinking
-            }));
-        }
+        append_prior(&mut content, self.claude_server_events.len());
+        append_thinking_blocks(
+            &mut content,
+            &self.reasoning,
+            self.reasoning_signature.as_deref(),
+            &self.redacted_thinking,
+        );
         if self.claude_server_events.is_empty() {
             for search in &self.tool_searches {
                 append_tool_search_blocks(&mut content, search);
             }
             for search in &self.web_searches {
                 append_web_search_blocks(&mut content, search, web_search_replay)?;
-            }
-        } else {
-            for event in &self.claude_server_events {
-                match event {
-                    ClaudeServerEvent::ToolSearch {
-                        index,
-                        preceding_text,
-                    } => {
-                        if !preceding_text.is_empty() {
-                            content.push(json!({"type":"text","text":preceding_text}));
-                        }
-                        if let Some(search) = self.tool_searches.get(*index) {
-                            append_tool_search_blocks(&mut content, search);
-                        }
-                    }
-                    ClaudeServerEvent::WebSearch {
-                        index,
-                        preceding_text,
-                    } => {
-                        if !preceding_text.is_empty() {
-                            content.push(json!({"type":"text","text":preceding_text}));
-                        }
-                        if let Some(search) = self.web_searches.get(*index) {
-                            append_web_search_blocks(&mut content, search, web_search_replay)?;
-                        }
-                    }
-                }
             }
         }
         let citations = web_search_citations(&self.web_searches, &self.text, web_search_replay)?;
@@ -1743,9 +1782,21 @@ impl DecodedResponse {
         };
         let mut answer_text = self.text.clone();
         answer_text.push_str(&kiro_visible_references(&self.citations));
+        // Chat exposes one text field and carries no per-round signatures.
+        let reasoning = if self.prior_thinking.is_empty() {
+            std::borrow::Cow::Borrowed(self.reasoning.as_str())
+        } else {
+            std::borrow::Cow::Owned(
+                self.prior_thinking
+                    .iter()
+                    .map(|round| round.native.as_str())
+                    .chain([self.reasoning.as_str()])
+                    .collect::<String>(),
+            )
+        };
         let content = match thinking_format {
-            crosslane_core::config::ThinkingOutputFormat::Claude if !self.reasoning.is_empty() => {
-                let mut tagged = format!("<thinking>{}</thinking>", self.reasoning);
+            crosslane_core::config::ThinkingOutputFormat::Claude if !reasoning.is_empty() => {
+                let mut tagged = format!("<thinking>{}</thinking>", reasoning);
                 tagged.push_str(&answer_text);
                 json!(tagged)
             }
@@ -1758,9 +1809,9 @@ impl DecodedResponse {
             "tool_calls":tools
         });
         if thinking_format == crosslane_core::config::ThinkingOutputFormat::Openai
-            && !self.reasoning.is_empty()
+            && !reasoning.is_empty()
         {
-            message["reasoning_content"] = json!(self.reasoning);
+            message["reasoning_content"] = json!(reasoning);
         }
         json!({
             "id":id,"object":"chat.completion","created":created,"model":model,
@@ -3284,6 +3335,54 @@ mod tests {
         assert_eq!(
             resumed["usage"]["server_tool_use"]["web_search_requests"],
             1
+        );
+    }
+
+    #[test]
+    fn server_tool_rounds_keep_thinking_and_redactions_in_order() {
+        let mut first = DecodedResponse {
+            reasoning: "first".into(),
+            reasoning_signature: Some("first-sig".into()),
+            redacted_thinking: vec!["opaque".into()],
+            ..Default::default()
+        };
+        let decoded = DecodedResponse {
+            prior_thinking: vec![first.take_thinking(0)],
+            reasoning: "last".into(),
+            reasoning_signature: Some("last-sig".into()),
+            text: "answer".into(),
+            web_searches: vec![ClaudeWebSearchTrace::success(
+                "srvtoolu_web".into(),
+                "news",
+                crosslane_translate::WebSearchResults::default(),
+            )],
+            claude_server_events: vec![ClaudeServerEvent::WebSearch {
+                index: 0,
+                preceding_text: "searching".into(),
+            }],
+            ..Default::default()
+        };
+        let message = decoded.claude_json("msg", "model", 100, 1, None, &replay_codec());
+        let blocks = &message["content"];
+        assert_eq!(blocks[0]["signature"], "first-sig");
+        assert_eq!(blocks[1]["data"], "opaque");
+        assert_eq!(blocks[2]["text"], "searching");
+        assert_eq!(blocks[3]["type"], "server_tool_use");
+        assert_eq!(blocks[4]["type"], "web_search_tool_result");
+        assert_eq!(blocks[5]["signature"], "last-sig");
+        assert_eq!(blocks[6]["text"], "answer");
+        let chat = decoded.openai_json(
+            "chat",
+            "model",
+            1,
+            Some(100),
+            1,
+            crosslane_core::config::ThinkingOutputFormat::Openai,
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(
+            chat["choices"][0]["message"]["reasoning_content"],
+            "firstlast"
         );
     }
 

@@ -234,7 +234,7 @@ pub(super) async fn collect_nonstream_rounds(
     let mut decoded = DecodedResponse::default();
     let mut accumulated_usage = crosslane_kiro::UsageInfo::default();
     let mut accumulated_text = String::new();
-    let mut accumulated_reasoning = String::new();
+    let mut accumulated_thinking = Vec::new();
     let mut accumulated_searches = resumed_tool_searches;
     let mut accumulated_web_searches = resumed_web_searches;
     let mut accumulated_server_events = resumed_server_events;
@@ -417,9 +417,8 @@ pub(super) async fn collect_nonstream_rounds(
             #[cfg(feature = "crs")]
             event_diagnostics.log_summary(Some(&decoded), "complete");
             accumulated_text.push_str(&decoded.text);
-            accumulated_reasoning.push_str(&decoded.reasoning);
             decoded.text = accumulated_text;
-            decoded.reasoning = accumulated_reasoning;
+            decoded.prior_thinking = accumulated_thinking;
             decoded.tool_searches = accumulated_searches;
             decoded.web_searches = accumulated_web_searches;
             decoded.claude_server_events = accumulated_server_events;
@@ -654,6 +653,7 @@ pub(super) async fn collect_nonstream_rounds(
             } else {
                 Vec::new()
             };
+            accumulated_thinking.push(decoded.take_thinking(accumulated_server_events.len()));
             let round_text = std::mem::take(&mut decoded.text);
             let mut preceding_text = std::mem::take(&mut accumulated_text);
             preceding_text.push_str(&round_text);
@@ -678,8 +678,7 @@ pub(super) async fn collect_nonstream_rounds(
                         search_use.input.clone(),
                     ));
                 }
-                accumulated_reasoning.push_str(&decoded.reasoning);
-                decoded.reasoning = accumulated_reasoning;
+                decoded.prior_thinking = accumulated_thinking;
                 decoded.tool_searches = accumulated_searches;
                 decoded.web_searches = accumulated_web_searches;
                 decoded.claude_server_events = accumulated_server_events;
@@ -722,8 +721,7 @@ pub(super) async fn collect_nonstream_rounds(
                         search_use.input.clone(),
                     ));
                 }
-                accumulated_reasoning.push_str(&decoded.reasoning);
-                decoded.reasoning = accumulated_reasoning;
+                decoded.prior_thinking = accumulated_thinking;
                 decoded.tool_searches = accumulated_searches;
                 decoded.web_searches = accumulated_web_searches;
                 decoded.claude_server_events = accumulated_server_events;
@@ -875,7 +873,6 @@ pub(super) async fn collect_nonstream_rounds(
                 search_error = searches.iter().any(|(_, outcome)| outcome.trace.error.is_some()),
                 "proxy Tool Search batch executed"
             );
-            accumulated_reasoning.push_str(&std::mem::take(&mut decoded.reasoning));
             payload = tool_search_continue_payload_batch(&payload, &round_text, &searches);
             empty_tool_result_retries = 0;
             if !parallel_web_searches.is_empty() {
@@ -1018,6 +1015,7 @@ pub(super) async fn collect_nonstream_rounds(
             Vec::new()
         };
         if !search_uses.is_empty() {
+            accumulated_thinking.push(decoded.take_thinking(accumulated_server_events.len()));
             let round_text = std::mem::take(&mut decoded.text);
             let mut preceding_text = std::mem::take(&mut accumulated_text);
             preceding_text.push_str(&round_text);
@@ -1035,8 +1033,7 @@ pub(super) async fn collect_nonstream_rounds(
                         search_use.input.clone(),
                     ));
                 }
-                accumulated_reasoning.push_str(&decoded.reasoning);
-                decoded.reasoning = accumulated_reasoning;
+                decoded.prior_thinking = accumulated_thinking;
                 decoded.tool_searches = accumulated_searches;
                 decoded.web_searches = accumulated_web_searches;
                 decoded.claude_server_events = accumulated_server_events;
@@ -1117,7 +1114,6 @@ pub(super) async fn collect_nonstream_rounds(
                 search_error = searches.iter().any(|(_, trace)| trace.error.is_some()),
                 "proxy Kiro MCP web search batch executed"
             );
-            accumulated_reasoning.push_str(&std::mem::take(&mut decoded.reasoning));
             payload = web_search_continue_payload_batch(&payload, &round_text, &searches);
             empty_tool_result_retries = 0;
             merge_round_usage(&mut accumulated_usage, &decoded.usage);
@@ -1163,9 +1159,8 @@ pub(super) async fn collect_nonstream_rounds(
             || round >= config.features.auto_continue_rounds.min(30)
         {
             accumulated_text.push_str(&decoded.text);
-            accumulated_reasoning.push_str(&decoded.reasoning);
             decoded.text = accumulated_text;
-            decoded.reasoning = accumulated_reasoning;
+            decoded.prior_thinking = accumulated_thinking;
             decoded.tool_searches = accumulated_searches;
             decoded.web_searches = accumulated_web_searches;
             decoded.claude_server_events = accumulated_server_events;
@@ -1198,9 +1193,20 @@ pub(super) async fn collect_nonstream_rounds(
             })
             .collect();
         let round_text = std::mem::take(&mut decoded.text);
-        accumulated_text.push_str(&round_text);
-        accumulated_reasoning.push_str(&std::mem::take(&mut decoded.reasoning));
+        let mut thinking = decoded.take_thinking(accumulated_server_events.len());
         payload = crosslane_translate::auto_continue_payload(&payload, &round_text, uses);
+        if effective_thinking
+            && payload
+                .model_request_intent
+                .as_ref()
+                .is_some_and(|intent| intent.crs_native_messages)
+        {
+            // Messages must show this text before the next round's thinking.
+            thinking.following_text = round_text;
+        } else {
+            accumulated_text.push_str(&round_text);
+        }
+        accumulated_thinking.push(thinking);
         empty_tool_result_retries = 0;
         tracing::info!(
             trace_id,
