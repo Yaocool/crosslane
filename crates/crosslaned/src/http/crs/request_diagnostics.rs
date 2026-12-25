@@ -66,6 +66,10 @@ pub(in crate::http) fn log_generation_request(
         current_tool_results = current.user_input_message_context.as_ref().map_or(0, |context| context.tool_results.len()),
         current_tools = current.user_input_message_context.as_ref().map_or(0, |context| context.tools.len()),
         has_additional_model_fields = payload.additional_model_request_fields.is_some(),
+        thinking_requested = payload.model_request_intent.as_ref().is_some_and(|intent| intent.thinking_requested()),
+        thinking_enabled = payload.thinking_enabled(),
+        thinking_summary_omitted = payload.thinking_summary_omitted(),
+        tagged_summary_requested = payload.thinking_enabled() && payload.mapped_summary_requested(),
         "prepared logical Kiro request; fingerprint excludes profile and random conversation identifiers"
     );
 }

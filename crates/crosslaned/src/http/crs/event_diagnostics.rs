@@ -131,6 +131,9 @@ pub(crate) struct KiroEventDiagnostics<'a> {
     assistant_bytes: u64,
     tool_input_bytes: u64,
     reasoning_bytes: u64,
+    reasoning_may_be_ellipsis: bool,
+    has_reasoning_signature: bool,
+    has_redacted_thinking: bool,
     other_object_fields: u64,
     finished: Cell<bool>,
     info_only: bool,
@@ -167,6 +170,9 @@ impl<'a> KiroEventDiagnostics<'a> {
             assistant_bytes: 0,
             tool_input_bytes: 0,
             reasoning_bytes: 0,
+            reasoning_may_be_ellipsis: true,
+            has_reasoning_signature: false,
+            has_redacted_thinking: false,
             other_object_fields: 0,
             finished: Cell::new(false),
             info_only: false,
@@ -196,8 +202,17 @@ impl<'a> KiroEventDiagnostics<'a> {
                     .saturating_add(input_delta.len() as u64);
                 "tool_use"
             }
-            KiroEvent::Reasoning { content, .. } => {
+            KiroEvent::Reasoning {
+                content,
+                signature,
+                redacted_content,
+            } => {
                 self.reasoning_bytes = self.reasoning_bytes.saturating_add(content.len() as u64);
+                // Recognize both "…" and fragmented "..." without retaining text.
+                self.reasoning_may_be_ellipsis &= self.reasoning_bytes <= 3
+                    && (content == "…" || content.bytes().all(|byte| byte == b'.'));
+                self.has_reasoning_signature |= signature.is_some();
+                self.has_redacted_thinking |= redacted_content.is_some();
                 "reasoning"
             }
             KiroEvent::TaggedSummary { .. } => "tagged_summary",
@@ -272,11 +287,17 @@ impl<'a> KiroEventDiagnostics<'a> {
             "assistant_bytes": self.assistant_bytes,
             "tool_input_bytes": self.tool_input_bytes,
             "reasoning_bytes": self.reasoning_bytes,
+            "reasoning_only_ellipsis": self.reasoning_bytes == 3 && self.reasoning_may_be_ellipsis,
+            "has_reasoning_signature": self.has_reasoning_signature,
+            "has_redacted_thinking": self.has_redacted_thinking,
             "other_object_fields": self.other_object_fields,
             "filtered_output": decoded.map(|decoded| json!({
                 "text_bytes": decoded.text.len(),
                 "tool_count": decoded.tools.len(),
                 "reasoning_bytes": decoded.reasoning.len(),
+                "tagged_summary_bytes": decoded.tagged_summary.len(),
+                "has_reasoning_signature": decoded.reasoning_signature.is_some(),
+                "has_redacted_thinking": !decoded.redacted_thinking.is_empty(),
                 "citation_count": decoded.citations.len(),
                 "has_stop_reason": decoded.stop_reason.is_some(),
                 "has_stop_sequence": decoded.stop_sequence.is_some(),
@@ -523,6 +544,7 @@ mod tests {
         let decoded = DecodedResponse {
             text: "private filtered text".into(),
             reasoning: "private reasoning".into(),
+            reasoning_signature: Some("private signature".into()),
             stop_reason: Some("private terminal reason".into()),
             ..Default::default()
         };
@@ -532,7 +554,44 @@ mod tests {
             decoded.text.len()
         );
         assert_eq!(snapshot["filtered_output"]["has_stop_reason"], true);
+        assert_eq!(snapshot["filtered_output"]["has_reasoning_signature"], true);
         assert!(!snapshot.to_string().contains("private"));
+    }
+
+    #[test]
+    fn three_bytes_are_not_always_an_ellipsis() {
+        for (summary, expected) in [
+            ("...", true),
+            ("…", true),
+            ("中", false),
+            ("", false),
+            ("..", false),
+            ("...more", false),
+        ] {
+            let mut diagnostics = diagnostics();
+            for part in summary.chars() {
+                diagnostics.observe(&KiroEvent::Reasoning {
+                    content: part.to_string(),
+                    signature: None,
+                    redacted_content: None,
+                });
+            }
+            diagnostics.observe(&KiroEvent::Reasoning {
+                content: String::new(),
+                signature: Some("private signature".into()),
+                redacted_content: Some("private opaque data".into()),
+            });
+            let snapshot = diagnostics.snapshot(Some(&DecodedResponse::default()), "complete");
+            assert_eq!(snapshot["reasoning_only_ellipsis"], expected, "{summary}");
+            assert_eq!(snapshot["has_reasoning_signature"], true);
+            assert_eq!(snapshot["has_redacted_thinking"], true);
+            assert_eq!(snapshot["filtered_output"]["has_redacted_thinking"], false);
+            assert_eq!(
+                snapshot["filtered_output"]["has_reasoning_signature"],
+                false
+            );
+            assert!(!snapshot.to_string().contains("private"));
+        }
     }
 
     #[test]
