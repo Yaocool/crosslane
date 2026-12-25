@@ -1,6 +1,32 @@
 use super::*;
 use serde_json::{json, Value};
 
+async fn post_thinking_request(
+    client: &reqwest::Client,
+    daemon: &Daemon,
+    port: u16,
+    route: &str,
+    request: &Value,
+) -> reqwest::Response {
+    client
+        .post(format!("http://127.0.0.1:{port}/v1/{route}"))
+        .bearer_auth(daemon.api_key.as_deref().unwrap())
+        .header("x-api-key", daemon.api_key.as_deref().unwrap())
+        .header("anthropic-version", "2023-06-01")
+        .header(
+            "user-agent",
+            if route.starts_with("messages") {
+                "claude-cli/2.1.235 (external, e2e)"
+            } else {
+                "codex_cli_rs/0.1.0"
+            },
+        )
+        .json(request)
+        .send()
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn thinking_markup_survives_interleaved_usage_across_http_protocols() {
     let _http_guard = HTTP_TEST_LOCK.lock().await;
@@ -54,23 +80,7 @@ async fn thinking_markup_survives_interleaved_usage_across_http_protocols() {
                         json!({"type":"disabled"})
                     };
                 }
-                let response = client
-                    .post(format!("http://127.0.0.1:{port}/v1/{route}"))
-                    .bearer_auth(daemon.api_key.as_deref().unwrap())
-                    .header("x-api-key", daemon.api_key.as_deref().unwrap())
-                    .header("anthropic-version", "2023-06-01")
-                    .header(
-                        "user-agent",
-                        if route == "messages" {
-                            "claude-cli/2.1.235 (external, e2e)"
-                        } else {
-                            "codex_cli_rs/0.1.0"
-                        },
-                    )
-                    .json(&request)
-                    .send()
-                    .await
-                    .unwrap();
+                let response = post_thinking_request(&client, &daemon, port, route, &request).await;
                 let status = response.status();
                 let body = response.text().await.unwrap();
                 let context = format!("route={route}, stream={stream}, thinking={enabled}: {body}");
@@ -222,21 +232,7 @@ async fn haiku_without_native_controls_succeeds_while_supported_models_keep_thin
                     request["max_tokens"] = json!(4096);
                     request["thinking"] = json!({"type":"enabled","budget_tokens":1024});
                 }
-                let user_agent = if route == "messages" {
-                    "claude-cli/2.1.235 (external, e2e)"
-                } else {
-                    "codex_cli_rs/0.1.0"
-                };
-                let response = client
-                    .post(format!("http://127.0.0.1:{port}/v1/{route}"))
-                    .bearer_auth(daemon.api_key.as_deref().unwrap())
-                    .header("x-api-key", daemon.api_key.as_deref().unwrap())
-                    .header("anthropic-version", "2023-06-01")
-                    .header("user-agent", user_agent)
-                    .json(&request)
-                    .send()
-                    .await
-                    .unwrap();
+                let response = post_thinking_request(&client, &daemon, port, route, &request).await;
                 let status = response.status();
                 let body = response.text().await.unwrap();
                 assert_eq!(
@@ -274,6 +270,803 @@ async fn haiku_without_native_controls_succeeds_while_supported_models_keep_thin
             payload.get("additionalModelRequestFields").is_some(),
             index >= 6
         );
+    }
+    daemon.stop().await;
+}
+
+const TERRA: &str = "gpt-5.6-terra";
+const CLIENT_MODEL: &str = "claude-opus-5-6";
+
+async fn mapped_terra(mock: &MockServer) -> (Daemon, u16) {
+    let schema = json!({"properties":{"reasoning":{"properties":{"effort":{
+        "enum":["none","low","medium","high","xhigh","max"]
+    }}}}});
+    mapped_kiro(
+        mock,
+        TERRA,
+        schema,
+        ModelMappingRule {
+            name: "claude-to-terra".into(),
+            source_models: vec!["claude-*".into()],
+            target_models: vec![TERRA.into()],
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn mapped_kiro(
+    mock: &MockServer,
+    model: &str,
+    schema: Value,
+    rule: ModelMappingRule,
+) -> (Daemon, u16) {
+    Mock::given(method("GET"))
+        .and(path("/ListAvailableModels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models":[
+            {"modelId":model,"additionalModelRequestFieldsSchema":schema}
+        ]})))
+        .mount(mock)
+        .await;
+    let port = unused_tcp_port();
+    let daemon =
+        Daemon::start_http(port, &format!("{}/generateAssistantResponse", mock.uri())).await;
+    model_policy::configure(&daemon, |config| config.model_mapping.push(rule)).await;
+    expect_ok(
+        daemon
+            .call(
+                "account.import",
+                json!({"accounts":[{
+                    "id":"acc_55555555", "email":"terra@example.com", "machine_id":"5".repeat(64),
+                    "credentials":{"access_token":"terra-test-token","region":"us-east-1",
+                        "expires_at":4_000_000_000i64,"auth_method":"idc"},
+                    "subscription":{"kind":"pro"}, "created_at":1
+                }]}),
+            )
+            .await,
+    );
+    let models = expect_ok(daemon.call("models", json!({})).await);
+    assert_eq!(models[0]["modelId"], model);
+    (daemon, port)
+}
+
+#[tokio::test]
+async fn mapped_gpt_to_claude_thinking_uses_the_resolved_model_across_protocols() {
+    let _http_guard = HTTP_TEST_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    let sonnet = "claude-sonnet-4.6";
+    let schema = json!({"properties":{
+        "thinking":{"properties":{
+            "type":{"enum":["adaptive","disabled"]},
+            "display":{"enum":["summarized","omitted"]}
+        }},
+        "output_config":{"properties":{"effort":{"enum":["low","medium","high","max"]}}}
+    }});
+    let (daemon, port) = mapped_kiro(
+        &mock,
+        sonnet,
+        schema,
+        ModelMappingRule {
+            name: "gpt-to-claude".into(),
+            source_models: vec!["gpt-*".into()],
+            target_models: vec![sonnet.into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/generateAssistantResponse"))
+        .respond_with(move |call: &wiremock::Request| {
+            let wire: Value = serde_json::from_slice(&call.body).unwrap();
+            let user = &wire["conversationState"]["currentMessage"]["userInputMessage"];
+            let prompt = user["content"].as_str().unwrap();
+            assert_eq!(user["modelId"], sonnet);
+            assert!(!prompt.contains("<thinking>"));
+            if prompt.ends_with("disabled") || prompt.ends_with("denied") {
+                assert!(wire.get("additionalModelRequestFields").is_none());
+            } else {
+                assert_eq!(
+                    wire["additionalModelRequestFields"],
+                    json!({
+                        "thinking":{"type":"adaptive","display":"summarized"},
+                        "output_config":{"effort":"high"}
+                    })
+                );
+            }
+            // Send unsolicited text even on opt-out to exercise the response filter.
+            let mut events = Vec::new();
+            if !prompt.ends_with("empty") {
+                let text = if prompt.ends_with("dots") {
+                    "..."
+                } else {
+                    "native summary"
+                };
+                events.extend(event_stream_frame(
+                    "reasoningContentEvent",
+                    json!({
+                        "text":text,"signature":"signed-by-upstream"
+                    }),
+                ));
+            }
+            events.extend(generation_body("answer"));
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/vnd.amazon.eventstream")
+                .set_body_bytes(events)
+        })
+        .expect(48)
+        .mount(&mock)
+        .await;
+    let client = reqwest::Client::new();
+    let alias = "claude-sonnet-4-6";
+    for (target, case) in [
+        (sonnet, "native"),
+        (sonnet, "hidden"),
+        (alias, "native"),
+        (alias, "dots"),
+        (alias, "empty"),
+        (alias, "hidden"),
+        (alias, "disabled"),
+        (alias, "denied"),
+    ] {
+        if target == alias && matches!(case, "native" | "denied") {
+            model_policy::configure(&daemon, |config| {
+                config.model_mapping.last_mut().unwrap().target_models = vec![target.into()];
+                config.features.thinking_output_format =
+                    crosslane_core::config::ThinkingOutputFormat::Openai;
+                if case == "denied" {
+                    config.model_thinking_mode.insert(sonnet.into(), false);
+                }
+            })
+            .await;
+        }
+        for stream in [false, true] {
+            for route in ["messages", "chat/completions", "responses"] {
+                let request = mapped_gpt_request(route, case, stream);
+                let response = post_thinking_request(&client, &daemon, port, route, &request).await;
+                let status = response.status();
+                let body = response.text().await.unwrap();
+                let context = format!("{route} target={target} {case} stream={stream}: {body}");
+                assert_eq!(status, 200, "{context}");
+                assert!(
+                    body.contains(TERRA) && !body.contains("claude-sonnet"),
+                    "{context}"
+                );
+                assert!(body.contains("answer"), "{context}");
+                assert_eq!(
+                    body.contains("native summary"),
+                    case == "native",
+                    "{context}"
+                );
+                assert_eq!(
+                    body.contains("..."),
+                    case == "dots" && route != "responses",
+                    "{context}"
+                );
+                assert_eq!(
+                    body.contains("signed-by-upstream"),
+                    route == "messages" && matches!(case, "native" | "dots" | "hidden"),
+                    "{context}"
+                );
+                if case == "native" {
+                    let expected = match route {
+                        "messages" if stream => "thinking_delta",
+                        "messages" => r#""thinking":"native summary""#,
+                        "responses" if stream => "response.reasoning_summary_part.added",
+                        "responses" => r#""type":"summary_text""#,
+                        _ if target == sonnet => "<thinking>native summary",
+                        _ => r#""reasoning_content":"native summary""#,
+                    };
+                    assert!(body.contains(expected), "{context}");
+                } else if route == "responses" {
+                    assert!(!body.contains(r#""type":"reasoning""#), "{context}");
+                } else if route == "chat/completions" {
+                    assert!(!body.contains("<thinking></thinking>"), "{context}");
+                    if case == "hidden" {
+                        assert!(
+                            !body.contains("<thinking>") && !body.contains("reasoning_content"),
+                            "{context}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    daemon.stop().await;
+}
+
+fn mapped_gpt_request(route: &str, case: &str, stream: bool) -> Value {
+    let effort = if case == "disabled" { "none" } else { "high" };
+    if route == "responses" {
+        let summary = if case == "hidden" { "none" } else { "auto" };
+        return json!({"model":TERRA,"stream":stream,"store":false,"input":case,
+            "reasoning":{"effort":effort,"summary":summary}});
+    }
+    let mut request = json!({"model":TERRA,"stream":stream,"max_tokens":4096,
+        "messages":[{"role":"user","content":case}]});
+    if case == "hidden" {
+        request["thinking"] = json!({"type":"adaptive","display":"omitted"});
+    } else if route.starts_with("messages") {
+        request["thinking"] = if case == "disabled" {
+            json!({"type":"disabled"})
+        } else {
+            json!({"type":"adaptive"})
+        };
+    } else {
+        request["reasoning_effort"] = json!(effort);
+    }
+    request
+}
+
+#[tokio::test]
+async fn mapped_terra_count_tokens_includes_the_hint_only_for_ordinary_generation() {
+    let _http_guard = HTTP_TEST_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    let (daemon, port) = mapped_terra(&mock).await;
+    let client = reqwest::Client::new();
+    for (prompt, compaction) in [
+        ("Please summarize this conversation.", false),
+        ("Your task is to create a detailed summary of the conversation so far, preserving requirements. Return <summary>...</summary>.", true),
+    ] {
+        let mut counts = Vec::new();
+        for mode in ["disabled", "adaptive"] {
+            let request = json!({"model":CLIENT_MODEL, "max_tokens":8192,
+                "messages":[{"role":"user","content":prompt}],
+                "thinking":{"type":mode}});
+            let response = post_thinking_request(&client, &daemon, port, "messages/count_tokens", &request).await;
+            let status = response.status();
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(status, 200, "{body}");
+            counts.push(body["input_tokens"].as_u64().unwrap());
+        }
+        if compaction {
+            assert_eq!(counts[0], counts[1], "{prompt}");
+        } else {
+            assert!(counts[1] > counts[0], "{prompt}: {counts:?}");
+        }
+    }
+    daemon.stop().await;
+}
+
+async fn terra_messages(daemon: &Daemon, port: u16, request: &Value, status: u16) -> String {
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .header("x-api-key", daemon.api_key.as_deref().unwrap())
+        .header("anthropic-version", "2023-06-01")
+        .header("user-agent", "claude-cli/2.1.235 (external, e2e)")
+        .json(request)
+        .send()
+        .await
+        .unwrap();
+    assert!(!format!("{:?}", response.headers())
+        .to_ascii_lowercase()
+        .contains(TERRA));
+    let actual = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(actual, status, "{body}");
+    assert!(!body.to_ascii_lowercase().contains(TERRA), "{body}");
+    assert!(!body.contains("claude-to-terra"), "{body}");
+    body
+}
+
+#[tokio::test]
+async fn mapped_terra_thinking_round_trips_unsigned_native_summaries() {
+    let _http_guard = HTTP_TEST_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    let (daemon, port) = mapped_terra(&mock).await;
+    let mut events = event_stream_frame("reasoningContentEvent", json!({"text":"summary"}));
+    events.extend(generation_body("answer"));
+    Mock::given(method("POST"))
+        .and(path("/generateAssistantResponse"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/vnd.amazon.eventstream")
+                .set_body_bytes(events),
+        )
+        .expect(3)
+        .mount(&mock)
+        .await;
+    let mut request = json!({
+        "model":CLIENT_MODEL,"max_tokens":8192,"thinking":{"type":"adaptive","display":"updates"},
+        "output_config":{"effort":"high"},"messages":[{"role":"user","content":"first"}]
+    });
+    let body = terra_messages(&daemon, port, &request, 200).await;
+    let result: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(result["model"], CLIENT_MODEL);
+    assert_eq!(result["type"], "message");
+    assert_eq!(result["stop_reason"], "end_turn");
+    assert!(result.get("reasoning").is_none());
+    assert_eq!(
+        result["content"],
+        json!([
+            {"type":"thinking","thinking":"summary","signature":""},
+            {"type":"text","text":"answer"}
+        ])
+    );
+    request["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":result["content"]}),
+        json!({"role":"user","content":"follow up"}),
+    ]);
+    request["stream"] = json!(true);
+    let sse = terra_messages(&daemon, port, &request, 200).await;
+    assert!(
+        sse.contains(r#""thinking":"summary""#) && sse.contains("thinking_delta"),
+        "{sse}"
+    );
+    assert!(!sse.contains("signature_delta") && !sse.contains("<thinking>"));
+    let start = sse
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .find(|event| event["type"] == "message_start")
+        .unwrap();
+    assert_eq!(start["message"]["model"], CLIENT_MODEL);
+    assert!(!sse.contains("reasoning_content"));
+    request["thinking"] = json!({"type":"disabled"});
+    let disabled = terra_messages(&daemon, port, &request, 200).await;
+    assert!(!disabled.contains("summary") && !disabled.contains("thinking_delta"));
+    let requests = mock.received_requests().await.unwrap();
+    for (index, call) in requests.iter().filter(|r| r.method == "POST").enumerate() {
+        let wire: Value = serde_json::from_slice(&call.body).unwrap();
+        assert_eq!(
+            wire["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
+            TERRA
+        );
+        assert!(!wire["conversationState"]["history"]
+            .to_string()
+            .contains("summary"));
+        let current = wire["conversationState"]["currentMessage"]["userInputMessage"]["content"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            current.matches("<thinking>").count(),
+            usize::from(index < 2)
+        );
+        if index < 2 {
+            assert_eq!(
+                wire["additionalModelRequestFields"],
+                json!({"reasoning":{"effort":"high"}})
+            );
+        } else {
+            assert!(wire.get("additionalModelRequestFields").is_none());
+        }
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn mapped_terra_thinking_keeps_signatures_scoped_to_their_own_round() {
+    let _http_guard = HTTP_TEST_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    let (daemon, port) = mapped_terra(&mock).await;
+    model_policy::configure(&daemon, |config| config.features.auto_continue_rounds = 1).await;
+    Mock::given(method("POST"))
+        .and(path("/generateAssistantResponse"))
+        .respond_with(|call: &wiremock::Request| {
+            let wire: Value = serde_json::from_slice(&call.body).unwrap();
+            let prompt = wire["conversationState"]["currentMessage"]["userInputMessage"]["content"]
+                .as_str().unwrap();
+            let mut frames = if prompt.ends_with("first turn") {
+                let mut frames = event_stream_frame("reasoningContentEvent",
+                    json!({"text":"...","signature":"first-sig"}));
+                frames.extend(event_stream_frame("assistantResponseEvent",
+                    json!({"content":"<thinking>overview</thinking>"})));
+                if prompt.ends_with("text before first turn") {
+                    frames.extend(event_stream_frame("assistantResponseEvent",json!({"content":"working"})));
+                }
+                frames.extend(event_stream_frame("toolUseEvent",
+                    json!({"toolUseId":"internal-step","name":"internal_step","input":"{}","stop":true})));
+                frames
+            } else {
+                let mut frames = event_stream_frame("reasoningContentEvent",
+                    json!({"text":"final summary","signature":"second-sig"}));
+                frames.extend(event_stream_frame("assistantResponseEvent",json!({"content":"answer"})));
+                frames
+            };
+            frames.extend(event_stream_frame("messageMetadataEvent", json!({
+                "usage":{"inputTokens":100,"outputTokens":20,"creditsConsumed":0.01}
+            })));
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/vnd.amazon.eventstream")
+                .set_body_bytes(frames)
+        })
+        .expect(8)
+        .mount(&mock).await;
+    for (prompt, has_text) in [("first turn", false), ("text before first turn", true)] {
+        for stream in [false, true] {
+            let request = json!({
+                "model":CLIENT_MODEL,"max_tokens":8192,"stream":stream,
+                "thinking":{"type":"adaptive"},"messages":[{"role":"user","content":prompt}]
+            });
+            let body = terra_messages(&daemon, port, &request, 200).await;
+            let blocks = if stream {
+                let mut blocks = Vec::new();
+                for event in body
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                {
+                    if event["type"] == "content_block_start" {
+                        blocks.push(event["content_block"].clone());
+                    } else if event["type"] == "content_block_delta" {
+                        let i = event["index"].as_u64().unwrap() as usize;
+                        for field in ["thinking", "signature", "text"] {
+                            if let Some(part) = event["delta"][field].as_str() {
+                                blocks[i][field] = json!(format!(
+                                    "{}{part}",
+                                    blocks[i][field].as_str().unwrap_or_default()
+                                ));
+                            }
+                        }
+                    }
+                }
+                Value::Array(blocks)
+            } else {
+                serde_json::from_str::<Value>(&body).unwrap()["content"].clone()
+            };
+            let mut expected = vec![
+                json!({"type":"thinking","thinking":"overview","signature":""}),
+                json!({"type":"thinking","thinking":"","signature":"first-sig"}),
+            ];
+            if has_text {
+                expected.push(json!({"type":"text","text":"working"}));
+            }
+            expected.extend([
+                json!({"type":"thinking","thinking":"final summary","signature":"second-sig"}),
+                json!({"type":"text","text":"answer"}),
+            ]);
+            assert_eq!(blocks, Value::Array(expected), "{body}");
+        }
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn mapped_gpt_errors_hide_the_kiro_target_in_all_protocols() {
+    let _http_guard = HTTP_TEST_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    let sonnet = "claude-sonnet-4.6";
+    let (daemon, port) = mapped_kiro(
+        &mock,
+        sonnet,
+        Value::Null,
+        ModelMappingRule {
+            name: "gpt-to-claude".into(),
+            source_models: vec!["gpt-*".into()],
+            target_models: vec![sonnet.into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/generateAssistantResponse"))
+        .respond_with(|call: &wiremock::Request| {
+            let wire: Value = serde_json::from_slice(&call.body).unwrap();
+            let message = json!({"message":"Invalid request for model claude-sonnet-4.6"});
+            if wire["conversationState"]["currentMessage"]["userInputMessage"]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("late")
+            {
+                let mut frames = event_stream_frame(
+                    "assistantResponseEvent",
+                    json!({"content":"partial answer"}),
+                );
+                frames.extend(event_stream_frame("validationError", message));
+                return ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/vnd.amazon.eventstream")
+                    .set_body_bytes(frames);
+            }
+            ResponseTemplate::new(400).set_body_json(message)
+        })
+        .expect(12)
+        .mount(&mock)
+        .await;
+    let client = reqwest::Client::new();
+    for stage in ["early", "late", "policy"] {
+        if stage == "policy" {
+            model_policy::configure(&daemon, |config| {
+                config.models.disabled = vec![sonnet.into()]
+            })
+            .await;
+        }
+        for route in [
+            "messages",
+            "chat/completions",
+            "responses",
+            "messages/count_tokens",
+        ] {
+            if route == "messages/count_tokens" && stage != "policy" {
+                continue;
+            }
+            for stream in [false, true] {
+                if route == "messages/count_tokens" && stream {
+                    continue;
+                }
+                let request = mapped_gpt_request(route, stage, stream);
+                let response = post_thinking_request(&client, &daemon, port, route, &request).await;
+                let body = response.text().await.unwrap();
+                let context = format!("{route} {stage} stream={stream}: {body}");
+                assert!(
+                    body.contains("error") || body.contains("response.failed"),
+                    "{context}"
+                );
+                assert!(!body.contains(sonnet), "{context}");
+                if stage == "policy" {
+                    assert!(body.contains("model_disabled"), "{context}");
+                } else if stage == "late" && stream {
+                    assert!(body.contains("partial answer"), "{context}");
+                }
+                if body.contains("Invalid request for model") {
+                    assert!(
+                        body.contains(&format!("Invalid request for model {TERRA}")),
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn mapped_terra_errors_keep_the_client_model_in_json_and_sse() {
+    let _http_guard = HTTP_TEST_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    let (daemon, port) = mapped_terra(&mock).await;
+    let failure = "Invalid request for model GPT-5.6-Terra";
+    Mock::given(method("POST"))
+        .and(path("/generateAssistantResponse"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"message":failure})))
+        .mount(&mock)
+        .await;
+    for stream in [false, true] {
+        let request = json!({
+            "model":CLIENT_MODEL,"max_tokens":8192,"stream":stream,
+            "thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"test"}]
+        });
+        let status = if cfg!(feature = "crs") && stream {
+            200
+        } else {
+            400
+        };
+        let body = terra_messages(&daemon, port, &request, status).await;
+        assert!(
+            body.contains("invalid_request_error") && body.contains(CLIENT_MODEL),
+            "{body}"
+        );
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn mapped_terra_thinking_preserves_short_text_and_opaque_content_separately() {
+    let _http_guard = HTTP_TEST_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    let (daemon, port) = mapped_terra(&mock).await;
+    Mock::given(method("POST"))
+        .and(path("/generateAssistantResponse"))
+        .respond_with(|call: &wiremock::Request| {
+            let wire: Value = serde_json::from_slice(&call.body).unwrap();
+            assert_eq!(
+                wire["additionalModelRequestFields"],
+                json!({"reasoning":{"effort":"high"}})
+            );
+            let mut frames = Vec::new();
+            if wire["conversationState"]["currentMessage"]["userInputMessage"]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("short")
+            {
+                frames.extend(event_stream_frame(
+                    "reasoningContentEvent",
+                    json!({"text":"...","signature":"opaque-signature"}),
+                ));
+            }
+            for data in ["YWJj", "ZA=="] {
+                frames.extend(event_stream_frame(
+                    "reasoningContentEvent",
+                    json!({"redactedContent":data}),
+                ));
+            }
+            frames.extend(generation_body("answer"));
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/vnd.amazon.eventstream")
+                .set_body_bytes(frames)
+        })
+        .mount(&mock)
+        .await;
+    for stream in [false, true] {
+        for (content, display, visible) in [
+            ("short", "summarized", true),
+            ("short", "omitted", false),
+            ("empty", "summarized", false),
+        ] {
+            let request = json!({
+                "model":CLIENT_MODEL,"max_tokens":8192,"stream":stream,
+                "thinking":{"type":"adaptive","display":display},"messages":[{"role":"user","content":content}]
+            });
+            let body = terra_messages(&daemon, port, &request, 200).await;
+            assert_eq!(body.contains(r#""thinking":"...""#), visible, "{body}");
+            assert_eq!(
+                body.contains("opaque-signature"),
+                content == "short",
+                "{body}"
+            );
+            assert_eq!(body.matches("redacted_thinking").count(), 2, "{body}");
+            assert!(
+                body.contains(r#""data":"YWJj""#) && body.contains(r#""data":"ZA==""#),
+                "{body}"
+            );
+            if content == "empty" {
+                assert!(
+                    !body.contains(r#""type":"thinking""#) && !body.contains("thinking_delta"),
+                    "{body}"
+                );
+            }
+            assert!(body.contains("answer"));
+        }
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn mapped_terra_keeps_the_original_alias_on_late_stream_errors() {
+    let _http_guard = HTTP_TEST_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    let (daemon, port) = mapped_terra(&mock).await;
+    let mut events = event_stream_frame(
+        "assistantResponseEvent",
+        json!({"content":"partial answer"}),
+    );
+    events.extend(event_stream_frame(
+        "validationError",
+        json!({"message":"Invalid request for model gpt-5.6-terra"}),
+    ));
+    Mock::given(method("POST"))
+        .and(path("/generateAssistantResponse"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/vnd.amazon.eventstream")
+                .set_body_bytes(events),
+        )
+        .mount(&mock)
+        .await;
+    let request = json!({
+        "model":CLIENT_MODEL,"max_tokens":8192,"stream":true,
+        "thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"test"}]
+    });
+    let body = terra_messages(&daemon, port, &request, 200).await;
+    assert!(
+        body.contains("partial answer") && body.contains("event: error"),
+        "{body}"
+    );
+    assert!(
+        body.contains("Invalid request for model claude-opus-5-6"),
+        "{body}"
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn mapped_terra_thinking_uses_a_public_summary_when_native_text_is_missing() {
+    let _http_guard = HTTP_TEST_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    let (daemon, port) = mapped_terra(&mock).await;
+    Mock::given(method("POST"))
+        .and(path("/generateAssistantResponse"))
+        .respond_with(|call: &wiremock::Request| {
+            let wire: Value = serde_json::from_slice(&call.body).unwrap();
+            let current = &wire["conversationState"]["currentMessage"]["userInputMessage"];
+            assert_eq!(current["modelId"], TERRA);
+            let prompt = current["content"].as_str().unwrap();
+            assert_eq!(prompt.matches("<thinking>").count(), 1);
+            assert_eq!(
+                wire["additionalModelRequestFields"],
+                json!({"reasoning":{"effort":"high"}})
+            );
+            let mut frames = Vec::new();
+            if prompt.ends_with("dots") {
+                for part in [".", ".."] {
+                    frames.extend(event_stream_frame(
+                        "reasoningContentEvent",
+                        json!({"text":part}),
+                    ));
+                }
+                frames.extend(event_stream_frame(
+                    "reasoningContentEvent",
+                    json!({"signature":"native-sig"}),
+                ));
+            } else if prompt.ends_with("native") {
+                frames.extend(event_stream_frame(
+                    "reasoningContentEvent",
+                    json!({"text":"已有摘要","signature":"native-sig"}),
+                ));
+            } else if prompt.ends_with("alternate") {
+                frames.extend(event_stream_frame(
+                    "reasoningContentEvent",
+                    json!({"text":"...","content":"已有摘要","signature":"native-sig"}),
+                ));
+            }
+            for part in ["<thi", "nking>先比较输入", "和输出。</think", "ing>\n"] {
+                frames.extend(event_stream_frame(
+                    "assistantResponseEvent",
+                    json!({"content":part}),
+                ));
+            }
+            frames.extend(generation_body("最终回答"));
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/vnd.amazon.eventstream")
+                .set_body_bytes(frames)
+        })
+        .expect(8)
+        .mount(&mock)
+        .await;
+    for stream in [false, true] {
+        for kind in ["dots", "empty", "native", "alternate"] {
+            let request = json!({
+                "model":CLIENT_MODEL,"max_tokens":8192,"stream":stream,
+                "thinking":{"type":"adaptive","display":"updates"},
+                "messages":[{"role":"user","content":kind}]
+            });
+            let body = terra_messages(&daemon, port, &request, 200).await;
+            assert!(
+                !body.contains("<thinking>")
+                    && !body.contains("</thinking>")
+                    && !body.contains("..."),
+                "{body}"
+            );
+            let has_native = matches!(kind, "native" | "alternate");
+            let summary = if has_native {
+                "已有摘要"
+            } else {
+                "先比较输入和输出。"
+            };
+            let has_sig = kind != "empty";
+            assert_eq!(body.contains("native-sig"), has_sig, "{body}");
+            if stream {
+                let events: Vec<Value> = body
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|data| serde_json::from_str(data).unwrap())
+                    .collect();
+                let deltas = |field: &str| {
+                    events
+                        .iter()
+                        .filter_map(|event| event["delta"][field].as_str())
+                        .collect::<String>()
+                };
+                assert_eq!(deltas("thinking"), summary, "{body}");
+                assert_eq!(deltas("text"), "最终回答", "{body}");
+                if has_sig {
+                    let index = |field: &str| {
+                        events
+                            .iter()
+                            .find(|event| event["delta"][field].is_string())
+                            .unwrap()["index"]
+                            .as_u64()
+                            .unwrap()
+                    };
+                    assert_eq!(
+                        index("thinking") == index("signature"),
+                        has_native,
+                        "{body}"
+                    );
+                }
+                assert!(body.contains("event: message_stop"));
+            } else {
+                let reply: Value = serde_json::from_str(&body).unwrap();
+                let blocks = reply["content"].as_array().unwrap();
+                assert_eq!(
+                    blocks[0],
+                    json!({"type":"thinking","thinking":summary,"signature":if has_native {"native-sig"} else {""} })
+                );
+                assert_eq!(
+                    blocks.last().unwrap(),
+                    &json!({"type":"text","text":"最终回答"})
+                );
+                assert_eq!(blocks.len(), if kind == "dots" { 3 } else { 2 });
+            }
+        }
     }
     daemon.stop().await;
 }
