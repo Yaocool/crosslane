@@ -5,7 +5,7 @@
 本文介绍工具与网页搜索、会话归属、CRS 传输和 Kiro 上游拒绝。服务监听与访问控制见
 [运维指南](startup-and-debugging.zh-CN.md#服务与客户端访问)，缓存、脱敏及压缩见[请求处理](request-processing.zh-CN.md)。
 
-[工具协议](#工具协议) · [账号池不可用](#账号池不可用) · [网页搜索](#网页搜索) · [会话归属](#客户端与会话归属) · [CRS](#claude-relay-service-响应兼容) · [Kiro 端点与拒绝](#kiro-端点与上游拒绝)
+[工具协议](#工具协议) · [思考摘要](#kiro-模型映射下的思考摘要) · [账号池不可用](#账号池不可用) · [网页搜索](#网页搜索) · [会话归属](#客户端与会话归属) · [CRS](#claude-relay-service-响应兼容) · [Kiro 端点与拒绝](#kiro-端点与上游拒绝)
 
 ## 工具协议
 
@@ -19,8 +19,6 @@ Claude 上游不接受工具 schema 根部的 `oneOf`、`allOf`、`anyOf` 时，
 Responses 的 namespace 函数工具和 custom 工具在上游使用唯一名称，返回客户端时恢复原来的 namespace
 和名称。适配层分别对 namespace 和工具名保留 128 字符上限，拼接后的内部名称超过该长度时，
 会在工具声明、历史调用及 tool choice 中统一使用请求内的唯一别名；流式、非流式输出均恢复原字段。
-Claude Code 的 `thinking.display: "updates"` 会适配为上游支持的 `summarized`，
-保留 thinking 设置；`omitted` 仍隐藏思考内容。
 Kiro 工具调用在返回客户端前会校验是否匹配本次请求的工具声明，流式、非流式都适用。
 已知别名恢复原名；客户端明确声明的 hash 名仍合法。未知名称返回
 `upstream_tool_name_mismatch`：非流式为 HTTP 502，流式为错误事件，不切换账号重试，
@@ -29,6 +27,54 @@ Kiro 工具调用在返回客户端前会校验是否匹配本次请求的工具
 代理执行的 Tool Search/Web Search 继续使用服务端工具处理逻辑。
 Copilot Messages 请求会移除上游不支持的 Anthropic `safeguards` 扩展，token counting
 请求也使用相同适配，避免新版 Claude Code 请求被拒绝。
+
+## Kiro 模型映射下的思考摘要
+
+`/v1/messages` 的 JSON 响应和 SSE `message_start` 保留客户端请求的模型 ID。
+在 Messages、Chat Completions 和 Responses 返回给客户端的错误中，Crosslane
+会将映射和解析后的 Kiro 模型 ID 替换为请求的模型 ID。内部诊断保留实际路由信息。
+Crosslane 按实际使用的 Kiro 模型选择推理参数。目标 Claude 模型支持摘要展示时，
+Claude Code 的 `thinking.display: "updates"` 会映射为 `summarized`。
+映射到 GPT-5.6 Terra 时，Kiro 声明的是[推理强度](https://kiro.dev/docs/models/effort/)。
+自适应思考默认转换为 `reasoning.effort: "high"`。提高强度并不保证返回可读摘要。
+
+开启思考时，Crosslane 将上游的摘要文字放入 `thinking` 块或 SSE `thinking_delta` 事件。
+解码 `reasoningContentEvent` 时优先读取 `text`。如果它为空或仅为 `...`、`…`，
+同一事件中有可读文字的 `content` 会优先于占位符。缺少文字时不会自动填入省略号。
+上游没有提供签名时，摘要带有 `signature: ""`，可以随 Messages 历史回传。
+`display: "omitted"` 隐藏文字并保留上游签名。`redacted_thinking` 数据单独传递。
+工具调用触发续轮时，Messages 会按轮次分别返回摘要、签名和脱敏块。
+如果上游摘要为空或只有省略号，无法从签名或不透明数据中还原摘要。
+
+当 Messages 请求从 Claude 映射到 Kiro GPT 且启用可见思考时，Crosslane 会请模型在
+回答开头用 `<thinking>` 块写一句面向用户的处理思路。它与正文在同一次请求中生成，
+共用输出预算。原生摘要为空或仅有 `...`、`…` 时，这句话会作为独立的无签名思考块返回。
+已经收到的可读原生摘要优先。两种情况下都会从正文移除开头的完整摘要块，
+保留其他正文和后文的标签示例。模型没有按要求输出时保留原响应。
+直连 GPT、目标为 Claude、上下文压缩、隐藏或禁用思考的请求都不会追加这段指令。
+本地 `/v1/messages/count_tokens` 估算也遵循相同规则。
+
+GPT 请求映射到 Kiro Claude 时，Crosslane 使用原生摘要。每次请求或重试都会先解析别名，
+例如将 `claude-sonnet-4-6` 解析为 `claude-sonnet-4.6`，再按实际目标判断是否支持思考。
+客户端或管理员的禁用设置仍然生效。支持原生摘要的 Claude 目标会收到
+`thinking.type: "adaptive"`、`thinking.display: "summarized"` 和 `output_config.effort`。
+
+| 接口 | 请求参数示例 | 摘要返回位置 |
+| --- | --- | --- |
+| Messages | `thinking.type: "adaptive"` | `thinking` 块或 `thinking_delta` 事件 |
+| Chat Completions | `reasoning_effort: "high"` | 默认在 `content` 的 `<thinking>` 中，配置 `features.thinking_output_format = "openai"` 后在 `reasoning_content` 中 |
+| Responses | `reasoning.effort: "high"` | `reasoning` 输出项的 `summary`，设置 `reasoning.summary: "none"` 可隐藏 |
+
+如果 Claude 只返回 `...` 或 `…`，Messages 和 Chat 会保留省略号，Responses 会跳过空的
+`reasoning` 输出项。这个映射方向不会额外生成摘要。
+
+启用 CRS 时，可按同一 trace 和轮次核对 `proxy.upstream.logical_request` 的
+`thinking_requested`、`thinking_enabled`、`thinking_summary_omitted`，再对比
+`crs.kiro.round.observed` 中的 `reasoning_bytes` 和 `filtered_output.reasoning_bytes`。
+前者是事件解码后、过滤前的字节数，单个汉字也可能占 3 字节。
+`reasoning_only_ellipsis` 仅在该轮解码后的摘要合起来恰好为 `...` 或 `…` 时为真。
+通过 `tagged_summary_requested` 和 `filtered_output.tagged_summary_bytes`
+可确认是否请求并返回了补充摘要，无需记录正文。
 
 ## 账号池不可用
 

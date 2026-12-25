@@ -6,7 +6,7 @@ This guide covers tools, web search, conversation attribution, CRS transport, an
 upstream refusals. For listeners and access controls, see [operations](startup-and-debugging.md#services-and-client-access);
 for caching, redaction, and compaction, see [request processing](request-processing.md).
 
-[Tool protocols](#tool-protocols) · [Account availability](#account-pool-availability) · [Web search](#web-search) · [Attribution](#anonymous-client-and-conversation-attribution) · [CRS](#claude-relay-service-response-compatibility) · [Kiro endpoints and refusals](#kiro-endpoints-and-upstream-refusals)
+[Tool protocols](#tool-protocols) · [Thinking](#thinking-with-kiro-model-mapping) · [Account availability](#account-pool-availability) · [Web search](#web-search) · [Attribution](#anonymous-client-and-conversation-attribution) · [CRS](#claude-relay-service-response-compatibility) · [Kiro endpoints and refusals](#kiro-endpoints-and-upstream-refusals)
 
 ## Tool protocols
 
@@ -24,9 +24,6 @@ original namespace and name in client output. The adapter bounds namespace and
 leaf name independently to 128 characters. If their flattened internal name is
 longer, it uses a request-scoped alias consistently in declarations, history and
 tool choice; streamed and non-streamed output retain the original fields.
-Claude Code's `thinking.display: "updates"` is adapted to upstream `summarized`
-while retaining thinking settings;
-`omitted` continues to hide thinking output.
 Kiro tool calls are checked against the originating request's tool declarations
 before reaching the client, in both streaming and non-streaming responses.
 Known aliases restore the original name; a hash-looking name explicitly declared
@@ -38,6 +35,67 @@ tool arguments or schemas. Proxy-managed Tool Search/Web Search retain their
 server-tool handling.
 Copilot Messages requests omit the unsupported Anthropic `safeguards` extension,
 including on token-counting requests, so newer Claude Code requests are accepted.
+
+## Thinking with Kiro model mapping
+
+On `/v1/messages`, the JSON response and SSE `message_start` keep the requested
+model ID. In client-facing Messages, Chat Completions and Responses errors,
+Crosslane replaces references to the mapped and resolved Kiro model IDs with
+the requested ID. Internal diagnostics retain the routing details.
+Crosslane chooses reasoning controls for the actual Kiro target.
+For Claude targets that support display settings, Claude Code's
+`thinking.display: "updates"` maps to `summarized`. For GPT-5.6 Terra,
+Kiro advertises [reasoning effort](https://kiro.dev/docs/models/effort/).
+Adaptive thinking defaults to `reasoning.effort: "high"`. Increasing effort
+does not guarantee a readable summary.
+
+When thinking is enabled, Crosslane forwards native summary text in
+`thinking` blocks or SSE `thinking_delta` events. The decoder reads `text` from
+`reasoningContentEvent`. If `text` is empty or just `...` or `…`, it uses readable
+`content` from the same event when available. It never inserts an ellipsis
+for missing text. A summary without an upstream
+signature has `signature: ""` and can be replayed in Messages history.
+`display: "omitted"` hides the summary but preserves any native signature.
+Opaque `redacted_thinking` data stays separate. Across tool calls, each
+generation keeps its own summary, signature and redacted blocks in Messages.
+An empty or ellipsis-only
+upstream summary cannot be expanded from the signature or opaque data.
+
+For Messages requests mapped from a Claude model to a Kiro GPT model with
+visible thinking enabled, Crosslane also asks for a one-sentence public
+overview in a leading `<thinking>` block. This uses the same generation and
+shares its output budget. If native text is absent or just `...` or `…`, the
+proxy returns this overview as a separate unsigned thinking block. Native
+text already received takes precedence. The proxy removes the complete
+leading block from the answer in both cases. It leaves ordinary text and
+later tag examples alone. If the model skips the requested block, Crosslane
+preserves the original response. Direct GPT requests, native Claude targets,
+compaction requests and hidden or disabled thinking skip the extra instruction.
+The local `/v1/messages/count_tokens` estimate follows the same rule.
+
+For GPT requests mapped to Kiro Claude, Crosslane uses the native summary.
+It checks the model selected for each attempt after resolving aliases such as
+`claude-sonnet-4-6` to `claude-sonnet-4.6`. Client and operator opt-outs still apply.
+Supported Claude targets receive `thinking.type: "adaptive"`,
+`thinking.display: "summarized"` and `output_config.effort`.
+
+| Endpoint | Example request setting | Where the summary appears |
+| --- | --- | --- |
+| Messages | `thinking.type: "adaptive"` | `thinking` block or `thinking_delta` |
+| Chat Completions | `reasoning_effort: "high"` | `<thinking>` in `content` by default, or `reasoning_content` with `features.thinking_output_format = "openai"` |
+| Responses | `reasoning.effort: "high"` | `reasoning` output item's `summary` unless `reasoning.summary: "none"` |
+
+If Claude sends only `...` or `…`, Messages and Chat preserve it. Responses
+skips the empty reasoning item. No additional summary is generated in this direction.
+
+With CRS enabled, check `thinking_requested`, `thinking_enabled` and
+`thinking_summary_omitted` in `proxy.upstream.logical_request`. Compare
+`reasoning_bytes` and `filtered_output.reasoning_bytes` in
+`crs.kiro.round.observed` for the same trace and round. The first count is
+measured after decoding, before filtering. A single Chinese character can also
+take three bytes. `reasoning_only_ellipsis` is true only when the decoded text
+for the entire round is exactly `...` or `…`. Check `tagged_summary_requested`
+and `filtered_output.tagged_summary_bytes` for the public overview.
 
 ## Account pool availability
 
