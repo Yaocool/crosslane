@@ -48,8 +48,11 @@ Claude Code 的 `thinking.display: "updates"` 会映射为 `summarized`。
 
 当 Messages 请求从 Claude 映射到 Kiro GPT 且启用可见思考时，Crosslane 会请模型在
 回答开头用 `<thinking>` 块写一句面向用户的处理思路。它与正文在同一次请求中生成，
-共用输出预算。原生摘要为空或仅有 `...`、`…` 时，这句话会作为独立的无签名思考块返回。
-已经收到的可读原生摘要优先。两种情况下都会从正文移除开头的完整摘要块，
+共用输出预算。原生摘要为空或仅有 `...`、`…` 时，这句话会作为一个无签名思考块返回。
+被替换的占位符所带的签名也会一并忽略，即使签名晚于正文到达，JSON 和 SSE
+都不会为它追加空思考块。
+已经收到的可读原生摘要优先。后到的可读原生摘要保留自己的签名。
+两种情况下都会从正文移除开头的完整摘要块，
 保留其他正文和后文的标签示例。模型没有按要求输出时保留原响应。
 直连 GPT、目标为 Claude、上下文压缩、隐藏或禁用思考的请求都不会追加这段指令。
 本地 `/v1/messages/count_tokens` 估算也遵循相同规则。
@@ -69,12 +72,16 @@ GPT 请求映射到 Kiro Claude 时，Crosslane 使用原生摘要。每次请�
 `reasoning` 输出项。这个映射方向不会额外生成摘要。
 
 启用 CRS 时，可按同一 trace 和轮次核对 `proxy.upstream.logical_request` 的
-`thinking_requested`、`thinking_enabled`、`thinking_summary_omitted`，再对比
-`crs.kiro.round.observed` 中的 `reasoning_bytes` 和 `filtered_output.reasoning_bytes`。
+`thinking_requested`、`thinking_enabled` 和 `thinking_summary_omitted`。
+如有 `thinking_effort`，它表示这次尝试实际发送的推理强度。
+再查看 `crs.kiro.round.observed` 的 `diagnostics` 字段，
+对比 `reasoning_bytes` 和 `filtered_output.reasoning_bytes`。
 前者是事件解码后、过滤前的字节数，单个汉字也可能占 3 字节。
 `reasoning_only_ellipsis` 仅在该轮解码后的摘要合起来恰好为 `...` 或 `…` 时为真。
 通过 `tagged_summary_requested` 和 `filtered_output.tagged_summary_bytes`
 可确认是否请求并返回了补充摘要，无需记录正文。
+`reported_reasoning_tokens` 只记录上游报告的推理 token 数。该轮没有可识别的计数时，
+此字段为 `null`。仅凭摘要为空，无法判断模型实际的推理量。
 
 ## 账号池不可用
 

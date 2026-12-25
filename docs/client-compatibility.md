@@ -58,15 +58,18 @@ signature has `signature: ""` and can be replayed in Messages history.
 `display: "omitted"` hides the summary but preserves any native signature.
 Opaque `redacted_thinking` data stays separate. Across tool calls, each
 generation keeps its own summary, signature and redacted blocks in Messages.
-An empty or ellipsis-only
-upstream summary cannot be expanded from the signature or opaque data.
+An empty or ellipsis-only upstream summary cannot be expanded from the
+signature or opaque data.
 
 For Messages requests mapped from a Claude model to a Kiro GPT model with
 visible thinking enabled, Crosslane also asks for a one-sentence public
 overview in a leading `<thinking>` block. This uses the same generation and
 shares its output budget. If native text is absent or just `...` or `…`, the
-proxy returns this overview as a separate unsigned thinking block. Native
-text already received takes precedence. The proxy removes the complete
+proxy returns the overview in a single unsigned thinking block. A signature
+for the replaced placeholder does not create an empty block after the overview
+or the answer. This keeps the last thinking block readable in JSON and SSE.
+Native text already received takes precedence. If readable native text
+arrives later, it keeps its own signature. The proxy removes the complete
 leading block from the answer in both cases. It leaves ordinary text and
 later tag examples alone. If the model skips the requested block, Crosslane
 preserves the original response. Direct GPT requests, native Claude targets,
@@ -89,13 +92,17 @@ If Claude sends only `...` or `…`, Messages and Chat preserve it. Responses
 skips the empty reasoning item. No additional summary is generated in this direction.
 
 With CRS enabled, check `thinking_requested`, `thinking_enabled` and
-`thinking_summary_omitted` in `proxy.upstream.logical_request`. Compare
-`reasoning_bytes` and `filtered_output.reasoning_bytes` in
-`crs.kiro.round.observed` for the same trace and round. The first count is
+`thinking_summary_omitted` in `proxy.upstream.logical_request`. If present,
+`thinking_effort` is the effort level sent for that attempt. For the same
+trace and round, compare `reasoning_bytes` and `filtered_output.reasoning_bytes`
+in the `diagnostics` field of `crs.kiro.round.observed`. The first count is
 measured after decoding, before filtering. A single Chinese character can also
 take three bytes. `reasoning_only_ellipsis` is true only when the decoded text
 for the entire round is exactly `...` or `…`. Check `tagged_summary_requested`
 and `filtered_output.tagged_summary_bytes` for the public overview.
+The `reported_reasoning_tokens` field records only the upstream counter.
+It is `null` when a round has no recognized counter. An empty summary alone
+cannot tell you how much reasoning the model performed.
 
 ## Account pool availability
 
