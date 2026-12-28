@@ -9,6 +9,9 @@ use thiserror::Error;
 use crate::account::Account;
 use crate::provider::ProviderId;
 
+mod scheduling;
+pub use scheduling::*;
+
 /// Maximum number of immediately loaded tools accepted by the proxy.
 pub const MAX_LOADED_TOOLS: usize = 512;
 
@@ -383,6 +386,15 @@ impl Default for CooldownConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PoolConfig {
+    /// One canonical policy for both configuration spellings. Serde rejects
+    /// duplicate tables instead of merging two sets of permissions.
+    #[serde(
+        alias = "scheduling",
+        default,
+        deserialize_with = "scheduling::read_policy",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub untagged: Option<UntaggedConfig>,
     /// 单账号并发上限。
     pub max_concurrent_per_account: usize,
     /// 排队容量。
@@ -411,9 +423,18 @@ pub struct PoolConfig {
     pub cooldown: CooldownConfig,
 }
 
+impl PoolConfig {
+    pub fn schedules(&self, tags: &[String]) -> bool {
+        self.untagged
+            .as_ref()
+            .is_some_and(|policy| policy.includes(tags))
+    }
+}
+
 impl Default for PoolConfig {
     fn default() -> Self {
         Self {
+            untagged: None,
             max_concurrent_per_account: 50,
             max_queue_size: 10,
             max_queue_wait_ms: 30_000,
@@ -1062,6 +1083,9 @@ pub struct ModelMappingRule {
     /// 目标模型。
     #[serde(default)]
     pub target_models: Vec<String>,
+    /// Restrict every selection and retry to this scheduled Kiro capability group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_account_group: Option<AccountGroup>,
     /// Provider instance scope. An omitted scope preserves the legacy Kiro
     /// behavior instead of silently granting a newly added provider access.
     #[serde(default)]
@@ -1111,6 +1135,7 @@ impl Default for ModelMappingRule {
             kind: "replace".into(),
             source_models: Vec::new(),
             target_models: Vec::new(),
+            target_account_group: None,
             providers: Vec::new(),
             service_ids: Vec::new(),
             excluded_service_ids: Vec::new(),
@@ -1484,7 +1509,11 @@ pub struct Config {
     #[serde(default, rename = "provider")]
     pub provider: Vec<ProviderConfig>,
     /// 模型映射列表。
-    #[serde(default, rename = "model_mapping")]
+    #[serde(
+        default,
+        rename = "model_mapping",
+        deserialize_with = "scheduling::read_mappings"
+    )]
     pub model_mapping: Vec<ModelMappingRule>,
     /// Webhook 列表。
     #[serde(default, rename = "webhook")]
@@ -2090,7 +2119,7 @@ impl Config {
                 }
             }
             let mut bound_ids = BTreeSet::new();
-            for key_id in &service.api_key_ids {
+            for (position, key_id) in service.api_key_ids.iter().enumerate() {
                 if !bound_ids.insert(key_id.as_str()) {
                     return invalid_config(
                         format!("{field}.api_key_ids"),
@@ -2099,8 +2128,8 @@ impl Config {
                 }
                 if !api_key_ids.contains(key_id.as_str()) {
                     return invalid_config(
-                        format!("{field}.api_key_ids"),
-                        format!("references unknown API key ID {key_id}"),
+                        format!("{field}.api_key_ids.{position}"),
+                        "references unknown API key ID. Supply the stable ID and keep the secret in api_key.key",
                     );
                 }
             }
@@ -2290,6 +2319,7 @@ impl Config {
                 }
             }
         }
+        scheduling::validate(self)?;
         let mut webhook_names = BTreeSet::new();
         for (index, target) in self.webhook.iter().enumerate() {
             if target.name.trim().is_empty() || !webhook_names.insert(target.name.as_str()) {
@@ -2326,6 +2356,7 @@ impl Config {
                         | "service-quota-exhausted"
                         | "token-refresh-failed"
                         | "account-model-unavailable"
+                        | "pool-scheduling"
                         // Legacy aliases remain valid so upgrades do not
                         // invalidate an existing webhook configuration.
                         | "low-credit"
@@ -2638,6 +2669,200 @@ quota_error_window_ms = 300000
 # 滑动窗口内达到该错误数后，将账号标记为额度耗尽。
 quota_error_threshold = 50
 
+# 可选 Kiro 调度。省略本节沿用原逻辑。完整格式与 [pool.scheduling] 简写二选一。
+# scope 默认 untagged。all 覆盖全部账号，selected 需在 tags 中填写一个或多个标签。
+# 调度范围不改变服务授权，同一身份跨标签共享并发与轮休。
+# 先用 observe 检查 crosslane pool --provider kiro --explain。
+# enforce 开始轮换，hold 停止自动调整但保留轮休约束。
+# [pool.untagged]
+# strategy = "rotating"
+# mode = "observe"                 # observe / enforce / hold
+# scope = "selected"               # 选填，默认 untagged，可改为 all 或 selected
+# tags = ["prod", "team-a"]        # 仅 selected 填写，任一标签命中即可
+
+# [pool.untagged.rotation]
+# active_minutes = 180
+# rest_minutes = 150
+# handoff = "staggered"            # staggered / batch
+# batch_interval_minutes = 30
+# prepare_minutes = 5
+# near_handoff_minutes = 5
+# drain_budget_minutes = 15
+# reserve_ratio = 0.10
+# selection = "fair_random"
+# shortage_policy = "strict"
+# 调度协议版本 4 开始可在 adaptive 下按需启用
+# prefer_continuity = false
+# min_emergency_rest_minutes = 5
+# allow_shift_extension = false
+# max_shift_extension_minutes = 30
+# check_interval_seconds = 30
+# pause_recheck_seconds = 15
+
+# [pool.untagged.claude]
+# size_mode = "auto"               # auto / fixed / ratio
+# min_size = 4                     # 仅 auto
+# max_size = 60                    # 0 只移除管理员人数上限
+# fixed_size = 32                # 仅在 fixed 模式填写
+# active_ratio = 0.35            # 仅在 ratio 模式填写
+# baseline_concurrency = 50        # 保底需求，未知时按历史或显式配置
+# prewarm_concurrency = 0          # 已知高峰可提前改为 80
+# target_concurrency = 2           # T
+# max_concurrent = 4               # 管理员单号硬上限
+# pressure_window_seconds = 300
+# grow_after_seconds = 10
+# shrink_after_minutes = 15
+# inventory_stable_seconds = 120
+
+# [pool.untagged.claude.adaptive]
+# mode = "auto"                    # manual / auto
+# manual_limit = 2                 # 仅 manual，不叠加自动借用
+# min_limit = 2
+# initial_limit = 2
+# max_limit = 3                    # 自动最多第三路
+# target_utilization = 0.80
+# sample_interval_ms = 1000
+# fast_window_seconds = 5
+# slow_window_seconds = 60
+# duration_window_seconds = 300
+# minimum_attempts = 100
+# minimum_overloads = 3
+# overload_rate = 0.01
+# scale_up_interval_seconds = 5
+# scale_step_ratio = 0.125
+# scale_down_after_seconds = 120
+# recovery_seconds = 120
+
+# [pool.untagged.claude.sustained_load]
+# mode = "soft"                     # off / observe / soft
+# short_seconds = 60
+# long_seconds = 300
+# watch_mean_ratio = 0.90
+# watch_continuous_seconds = 45
+# hot_full_ratio = 0.80
+# hot_continuous_seconds = 120
+# over_target_seconds = 30
+# recover_mean_ratio = 0.70
+# recover_full_ratio = 0.50
+# recover_seconds = 120
+# max_swaps_per_batch = 1
+
+# [pool.untagged.claude.burst]
+# enabled = true
+# max_extra_slots = 16
+# target_total = 80
+# max_per_account = 3
+# grant_window_ms = 5000
+# max_busy_seconds = 30
+# rearm_seconds = 60
+
+# [pool.untagged.claude.queue]
+# capacity = 10
+# wait_ms = 2000
+# review_after_ms = 200
+# protected_per_other_scope = 1
+
+# [pool.untagged.shared]
+# claude_weight = 1
+# non_claude_weight = 1
+# reserved_claude_streams = 0       # 独占保留须压测后显式开启
+# reserved_claude_requests = 0
+
+# [pool.untagged.non_claude]
+# max_concurrent = 0
+# rotation_enabled = false
+
+# [pool.untagged.catalog]
+# absence_confirmations = 2
+# confirmation_interval_seconds = 300
+# refresh_seconds = 300
+# max_stale_seconds = 900
+
+# [pool.untagged.claude.incident]
+# loss_window_seconds = 10
+# loss_identities = 2
+# relief_recheck_seconds = 60
+# quiet_seconds = 120
+# optional_rearm_seconds = 60
+# retry_freeze_seconds = 10
+# retry_spacing_ms = 200
+
+# [pool.untagged.claude.recovery]
+# first_slots = 1
+# max_step = 4
+# min_step_seconds = 5
+# min_success_per_step = 1
+# step_success_ratio = 0.50
+# backoff_initial_seconds = 15
+# backoff_max_seconds = 120
+# recovery_reset_seconds = 120
+
+# 以下仅适用于经过业务核验的条件分流。按真实目标共用一份转入上限。
+# [[pool.untagged.transfer_target]]
+# provider = "kiro"
+# model = "gpt-5.6-sol"
+# max_inflight = 50
+# starts_per_second = 5
+# start_burst = 50
+# fast_window_seconds = 10
+# fast_failure_count = 3
+# fast_failure_identities = 2
+# slow_count = 3
+# slow_fraction = 0.25
+# slow_windows = 2
+# healthy_windows = 3
+
+# 限单个 Kiro 目标。请先创建非 Claude 映射，并填写真实的服务、Key 和 Claude 型号。
+# [[pool.untagged.claude.failover]]
+# name = "claude-to-sol"
+# enabled = false
+# untagged_only = false
+# service_ids = ["svc_example"]
+# api_key_ids = ["ak_example"]
+# source_models = ["claude-opus-5", "claude-sonnet-5"]
+# when = "claude_group_empty"
+# target_mapping = "sol-non-claude"
+# absence_recheck_seconds = 5
+# max_round_seconds = 60
+# recovery_stable_seconds = 120
+# recovery_grace_seconds = 300
+# allow_empty_start = false          # 纯备用启动需显式批准
+# allow_recovery_probe = false       # 无可比实时样本时，是否允许受限的真实业务验证
+
+# 仅在完成同类无状态文本的质量、费用和能力验收后才能开放。
+# cost_ratio 是已核准的目标与源价格比上界，时限和比例须按实测填写。
+# [pool.untagged.claude.failover.quality]
+# accepted = false
+# max_ttft_ms = 0
+# max_idle_ms = 0
+# max_duration_ms = 0
+# min_success_rate = 0.0
+# cost_ratio = 0.0
+
+# [pool.untagged.claude.failover.partial]
+# safe_on_hold = false
+# mode = "off"                 # off / observe / overflow / adaptive
+# triggers = ["member_loss", "sustained_load"]
+# allow_zero_on_duty = false         # 仅有可信同型号大池资格的局部缺班
+# resume_after_full = false         # 预先明确批准后才可接续同型号的实际缺口
+# request_classes = ["stateless_text"]
+# max_share = 1.0                   # 部分分流占源需求的准入比例上限
+# max_inflight = 50                 # 规则合计的部分分流上限，非 GPT 单号上限
+# target_utilization = 0.80
+# hold_seconds = 15
+# increase_every_seconds = 5
+# increase_by = 2
+# recover_seconds = 60
+# decrease_every_seconds = 5
+# decrease_by = 2
+# max_extra_ttft_ms = 200
+# max_extra_cost_ratio = 0.0        # 同等预算，不接受预计溢价
+# min_quality_samples = 100
+# quality_window_seconds = 300
+# retry_ratio = 0.05
+# retry_window_seconds = 60
+# max_retries_per_request = 1
+
 # ----------------------------------------------------------------------------
 # Kiro 协议转换与工具功能
 # ----------------------------------------------------------------------------
@@ -2930,6 +3155,9 @@ login_timeout_secs = 120
 # source_models = ["claude-opus-4*"]
 # 映射后的目标模型列表；replace/alias 通常配置一个，loadbalance 可配置多个。
 # target_models = ["claude-sonnet-4.6"]
+# 仅 Kiro 在 [pool.untagged] 中可使用 claude 或 non_claude 限定组。
+# 组映射不支持额度条件或跨提供源目标。
+# target_account_group = "claude"
 # 规则作用的提供源；省略或空数组只作用于 Kiro，避免新来源意外继承旧规则。
 # providers = ["copilot"]
 # 规则作用的代理服务 ID，空数组表示包含全部服务。
@@ -2982,9 +3210,10 @@ login_timeout_secs = 120
 # 是否启用该目标。
 # enabled = true
 # 订阅事件；可选 account-credit-protected、account-quota-exhausted、
-# service-quota-exhausted、token-refresh-failed、account-model-unavailable。空数组表示不订阅任何事件。
+# service-quota-exhausted、token-refresh-failed、account-model-unavailable、pool-scheduling。
+# pool-scheduling 仅监控 Kiro 账号轮换和分流状态。空数组表示不订阅任何事件。
 # 旧名称 low-credit、quota-exhausted、service-degraded、token-expired、account-banned 仍兼容。
-# events = ["account-credit-protected", "account-quota-exhausted", "service-quota-exhausted", "token-refresh-failed", "account-model-unavailable"]
+# events = ["account-credit-protected", "account-quota-exhausted", "service-quota-exhausted", "token-refresh-failed", "account-model-unavailable", "pool-scheduling"]
 # 钉钉加签密钥；仅 kind="dingtalk" 且机器人开启加签时需要。
 # dingtalk_sign = "SEC-replace-me"
 # 飞书签名密钥，仅 kind="feishu" 且自定义机器人开启签名校验时需要。

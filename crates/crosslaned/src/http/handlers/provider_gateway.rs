@@ -1700,6 +1700,7 @@ mod tests {
                 kind: "alias".into(),
                 source_models: vec!["team-fast".into()],
                 target_models: vec!["gpt-test".into()],
+                target_account_group: None,
                 providers: vec!["copilot".into()],
                 service_ids: vec![],
                 excluded_service_ids: vec![],

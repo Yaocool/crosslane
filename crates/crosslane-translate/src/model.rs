@@ -341,52 +341,88 @@ pub fn map_model_for_provider(
     context: ModelMappingContext<'_>,
     default_model: &str,
 ) -> ModelRoute {
+    map_model_with_groups(model, rules, context, default_model, true)
+}
+
+/// The target of a conditional failover is referenced by name. Its normal
+/// source glob is not an authorization condition, but all other constraints
+/// (including the current local time) must still hold at send time.
+pub fn mapping_scope_matches(rule: &ModelMappingRule, context: ModelMappingContext<'_>) -> bool {
+    let provider_matches = if rule.providers.is_empty() {
+        context.provider_id == "kiro"
+    } else {
+        rule.providers.iter().any(|id| id == context.provider_id)
+    };
+    rule.enabled
+        && provider_matches
+        && rule.matches_service(context.service_id)
+        && rule.api_key_ids.as_ref().is_none_or(|ids| {
+            ids.is_empty()
+                || context
+                    .api_key_id
+                    .is_some_and(|id| ids.iter().any(|key| key == id))
+        })
+        && rule.max_remaining_credit_percent.is_none_or(|maximum| {
+            context
+                .remaining_percent
+                .is_some_and(|value| value < maximum)
+        })
+        && schedule_active(rule.schedule.as_ref())
+}
+
+pub fn mapping_matches(
+    rule: &ModelMappingRule,
+    model: &str,
+    context: ModelMappingContext<'_>,
+) -> bool {
+    mapping_scope_matches(rule, context)
+        && rule.source_models.iter().any(|pattern| {
+            glob(pattern, model)
+                || glob(pattern, strip_discovery_prefix(model))
+                || (rule.target_account_group.is_some()
+                    && !pattern.contains('*')
+                    && crosslane_core::model_policy::model_key(pattern)
+                        == crosslane_core::model_policy::model_key(model))
+        })
+}
+
+/// Resolve the winning rule without drawing a weighted target. A bound
+/// account group must filter its candidates for permission and availability
+/// before drawing, and must not fall through to a lower-priority rule if
+/// that set is empty. Equal priorities retain configuration order.
+pub fn first_mapping(
+    model: &str,
+    rules: &[ModelMappingRule],
+    context: ModelMappingContext<'_>,
+    include_groups: bool,
+) -> Option<usize> {
+    rules
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| include_groups || rule.target_account_group.is_none())
+        .filter(|(_, rule)| mapping_matches(rule, model, context))
+        .min_by_key(|(_, rule)| rule.priority)
+        .map(|(index, _)| index)
+}
+
+/// Allow the serving plane to skip proposed group rules in observe mode.
+/// CLI inspection uses the unfiltered entry point above.
+pub fn map_model_with_groups(
+    model: &str,
+    rules: &[ModelMappingRule],
+    context: ModelMappingContext<'_>,
+    default_model: &str,
+    include_groups: bool,
+) -> ModelRoute {
     let mut ordered = rules
         .iter()
         .enumerate()
-        .filter(|(_, rule)| rule.enabled)
+        .filter(|(_, rule)| rule.enabled && (include_groups || rule.target_account_group.is_none()))
         .collect::<Vec<_>>();
     ordered.sort_by_key(|(_, rule)| rule.priority);
     for (rule_index, rule) in ordered {
-        let provider_matches = if rule.providers.is_empty() {
-            context.provider_id == "kiro"
-        } else {
-            rule.providers
-                .iter()
-                .any(|provider| provider == context.provider_id)
-        };
-        if !provider_matches {
+        if !mapping_matches(rule, model, context) {
             continue;
-        }
-        if !rule.matches_service(context.service_id) {
-            continue;
-        }
-        if !schedule_active(rule.schedule.as_ref()) {
-            continue;
-        }
-        if !rule
-            .source_models
-            .iter()
-            .any(|pattern| glob(pattern, model) || glob(pattern, strip_discovery_prefix(model)))
-        {
-            continue;
-        }
-        if let Some(ids) = &rule.api_key_ids {
-            if !ids.is_empty()
-                && !context
-                    .api_key_id
-                    .is_some_and(|id| ids.iter().any(|item| item == id))
-            {
-                continue;
-            }
-        }
-        if let Some(maximum) = rule.max_remaining_credit_percent {
-            if context
-                .remaining_percent
-                .is_none_or(|value| value >= maximum)
-            {
-                continue;
-            }
         }
         if let Some(mapped) = choose_target(rule) {
             let mapped = mapped
@@ -420,7 +456,7 @@ pub fn model_glob_matches(pattern: &str, model: &str) -> bool {
     glob(pattern, model)
 }
 
-fn schedule_active(schedule: Option<&ModelMappingSchedule>) -> bool {
+pub fn schedule_active(schedule: Option<&ModelMappingSchedule>) -> bool {
     let Some(schedule) = schedule else {
         return true;
     };
@@ -493,7 +529,7 @@ fn parse_clock(value: &str) -> Option<u16> {
     let (hour, minute) = value.split_once(':')?;
     let hour = hour.parse::<u16>().ok()?;
     let minute = minute.parse::<u16>().ok()?;
-    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
+    (hour < 24 && minute < 60).then(|| hour * 60 + minute)
 }
 
 fn parse_weekday(value: &str) -> Option<u8> {
@@ -511,12 +547,16 @@ fn parse_weekday(value: &str) -> Option<u8> {
 
 #[cfg(unix)]
 fn local_day_and_minutes(timestamp: i64) -> (u8, u16) {
-    let timestamp = timestamp as libc::time_t;
+    // Infer time_t from the target ABI (including musl time64).
+    let local_time = timestamp as _;
+    if i128::from(local_time) != i128::from(timestamp) {
+        return utc_day_and_minutes(timestamp);
+    }
     let mut output = std::mem::MaybeUninit::<libc::tm>::uninit();
     // SAFETY: localtime_r writes one tm to the provided non-null output pointer.
-    let result = unsafe { libc::localtime_r(&timestamp, output.as_mut_ptr()) };
+    let result = unsafe { libc::localtime_r(&local_time, output.as_mut_ptr()) };
     if result.is_null() {
-        return utc_day_and_minutes(timestamp as i64);
+        return utc_day_and_minutes(timestamp);
     }
     // SAFETY: a non-null localtime_r result initialized the output value.
     let output = unsafe { output.assume_init() };
@@ -549,7 +589,7 @@ fn choose_target(rule: &ModelMappingRule) -> Option<String> {
         .clone()
         .filter(|weights| weights.len() == rule.target_models.len())
         .unwrap_or_else(|| vec![1; rule.target_models.len()]);
-    let distribution = WeightedIndex::new(weights).ok()?;
+    let distribution = WeightedIndex::new(weights.into_iter().map(u64::from)).ok()?;
     Some(rule.target_models[distribution.sample(&mut rand::thread_rng())].clone())
 }
 
@@ -774,6 +814,7 @@ mod tests {
                 service_id,
                 ..Default::default()
             };
+            assert_eq!(first_mapping("source", rules, context, true), expected);
             let route = map_model_for_provider("source", rules, context, "");
             assert_eq!(route.rule_index, expected);
             assert_eq!(
@@ -790,6 +831,73 @@ mod tests {
         check(&rules, Some("svc_c"), Some(0));
         check(&rules, Some("svc_new"), Some(1));
         check(&rules, None, Some(1));
+    }
+
+    #[test]
+    fn grouped_rules_do_not_shadow_legacy_routes_until_enabled() {
+        let rules = [
+            ModelMappingRule {
+                name: "scoped".into(),
+                priority: 1,
+                source_models: vec!["claude-sonnet-5".into()],
+                target_models: vec!["kiro/gpt-5.6-sol".into()],
+                service_ids: vec!["production".into()],
+                api_key_ids: Some(vec!["allowed".into()]),
+                target_account_group: Some(crosslane_core::config::AccountGroup::NonClaude),
+                ..Default::default()
+            },
+            ModelMappingRule {
+                name: "legacy".into(),
+                priority: 1,
+                source_models: vec!["claude-*".into()],
+                target_models: vec!["claude-opus-5".into()],
+                ..Default::default()
+            },
+        ];
+        let context = ModelMappingContext {
+            provider_id: "kiro",
+            service_id: Some("production"),
+            api_key_id: Some("allowed"),
+            remaining_percent: None,
+        };
+        let input = "anthropic.claude-sonnet-5";
+        assert_eq!(first_mapping(input, &rules, context, true), Some(0));
+        assert_eq!(first_mapping(input, &rules, context, false), Some(1));
+        assert_eq!(
+            map_model_with_groups(input, &rules, context, "", false).mapped,
+            "claude-opus-5"
+        );
+        assert_eq!(
+            map_model_with_groups(input, &rules, context, "", true).mapped,
+            "gpt-5.6-sol"
+        );
+        assert_eq!(first_mapping("sonnet5", &rules, context, true), Some(0));
+        assert_eq!(first_mapping("sonnet5.5", &rules, context, true), None);
+        assert_eq!(
+            first_mapping(
+                input,
+                &rules,
+                ModelMappingContext {
+                    api_key_id: Some("other"),
+                    ..context
+                },
+                true
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            first_mapping(
+                input,
+                &rules,
+                ModelMappingContext {
+                    provider_id: "copilot",
+                    ..context
+                },
+                true
+            ),
+            None
+        );
+        assert_eq!(first_mapping("gpt-5.6-sol", &rules, context, true), None);
     }
 
     #[test]
@@ -1287,6 +1395,13 @@ mod tests {
     }
 
     #[test]
+    fn invalid_schedule_hours_do_not_overflow() {
+        assert_eq!(parse_clock("65535:00"), None);
+        assert_eq!(parse_clock("23:65535"), None);
+        assert_eq!(parse_clock("23:59"), Some(1439));
+    }
+
+    #[test]
     fn daily_schedule_supports_cross_midnight_and_weekdays() {
         let schedule = ModelMappingSchedule {
             mode: "daily".into(),
@@ -1521,6 +1636,7 @@ mod tests {
             kind: "replace".into(),
             source_models: vec!["claude-4.6-sonnet".into()],
             target_models: vec!["claude-opus-4.6".into()],
+            target_account_group: None,
             providers: Vec::new(),
             service_ids: Vec::new(),
             excluded_service_ids: Vec::new(),
@@ -1551,6 +1667,7 @@ mod tests {
             kind: "replace".into(),
             source_models: vec!["claude-opus-*".into()],
             target_models: vec!["claude-sonnet-4.6".into()],
+            target_account_group: None,
             providers: Vec::new(),
             service_ids: Vec::new(),
             excluded_service_ids: Vec::new(),

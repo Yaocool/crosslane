@@ -587,6 +587,28 @@ fn fully_populated_config() -> Config {
     }];
     config.models.disabled = vec!["claude-sonnet-4.6".into()];
     config.pool.max_overage_credits_per_account = Some(500.0);
+    config.pool.untagged = Some(UntaggedConfig {
+        scope: SchedulingScope::Selected,
+        tags: vec!["prod".into()],
+        rotation: RotationConfig {
+            prefer_continuity: true,
+            min_emergency_rest_minutes: 3,
+            allow_shift_extension: true,
+            max_shift_extension_minutes: 10,
+            ..RotationConfig::default()
+        },
+        claude: ClaudeConfig {
+            fixed_size: Some(32),
+            active_ratio: Some(0.35),
+            failover: vec![FailoverConfig {
+                quality: Some(FailoverQualityConfig::default()),
+                ..FailoverConfig::default()
+            }],
+            ..ClaudeConfig::default()
+        },
+        transfer_target: vec![TransferTargetConfig::default()],
+        ..UntaggedConfig::default()
+    });
     let mut provider = ProviderConfig {
         id: "copilot".into(),
         kind: "copilot".into(),
@@ -671,6 +693,7 @@ fn fully_populated_config() -> Config {
         kind: "replace".into(),
         source_models: vec!["source".into()],
         target_models: vec!["target".into()],
+        target_account_group: Some(AccountGroup::Claude),
         providers: vec!["copilot".into()],
         service_ids: vec!["svc_example".into()],
         excluded_service_ids: vec!["svc_other".into()],

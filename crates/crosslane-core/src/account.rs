@@ -41,7 +41,7 @@ pub enum SubscriptionKind {
 /// 账号凭证。
 ///
 /// `Debug` 手写实现，token 与 secret 一律输出 `<redacted>`。
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Credentials {
     /// 当前访问 token。
     pub access_token: String,
