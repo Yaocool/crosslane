@@ -164,7 +164,40 @@ pub fn is_missing(error: &anyhow::Error) -> bool {
 pub async fn write_bytes_atomically(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     let path_lock = lock_for(path);
     let _held = path_lock.lock().await;
+    rename_checked(path, bytes, mode, None).await?;
+    sync_parent_directory(path).await
+}
 
+/// Caller holds the sibling writer lock. Also recheck the source immediately
+/// before rename for editors that do not participate in advisory locking.
+pub async fn replace_config_if_unchanged(path: &Path, expected: &[u8], bytes: &[u8]) -> Result<()> {
+    let path_lock = lock_for(path);
+    let _held = path_lock.lock().await;
+    // An editor may have installed exactly the bytes we were going to write.
+    // Only a successful rename by this transaction authorizes a rollback.
+    rename_checked(path, bytes, Some(0o600), Some(expected)).await?;
+    if sync_parent_directory(path).await.is_err() {
+        rename_checked(path, expected, Some(0o600), Some(bytes))
+            .await
+            .context("迁移写入失败，未能安全恢复原配置")?;
+        sync_parent_directory(path)
+            .await
+            .context("未能确认原配置已持久恢复")?;
+        anyhow::bail!("迁移写入失败，原配置已恢复");
+    }
+    let current = tokio::fs::read(path)
+        .await
+        .context("无法确认迁移后的文件内容")?;
+    anyhow::ensure!(current == bytes, "检测到并发编辑，已保留最新文件");
+    Ok(())
+}
+
+async fn rename_checked(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    expected: Option<&[u8]>,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             tokio::fs::create_dir_all(parent)
@@ -181,11 +214,18 @@ pub async fn write_bytes_atomically(path: &Path, bytes: &[u8], mode: Option<u32>
 
     let mut attempt = 0usize;
     loop {
-        match tokio::fs::rename(&temporary, path).await {
-            Ok(()) => {
-                sync_parent_directory(path).await?;
-                return Ok(());
+        if let Some(expected) = expected {
+            if !tokio::fs::symlink_metadata(path)
+                .await
+                .is_ok_and(|m| m.is_file())
+                || !tokio::fs::read(path).await.is_ok_and(|raw| raw == expected)
+            {
+                let _cleanup = tokio::fs::remove_file(&temporary).await;
+                anyhow::bail!("配置文件已被修改或无法重新读取，已停止写入");
             }
+        }
+        match tokio::fs::rename(&temporary, path).await {
+            Ok(()) => return Ok(()),
             Err(error) if attempt < RETRY_DELAYS_MS.len() && is_retryable(&error) => {
                 tokio::time::sleep(std::time::Duration::from_millis(RETRY_DELAYS_MS[attempt]))
                     .await;
@@ -343,6 +383,24 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[tokio::test]
+    async fn migration_never_rolls_back_another_writers_edit() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        for current in [b"manual".as_slice(), b"target"] {
+            std::fs::write(&path, current).unwrap();
+            assert!(replace_config_if_unchanged(&path, b"old", b"target")
+                .await
+                .is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), current);
+        }
+        replace_config_if_unchanged(&path, b"target", b"new")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
 
     #[tokio::test]
     async fn writes_overwrites_and_leaves_no_temp_files() {

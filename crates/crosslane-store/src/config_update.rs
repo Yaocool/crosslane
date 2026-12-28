@@ -1,6 +1,7 @@
 //! Comment-preserving updates for the human-maintained TOML configuration.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use toml_edit::{DocumentMut, Item, TableLike};
@@ -72,7 +73,7 @@ fn insert_or_replace(target: &mut dyn TableLike, key: &str, mut next: Item) -> R
     Ok(())
 }
 
-fn value_to_item(value: toml::Value) -> Result<Item> {
+pub(crate) fn value_to_item(value: toml::Value) -> Result<Item> {
     const WRAPPER: &str = "__crosslane_config_value";
     let mut table = toml::map::Map::new();
     table.insert(WRAPPER.into(), value);
@@ -85,6 +86,31 @@ fn value_to_item(value: toml::Value) -> Result<Item> {
         .as_table_mut()
         .remove(WRAPPER)
         .ok_or_else(|| anyhow!("serialized configuration value is missing"))
+}
+
+/// Preserve the exact original bytes without clobbering previous backups.
+pub async fn write_config_backup(path: &Path, contents: &[u8]) -> Result<PathBuf> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("配置路径缺少文件名：{}", path.display()))?
+        .to_string_lossy();
+    for index in 0..10_000usize {
+        let suffix = if index == 0 {
+            ".bak".to_owned()
+        } else {
+            format!(".bak.{index}")
+        };
+        let candidate = path.with_file_name(format!("{file_name}{suffix}"));
+        if crate::atomic::write_bytes_if_absent_atomically(&candidate, contents, Some(0o600))
+            .await?
+        {
+            return Ok(candidate);
+        }
+    }
+    Err(anyhow!(
+        "无法为 {} 分配备份文件名：已有备份数量过多",
+        path.display()
+    ))
 }
 
 #[cfg(test)]
