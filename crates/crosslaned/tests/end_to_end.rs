@@ -29,6 +29,9 @@ fn sse_error_payload(body: &str) -> serde_json::Value {
 #[path = "end_to_end/model_alerts.rs"]
 mod model_alerts;
 
+#[path = "end_to_end/kiro_scheduling.rs"]
+mod kiro_scheduling;
+
 #[path = "end_to_end/model_policy.rs"]
 mod model_policy;
 
@@ -223,7 +226,7 @@ impl Daemon {
             .as_str()
             .expect("created API key")
             .to_string();
-        wait_for_http(port).await;
+        wait_for_proxy(&socket, port).await;
         Self {
             child,
             socket,
@@ -241,6 +244,12 @@ impl Daemon {
         github_base: &str,
         status_port: Option<u16>,
     ) -> Self {
+        let daemon = Self::spawn_copilot(port, github_base, status_port).await;
+        wait_for_proxy(&daemon.socket, port).await;
+        daemon
+    }
+
+    async fn spawn_copilot(port: u16, github_base: &str, status_port: Option<u16>) -> Self {
         let home = tempfile::tempdir().expect("tempdir");
         let socket = home.path().join("admin.sock");
         let mut copilot = ProviderConfig {
@@ -318,7 +327,6 @@ impl Daemon {
             .spawn()
             .expect("spawn crosslaned with Copilot");
         wait_for_socket(&socket).await;
-        wait_for_http(port).await;
         Self {
             child,
             socket,
@@ -367,6 +375,26 @@ async fn wait_for_socket(socket: &Path) {
     }
 }
 
+async fn wait_for_proxy(socket: &Path, port: u16) {
+    // A parallel suite can claim the port between allocation and bind.
+    // Verify ownership through this daemon's private socket before probing
+    // TCP. The supervisor can recover a failed bind on its next pass.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let list = expect_ok(rpc_call(socket, "service.list", serde_json::json!({})).await);
+            if list["services"].as_array().unwrap().iter().any(|service| {
+                service["port"] == port && service["enabled"] == true && service["running"] == true
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("crosslaned did not start its own proxy on port {port}"));
+    wait_for_http(port).await;
+}
+
 async fn wait_for_http(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -394,8 +422,15 @@ fn expect_ok(response: Response) -> serde_json::Value {
 }
 
 fn unused_tcp_port() -> u16 {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
-    listener.local_addr().expect("local address").port()
+    unused_tcp_ports::<1>()[0]
+}
+
+fn unused_tcp_ports<const N: usize>() -> [u16; N] {
+    // Hold every socket until the entire set has been assigned.
+    let listeners = std::array::from_fn(|_| {
+        std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port")
+    });
+    listeners.map(|listener| listener.local_addr().expect("local address").port())
 }
 
 fn event_stream_frame(event_type: &str, payload: serde_json::Value) -> Vec<u8> {
@@ -762,6 +797,47 @@ async fn configure_context_alignment(daemon: &Daemon, summary_model: &str, mappi
 }
 
 #[tokio::test]
+async fn a_foreign_socket_cannot_make_the_test_proxy_ready() {
+    let _http_guard = HTTP_TEST_LOCK.lock().await;
+    let foreign = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = foreign.local_addr().unwrap().port();
+    let upstream = MockServer::start().await;
+    let daemon = Daemon::spawn_copilot(port, &upstream.uri(), None).await;
+    let status = expect_ok(
+        daemon
+            .call("status", serde_json::json!({"provider":"copilot"}))
+            .await,
+    );
+    assert_eq!(status["proxy_service_running"], 0);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            wait_for_proxy(&daemon.socket, port)
+        )
+        .await
+        .is_err(),
+        "accepted a TCP connection to another process as our proxy"
+    );
+    drop(foreign);
+    expect_ok(
+        daemon
+            .call(
+                "tasks.run",
+                serde_json::json!({"name":"proxy_service_reconcile"}),
+            )
+            .await,
+    );
+    wait_for_proxy(&daemon.socket, port).await;
+    let status = expect_ok(
+        daemon
+            .call("status", serde_json::json!({"provider":"copilot"}))
+            .await,
+    );
+    assert_eq!(status["proxy_service_running"], 1);
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn copilot_provider_routes_native_chat_models_mapping_and_usage_end_to_end() {
     let _http_guard = HTTP_TEST_LOCK.lock().await;
     let upstream = MockServer::start().await;
@@ -822,8 +898,7 @@ async fn copilot_provider_routes_native_chat_models_mapping_and_usage_end_to_end
         .mount(&upstream)
         .await;
 
-    let port = unused_tcp_port();
-    let status_port = unused_tcp_port();
+    let [port, status_port] = unused_tcp_ports();
     let daemon = Daemon::start_copilot_with_status(port, &upstream.uri(), Some(status_port)).await;
     let imported = expect_ok(
         daemon

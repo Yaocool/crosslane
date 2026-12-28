@@ -1,0 +1,569 @@
+//! Exercise live configuration, account discovery and the final wire model.
+//! Every upstream endpoint is served by the local fixture, with invented IDs.
+use super::*;
+use crosslane_core::config::{AdaptiveMode, FailoverWhen, SizeMode, UntaggedMode};
+use serde_json::{json, Value};
+
+const SOURCE: &str = "claude-opus-5";
+const TARGET: &str = "gpt-5.6-sol";
+
+async fn publish(daemon: &Daemon, config: &Config) {
+    let staging = daemon.home().join("next.toml");
+    tokio::fs::write(&staging, toml::to_string_pretty(config).unwrap())
+        .await
+        .unwrap();
+    tokio::fs::rename(&staging, daemon.home().join("config.toml"))
+        .await
+        .unwrap();
+    let result = expect_ok(daemon.call("config.reload", json!({})).await);
+    assert_eq!(result["applied"], true, "{result}");
+}
+
+async fn read_config(daemon: &Daemon) -> Config {
+    let text = tokio::fs::read_to_string(daemon.home().join("config.toml"))
+        .await
+        .unwrap();
+    let mut cfg: Config = toml::from_str(&text).unwrap();
+    cfg.proxy_service.first_mut().unwrap().skip_user_agent_check = true;
+    cfg.api_key.first_mut().unwrap().skip_user_agent_check = true;
+    cfg
+}
+
+async fn configure(daemon: &Daemon) {
+    let mut cfg = read_config(daemon).await;
+    let example =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/kiro-scheduling.toml");
+    let sample: Config =
+        toml::from_str(&tokio::fs::read_to_string(example).await.unwrap()).unwrap();
+    let service = &cfg.proxy_service[0];
+    let key_id = cfg.api_key[0].id.clone().unwrap();
+    cfg.model_mapping = sample.model_mapping;
+    let mapping = &mut cfg.model_mapping[0];
+    mapping.service_ids = vec![service.id.clone()];
+    mapping.api_key_ids = Some(vec![key_id.clone()]);
+    let mut policy = sample.pool.untagged.unwrap();
+    let claude = &mut policy.claude;
+    claude.size_mode = SizeMode::Fixed;
+    claude.fixed_size = Some(2);
+    claude.min_size = 1;
+    claude.baseline_concurrency = 3;
+    claude.adaptive.mode = AdaptiveMode::Manual;
+    claude.burst.enabled = false;
+    let rule = &mut claude.failover[0];
+    rule.enabled = true;
+    rule.service_ids.clone_from(&mapping.service_ids);
+    rule.api_key_ids = vec![key_id];
+    rule.when = FailoverWhen::ClaudeGroupEmpty;
+    rule.quality.as_mut().unwrap().accepted = true;
+    cfg.pool.untagged = Some(policy);
+    publish(daemon, &cfg).await;
+    refresh(daemon).await;
+    until(daemon, |s| {
+        s["claude_accounts"] == 6 && s["non_claude_accounts"] == 2
+    })
+    .await;
+    cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Enforce;
+    publish(daemon, &cfg).await;
+    until(daemon, |s| s["on_duty"] == 2).await;
+}
+
+async fn refresh(daemon: &Daemon) {
+    let result = expect_ok(
+        daemon
+            .call(
+                "v2.account.list",
+                json!({"provider":"kiro","model_view":true,"refresh_models":true}),
+            )
+            .await,
+    );
+    assert_eq!(result["complete"], true);
+}
+
+async fn until(daemon: &Daemon, predicate: impl Fn(&Value) -> bool) {
+    let start = Instant::now();
+    loop {
+        let result = expect_ok(
+            daemon
+                .call("pool", json!({"provider":"kiro","model":SOURCE}))
+                .await,
+        );
+        let s = &result["schedule"];
+        if predicate(s) {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "last state: mode={} on_duty={} claude={} unknown={} storage={} failover={}",
+            s["mode"],
+            s["on_duty"],
+            s["claude_accounts"],
+            s["unknown_accounts"],
+            s["storage_error"],
+            s["failover"]
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn chat_request(
+    client: &reqwest::Client,
+    daemon: &Daemon,
+    port: u16,
+    model: &str,
+) -> reqwest::RequestBuilder {
+    client
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .bearer_auth(daemon.api_key.as_ref().unwrap())
+        .json(
+            &json!({"model":model,"max_tokens":32,"messages":[{"role":"user","content":"hello"}]}),
+        )
+}
+
+async fn generate(daemon: &Daemon, port: u16, model: &str, strict: bool) -> u16 {
+    let mut request =
+        chat_request(&reqwest::Client::new(), daemon, port, model).timeout(Duration::from_secs(10));
+    if strict {
+        request = request.header("X-Crosslane-Require-Original-Model", "true");
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    let body: Value = response.json().await.unwrap();
+    if status == 200 {
+        assert_eq!(body["choices"][0]["message"]["content"], "pong", "{body}");
+        assert_eq!(body["model"], model);
+    }
+    status
+}
+
+fn account_index(request: &wiremock::Request) -> usize {
+    request.headers["authorization"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("Bearer test-scheduling-")
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+async fn fixture(
+    accounts: usize,
+    count: Arc<AtomicUsize>,
+    delay: Duration,
+) -> (MockServer, Daemon, u16) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ListAvailableModels"))
+        .respond_with(move |request: &wiremock::Request| {
+            let ids = if account_index(request) < count.load(Ordering::SeqCst) {
+                vec![SOURCE, "claude-sonnet-5", TARGET]
+            } else {
+                vec![TARGET]
+            };
+            let models = ids
+                .into_iter()
+                .map(|id| json!({"modelId":id,"creditMultiplier":1.0}))
+                .collect::<Vec<_>>();
+            ResponseTemplate::new(200).set_body_json(json!({"models":models}))
+        })
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/generateAssistantResponse"))
+        .respond_with(ResponseTemplate::new(200).set_delay(delay).set_body_raw(
+            generation_body("pong"),
+            "application/vnd.amazon.eventstream",
+        ))
+        .mount(&upstream)
+        .await;
+    let port = unused_tcp_port();
+    let daemon = Daemon::start_http(
+        port,
+        &format!("{}/generateAssistantResponse", upstream.uri()),
+    )
+    .await;
+    let accounts = (0..accounts)
+        .map(|i| {
+            json!({
+                "id":format!("acc_{:08}",i+1), "email":format!("schedule-{i}@example.test"),
+                "machine_id":format!("{:064x}",i+1),"upstream_user_id":format!("synthetic-{i}"),
+                "credentials":{"access_token":format!("test-scheduling-{i}"),"region":"us-east-1",
+                    "expires_at":4_000_000_000i64,"auth_method":"idc"},
+                "subscription":{"kind":"pro"}, "created_at":i+1
+            })
+        })
+        .collect::<Vec<_>>();
+    expect_ok(
+        daemon
+            .call("account.import", json!({"accounts":accounts}))
+            .await,
+    );
+    (upstream, daemon, port)
+}
+
+#[tokio::test]
+async fn selected_scope_keeps_the_service_boundary_and_shows_pending_catalogs() {
+    use crosslane_core::config::ServiceAccountTags;
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let claude = Arc::new(AtomicUsize::new(5));
+    let (upstream, daemon, port) = fixture(6, Arc::clone(&claude), Duration::ZERO).await;
+    let ids = (1..=4).map(|i| format!("acc_{i:08}")).collect::<Vec<_>>();
+    expect_ok(
+        daemon
+            .call("account.tag", json!({"ids":ids, "add":["prod","team-a"]}))
+            .await,
+    );
+    let mut cfg = read_config(&daemon).await;
+    cfg.proxy_service[0].account_tag = Some(ServiceAccountTags::One("team-a".into()));
+    for mode in ["observe", "auto"] {
+        let raw = format!(
+            r#"{}
+[pool.scheduling]
+mode = "{mode}"
+scope = "selected"
+tags = ["prod"]
+pool_size = 1
+baseline_concurrency = 1
+active_minutes = 60
+rest_minutes = 30
+target_concurrency = 2
+max_concurrency = 3
+"#,
+            toml::to_string_pretty(&cfg).unwrap()
+        );
+        let staging = daemon.home().join("next.toml");
+        tokio::fs::write(&staging, raw).await.unwrap();
+        tokio::fs::rename(staging, daemon.home().join("config.toml"))
+            .await
+            .unwrap();
+        let reload = expect_ok(daemon.call("config.reload", json!({})).await);
+        assert_eq!(reload["applied"], true, "{reload}");
+        refresh(&daemon).await;
+        until(&daemon, |s| {
+            s["scope"] == "selected" && s["claude_accounts"] == 4 && s["on_duty"] == 1
+        })
+        .await;
+    }
+    let list = || daemon.call("v2.account.list", json!({"provider":"kiro"}));
+    let accounts = expect_ok(list().await);
+    let accounts = accounts["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 6);
+    for row in accounts {
+        let id = row["id"].as_str().unwrap();
+        assert_eq!(
+            row["details"]["scheduling_managed"],
+            ids.iter().any(|i| i == id)
+        );
+        assert_eq!(
+            row["details"]["claude_status"],
+            if id == "acc_00000006" {
+                "non_claude"
+            } else {
+                "claude"
+            }
+        );
+    }
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    // Every account now advertises GPT. The two untagged ones are outside
+    // this service and the four tagged ones must first clear confirmation.
+    claude.store(0, Ordering::SeqCst);
+    refresh(&daemon).await;
+    let accounts = expect_ok(list().await);
+    assert_eq!(
+        accounts["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["details"]["claude_status"] == "pending")
+            .count(),
+        4
+    );
+    assert_ne!(generate(&daemon, port, SOURCE, false).await, 200);
+    assert_ne!(generate(&daemon, port, TARGET, false).await, 200);
+    let calls = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/generateAssistantResponse")
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 1);
+    assert!(account_index(&calls[0]) < 4);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn verified_loss_uses_an_authorized_target_once_and_recovery_prefers_claude() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let claude = Arc::new(AtomicUsize::new(6));
+    let (upstream, daemon, port) = fixture(8, Arc::clone(&claude), Duration::ZERO).await;
+    configure(&daemon).await;
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    assert_eq!(generate(&daemon, port, "kiro-fast", false).await, 200);
+    let pool = expect_ok(
+        daemon
+            .call("pool", json!({"provider":"kiro","model":SOURCE}))
+            .await,
+    );
+    let qps = &pool["schedule"]["qps"];
+    assert!(qps["gateway_60s"].as_f64().unwrap() >= 2. / 60.);
+    assert_eq!(qps["claude_60s"], 1. / 60.);
+    assert!(pool["schedule"]["oldest_wait_ms"].is_null());
+    claude.store(0, Ordering::SeqCst);
+    refresh(&daemon).await;
+    // A single sweep is insufficient and cannot silently switch models.
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 503);
+    until(&daemon, |s| s["failover"]["scopes"][0]["approved"] == true).await;
+    assert_ne!(generate(&daemon, port, SOURCE, true).await, 200);
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    until(&daemon, |s| {
+        s["failover"]["scopes"][0]["first_success_ms"].is_number()
+    })
+    .await;
+    claude.store(6, Ordering::SeqCst);
+    refresh(&daemon).await;
+    until(&daemon, |s| s["ordinary_slots"].as_u64().unwrap_or(0) > 0).await;
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    let calls = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|req| req.url.path() == "/generateAssistantResponse")
+        .map(|req| {
+            let data: Value = req.body_json().unwrap();
+            let model = &data["conversationState"]["currentMessage"]["userInputMessage"]["modelId"];
+            (account_index(&req) < 6, model.as_str().unwrap().to_owned())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        [
+            (true, SOURCE.into()),
+            (false, TARGET.into()),
+            (false, TARGET.into()),
+            (true, SOURCE.into())
+        ]
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn simultaneous_loss_stops_target_replays_and_lets_claude_return_independently() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let claude = Arc::new(AtomicUsize::new(6));
+    let (upstream, daemon, port) = fixture(8, Arc::clone(&claude), Duration::ZERO).await;
+    configure(&daemon).await;
+    Mock::given(method("POST"))
+        .and(path("/generateAssistantResponse"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "conversationState":{"currentMessage":{"userInputMessage":{"modelId":TARGET}}}
+        })))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .insert_header("retry-after", "120")
+                .set_body_json(json!({"scope":"model","message":"service unavailable"})),
+        )
+        .with_priority(1)
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    claude.store(0, Ordering::SeqCst);
+    refresh(&daemon).await;
+    until(&daemon, |s| s["failover"]["scopes"][0]["approved"] == true).await;
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 503);
+    until(&daemon, |s| {
+        let target = &s["failover"]["targets"][0];
+        target["status"] == "paused" && target["inflight"] == 0
+    })
+    .await;
+
+    // All calls enter after the explicit model-wide rejection. Neither a
+    // second GPT identity nor a strict caller can bypass this cooldown.
+    let mut wave = tokio::task::JoinSet::new();
+    let client = reqwest::Client::new();
+    for _ in 0..12 {
+        let request = chat_request(&client, &daemon, port, SOURCE).timeout(Duration::from_secs(8));
+        wave.spawn(async move { request.send().await.unwrap().status().as_u16() });
+    }
+    while let Some(result) = wave.join_next().await {
+        assert_eq!(result.unwrap(), 503);
+    }
+    assert_eq!(generate(&daemon, port, SOURCE, true).await, 503);
+    claude.store(6, Ordering::SeqCst);
+    refresh(&daemon).await;
+    until(&daemon, |s| s["ordinary_slots"].as_u64().unwrap_or(0) > 0).await;
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    until(&daemon, |s| {
+        s["failover"]["targets"][0]["status"] == "paused"
+            && s["managed_inflight"]["total"] == 0
+            && s["managed_inflight"]["reserved"] == 0
+            && s["queued"] == 0
+    })
+    .await;
+    let calls = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/generateAssistantResponse")
+        .map(|r| {
+            let data: Value = r.body_json().unwrap();
+            data["conversationState"]["currentMessage"]["userInputMessage"]["modelId"].clone()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(calls, [TARGET, SOURCE]);
+    daemon.stop().await;
+}
+
+/// Use real elapsed time for the hold and the local queue deadline. The
+/// ordinary suite covers the same limits with a deterministic virtual clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "local load test with 18-second generations, run with --release --ignored"]
+async fn one_hundred_qps_with_eighteen_second_generations() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let (upstream, daemon, port) = fixture(
+        120,
+        Arc::new(AtomicUsize::new(120)),
+        Duration::from_secs(18),
+    )
+    .await;
+    let mut cfg = read_config(&daemon).await;
+    // Fix the roster and per-account limit so all 100 slots stay full
+    // until the 2 s admission deadline of even the last arrival has passed.
+    let mut policy = toml::from_str::<Config>(include_str!(
+        "../../../../docs/examples/kiro-scheduling-peak.toml"
+    ))
+    .unwrap()
+    .pool
+    .untagged
+    .unwrap();
+    policy.claude.size_mode = SizeMode::Fixed;
+    policy.claude.fixed_size = Some(50);
+    policy.claude.adaptive.mode = AdaptiveMode::Manual;
+    policy.claude.adaptive.manual_limit = 2;
+    cfg.pool.untagged = Some(policy);
+    publish(&daemon, &cfg).await;
+    refresh(&daemon).await;
+    until(&daemon, |s| {
+        s["claude_accounts"] == 120 && s["rotation"]["covered"] == true
+    })
+    .await;
+    cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Enforce;
+    publish(&daemon, &cfg).await;
+    until(&daemon, |s| s["ordinary_slots"] == 100).await;
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(35))
+        .build()
+        .unwrap();
+    let mut calls = tokio::task::JoinSet::new();
+    let started = tokio::time::Instant::now();
+    for i in 0..200 {
+        tokio::time::sleep_until(started + Duration::from_millis(10 * i)).await;
+        let request = chat_request(&client, &daemon, port, SOURCE);
+        calls.spawn(async move {
+            let response = request.send().await.unwrap();
+            let status = response.status().as_u16();
+            if status == 503 {
+                assert!(response.headers().contains_key("retry-after"));
+                let error: Value = response.json().await.unwrap();
+                assert_eq!(error["error"]["message"], "Service busy, please retry");
+                return false;
+            }
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["choices"][0]["message"]["content"], "pong");
+            true
+        });
+    }
+    until(&daemon, |s| {
+        s["managed_inflight"]["total"] == 100 && s["queued"] == 0
+    })
+    .await;
+    let mut completed = 0;
+    while let Some(result) = calls.join_next().await {
+        completed += usize::from(result.unwrap());
+    }
+    assert_eq!(completed, 100);
+    let mut starts = [0usize; 120];
+    for req in upstream.received_requests().await.unwrap() {
+        if req.url.path() == "/generateAssistantResponse" {
+            let body: Value = req.body_json().unwrap();
+            assert_eq!(
+                body["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
+                SOURCE
+            );
+            starts[account_index(&req)] += 1;
+        }
+    }
+    assert_eq!(starts.iter().sum::<usize>(), completed);
+    assert_eq!(starts.iter().filter(|&&n| n == 2).count(), 50);
+    until(&daemon, |s| {
+        s["managed_inflight"]["total"] == 0
+            && s["managed_inflight"]["reserved"] == 0
+            && s["queued"] == 0
+            && s["storage_error"].is_null()
+    })
+    .await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn manual_probe_needs_a_successful_terminal_response_even_in_legacy_mode() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ListAvailableModels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models":[{"modelId":SOURCE}]
+        })))
+        .mount(&upstream)
+        .await;
+    let index = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/generateAssistantResponse"))
+        .respond_with(move |_: &wiremock::Request| {
+            let reason = ["THROTTLED", "FAILED", "CONTENT_FILTERED", "END_TURN"]
+                [index.fetch_add(1, Ordering::SeqCst)];
+            let mut body =
+                event_stream_frame("assistantResponseEvent", json!({"content":"partial text"}));
+            body.extend(event_stream_frame(
+                "messageMetadataEvent",
+                json!({"messageMetadataEvent":{"stopReason":reason}}),
+            ));
+            ResponseTemplate::new(200).set_body_raw(body, "application/vnd.amazon.eventstream")
+        })
+        .expect(4)
+        .mount(&upstream)
+        .await;
+    let daemon = Daemon::start_http(
+        unused_tcp_port(),
+        &format!("{}/generateAssistantResponse", upstream.uri()),
+    )
+    .await;
+    expect_ok(
+        daemon
+            .call(
+                "account.import",
+                json!({"accounts":[{
+                    "id":"acc_00000001","email":"probe@example.test","machine_id":"1".repeat(64),
+                    "credentials":{"access_token":"fixture","region":"us-east-1",
+                        "expires_at":4_000_000_000i64,"auth_method":"idc"},
+                    "subscription":{"kind":"pro"},"created_at":1
+                }]}),
+            )
+            .await,
+    );
+    for good in [false, false, false, true] {
+        let result = expect_ok(
+            daemon
+                .call("account.probe", json!({"id":"acc_00000001"}))
+                .await,
+        );
+        assert_eq!(result["probe"]["ok"], good, "{result}");
+        assert_eq!(result["ok"], good);
+    }
+    daemon.stop().await;
+}
