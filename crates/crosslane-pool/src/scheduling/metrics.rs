@@ -158,10 +158,9 @@ impl Metrics {
     }
 
     pub(super) fn denied(&mut self, now: u64, req: &Request, error: Option<&PoolError>) {
-        let group = req
-            .route
-            .group
-            .or_else(|| crate::catalog::is_claude(&req.model).then_some(AccountGroup::Claude));
+        let group = req.route.group.or_else(|| {
+            super::policy::protected_request(&req.model).then_some(AccountGroup::Claude)
+        });
         let labels = self.labels(&req.route, &req.model, group, false);
         let decision = match error {
             None => Decision::Cancelled,

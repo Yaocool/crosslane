@@ -620,6 +620,202 @@ async fn stale_meter_index_cannot_authenticate_a_rotated_key_with_the_same_id() 
     assert!(fixture.wire_models().await.is_empty());
 }
 
+async fn lists_auto(fixture: &Fixture) -> bool {
+    let (status, list) = fixture.call("/v1/models", Value::Null, false).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "auto")
+}
+
+#[tokio::test]
+async fn auto_discovery_requires_current_evidence_for_managed_accounts() {
+    use crosslane_pool::catalog::{CatalogSource, CatalogStatus};
+    let fixture = Fixture::new(settings(), 200, false).await;
+    let pool = fixture.state.pool();
+    let mut account = account_with_usage("cold", "cold@example.invalid", true, None);
+    account.machine_id = "c".repeat(64);
+    pool.replace_accounts(vec![account.clone()]).await;
+    let runtime = pool.get(&account.id).await.unwrap();
+    fixture
+        .state
+        .models
+        .finish_refresh(crosslane_kiro::static_models());
+    let now = crosslane_pool::scheduling_time_ms();
+    let stale = now - crosslane_core::config::CatalogConfig::MAX_STALE_SECONDS * 1000 - 1;
+    let models = vec!["auto".to_owned(), SOURCE.into(), TARGET.into()];
+    runtime.set_supported_models(models.clone()).await;
+    assert!(pool.record_catalog(
+        &account,
+        CatalogSample::upstream(stale - 1, stale, models.clone())
+    ));
+    assert_eq!(pool.catalog_view(&account).status, CatalogStatus::Stale);
+    assert!(!lists_auto(&fixture).await);
+    let mut sample = CatalogSample::upstream(now - 1, now, models.clone());
+    sample.source = CatalogSource::Static;
+    runtime
+        .set_model_catalog(models, crosslane_kiro::ModelSource::Static)
+        .await;
+    assert!(pool.record_catalog(&account, sample));
+    assert_eq!(pool.catalog_view(&account).status, CatalogStatus::Static);
+    assert!(!lists_auto(&fixture).await);
+    assert!(fixture.wire_models().await.is_empty());
+}
+
+#[tokio::test]
+async fn auto_discovery_keeps_legacy_scopes_and_explicit_aliases() {
+    let mut config = settings();
+    config.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Observe;
+    let fixture = Fixture::new(config, 200, false).await;
+    fixture
+        .state
+        .models
+        .finish_refresh(crosslane_kiro::static_models());
+    fixture
+        .state
+        .pool()
+        .get("acc_route")
+        .await
+        .unwrap()
+        .set_supported_models(["auto".into()])
+        .await;
+    assert!(lists_auto(&fixture).await);
+
+    let mut config = settings();
+    config
+        .pool
+        .untagged
+        .as_mut()
+        .unwrap()
+        .claude
+        .failover
+        .clear();
+    config.proxy_service[0].account_tag = Some(String::from("manual").into());
+    let fixture = Fixture::new(config, 200, false).await;
+    let mut account = account_with_usage("legacy", "legacy@example.invalid", true, None);
+    account.tags.push("manual".into());
+    account.machine_id = "d".repeat(64);
+    let pool = fixture.state.pool();
+    pool.replace_accounts(vec![account]).await;
+    pool.get("legacy")
+        .await
+        .unwrap()
+        .set_supported_models(["auto".into()])
+        .await;
+    fixture
+        .state
+        .models
+        .finish_refresh(crosslane_kiro::static_models());
+    assert!(lists_auto(&fixture).await);
+
+    let mut config = settings();
+    config
+        .pool
+        .untagged
+        .as_mut()
+        .unwrap()
+        .claude
+        .failover
+        .clear();
+    config.model_mapping[0].source_models = vec!["auto".into()];
+    let fixture = Fixture::new(config, 200, true).await;
+    assert!(lists_auto(&fixture).await);
+}
+
+#[tokio::test]
+async fn auto_tracks_the_verified_account_catalog_across_loss_and_recovery() {
+    let mut config = settings();
+    config.features.default_model_id.clear();
+    let fixture = Fixture::new(config, 200, false).await;
+    let pool = fixture.state.pool();
+    let account = pool.snapshot().await.pop().unwrap();
+    let runtime = pool.get(&account.id).await.unwrap();
+    // Leave auto in the global metadata even when it disappears for this account.
+    fixture
+        .state
+        .models
+        .finish_refresh(crosslane_kiro::static_models());
+    let now = crosslane_pool::scheduling_time_ms();
+    for (at, ids) in [
+        (now - 400, vec!["auto", SOURCE, TARGET]),
+        (now - 300, vec![TARGET]),
+        (now - 200, vec!["auto", SOURCE, TARGET]),
+        (now - 100, vec![SOURCE, TARGET]),
+    ] {
+        let available = ids.contains(&"auto");
+        let models: Vec<_> = ids.into_iter().map(str::to_owned).collect();
+        runtime.set_supported_models(models.clone()).await;
+        assert!(pool.record_catalog(&account, CatalogSample::upstream(at - 1, at, models)));
+        pool.reconcile_schedule().await;
+        assert_eq!(lists_auto(&fixture).await, available);
+        let (status, body) = fixture.call("/v1/messages", prompt("auto"), false).await;
+        assert_eq!(status.is_success(), available, "{body}");
+        if available {
+            assert_eq!(body["model"], "auto");
+        }
+    }
+    assert_eq!(fixture.wire_models().await, ["auto", "auto"]);
+    assert_eq!(runtime.active(), 0);
+}
+
+#[tokio::test]
+async fn auto_cannot_borrow_a_confirmed_claude_transfer() {
+    use crosslane_ipc::protocol::{method, Request as Rpc, Response};
+    let mut config = settings();
+    config.features.default_model_id.clear();
+    let fixture = Fixture::new(config, 200, true).await;
+    for operation in [method::POOL, method::MODEL_RESOLVE] {
+        let params = json!({"model":"kiro/auto","service_id":SERVICE,"api_key_id":KEY});
+        let Response::Ok { result, .. } =
+            crate::admin::handlers::dispatch(&fixture.state, Rpc::new(1, operation, params)).await
+        else {
+            panic!("auto inspection failed");
+        };
+        assert!(result["failover"].is_null());
+        assert_eq!(result["preview"]["transferred"], false);
+        assert_eq!(result["preview"]["eligible"], 0);
+        if operation == method::MODEL_RESOLVE {
+            assert_eq!(result["available"], false);
+            assert!(result["resolved_model"].is_null());
+        }
+    }
+    for (path, model) in [
+        ("/v1/messages", "auto"),
+        ("/v1/chat/completions", "kiro/auto"),
+        ("/v1/messages/count_tokens", "auto"),
+    ] {
+        let (status, body) = fixture.call(path, prompt(model), false).await;
+        assert!(!status.is_success(), "{path}: {body}");
+    }
+    assert!(fixture.wire_models().await.is_empty());
+    // Positive control: the same key, service and account can use the approved source.
+    let (status, body) = fixture.call("/v1/messages", prompt(SOURCE), false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.wire_models().await, [TARGET]);
+}
+
+#[tokio::test]
+async fn auto_respects_an_explicit_default_without_charging_it_as_a_claude_transfer() {
+    let fixture = Fixture::new(settings(), 200, true).await;
+    let path = "/v1/messages";
+    assert!(!fixture
+        .call(path, prompt("auto"), true)
+        .await
+        .0
+        .is_success());
+    assert!(fixture.wire_models().await.is_empty());
+    let (status, body) = fixture.call(path, prompt("auto"), false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.wire_models().await, [TARGET]);
+    let keys = fixture.state.meter.list();
+    assert_eq!(keys[0].usage.by_original_model["auto"].requests, 1);
+    assert_eq!(keys[0].usage.by_kiro_model[TARGET].requests, 1);
+    let logs = fixture.state.stats.snapshot(Some(1));
+    assert!(logs.recent_requests[0].model_mapping_rule.is_none());
+}
+
 #[tokio::test]
 async fn strict_headers_stop_default_fallback_even_without_a_conditional_rule() {
     let mut config = settings();

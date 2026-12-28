@@ -725,6 +725,17 @@ impl Live {
             members.push(Member {
                 id: row.key.clone(),
                 models,
+                // A trusted GPT-only snapshot pauses the whole Claude seat
+                // during confirmation. It does not say that GPT disappeared.
+                retained_models: if lost
+                    && matches!(
+                        row.catalog.status,
+                        CatalogStatus::Pending | CatalogStatus::NonClaude
+                    ) {
+                    row.catalog.models.clone()
+                } else {
+                    Vec::new()
+                },
                 active: row.active,
                 sent: row.sent,
                 eligible: present && claude && (row.ready() || row.reason == "updating"),

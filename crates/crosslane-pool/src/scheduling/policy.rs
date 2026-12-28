@@ -15,13 +15,19 @@ use sha2::{Digest, Sha256};
 
 use super::inventory::Row;
 use super::{Inventory, Live, RoutePreview, RouteRequest};
-use crate::catalog::{is_claude, CatalogStatus, ProofStatus};
+use crate::catalog::{is_claude_or_auto, CatalogStatus, ProofStatus};
 use crate::failover::{Attempt, TransferDecision, TransferInput};
 use crate::rotation::Phase;
 use crate::PoolError;
 
 pub(super) fn equivalent(left: &str, right: &str) -> bool {
     left.eq_ignore_ascii_case(right) || model_key(left) == model_key(right)
+}
+
+// Apply the same admission limits to Kiro's auto entry as to Claude. Keep
+// the wire model and authorization exact, including for failover rules.
+pub(super) fn protected_request(model: &str) -> bool {
+    is_claude_or_auto(&model_key(model))
 }
 
 fn local(model: &str) -> &str {
@@ -479,7 +485,7 @@ impl Live {
         if req.route.group.is_some() {
             return req.route.group;
         }
-        if is_claude(&model_key(&req.model)) {
+        if protected_request(&req.model) {
             return Some(AccountGroup::Claude);
         }
         let mut uncertain = false;

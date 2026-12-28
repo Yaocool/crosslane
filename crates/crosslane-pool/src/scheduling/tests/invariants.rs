@@ -319,15 +319,135 @@ async fn shortening_the_policy_cannot_renew_the_budget_of_a_detached_stream_wait
 }
 
 #[tokio::test]
+async fn auto_shares_claude_slots_but_must_be_listed_and_cannot_use_a_gpt_only_account() {
+    let mut cfg = fixed(1, 1);
+    cfg.pool.untagged.as_mut().unwrap().claude.queue.capacity = 0;
+    let accounts = [account("a"), account("b"), account("gpt")];
+    let pool = AccountPool::new(accounts.to_vec(), cfg.pool.clone());
+    let now = scheduling_time_ms();
+    for a in &accounts[..2] {
+        sample(&pool, a, &["auto", OPUS, GPT], now - 400);
+    }
+    sample(&pool, &accounts[2], &[GPT], now - 400);
+    pool.reconcile_schedule().await;
+
+    let auto = pool.acquire("auto", 0., &[]).await.unwrap();
+    assert_eq!(auto.group(), Some(AccountGroup::Claude));
+    assert_eq!(auto.model(), "auto");
+    auto.commit().unwrap();
+    assert!(pool.acquire(OPUS, 0., &[]).await.is_err());
+    let gpt = pool.acquire(GPT, 0., &[]).await.unwrap();
+    assert_eq!(gpt.account_id(), "gpt");
+    auto.finish(LeaseOutcome::Success);
+    let claude = pool.acquire(OPUS, 0., &[]).await.unwrap();
+    assert_eq!(claude.account_id(), auto.account_id());
+    assert!(pool.acquire("AUTO", 0., &[]).await.is_err());
+    drop(claude);
+
+    // A named model cannot stand in for the upstream's auto router.
+    for a in &accounts[..2] {
+        sample(&pool, a, &[OPUS, GPT], now - 300);
+    }
+    pool.reconcile_schedule().await;
+    assert!(pool.acquire("auto", 0., &[]).await.is_err());
+    assert!(pool.acquire(OPUS, 0., &[]).await.is_ok());
+    for a in &accounts[..2] {
+        sample(&pool, a, &["auto", GPT], now - 200);
+    }
+    pool.reconcile_schedule().await;
+    let preview = pool
+        .preview_route("auto", &all_ids(&accounts), &RouteRequest::default())
+        .await;
+    assert_eq!(preview.group, Some(AccountGroup::Claude));
+    assert!(!preview.visible && !preview.transferred);
+    assert!(pool.acquire("auto", 0., &[]).await.is_err());
+    let snapshot = pool.schedule_snapshot("auto").unwrap();
+    assert_eq!(snapshot["non_claude_accounts"], 1);
+    assert_eq!(snapshot["unknown_accounts"], 2);
+    assert!(snapshot["metrics"]["by_route"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| { row["labels"]["model"] != "auto" || row["labels"]["group"] == "claude" }));
+}
+
+#[tokio::test]
+async fn losing_auto_with_claude_revokes_an_unsent_reservation_without_substituting_gpt() {
+    let mut cfg = fixed(1, 2);
+    cfg.pool.untagged.as_mut().unwrap().claude.queue.capacity = 0;
+    let accounts = [account("a"), account("b"), account("gpt")];
+    let pool = AccountPool::new(accounts.to_vec(), cfg.pool.clone());
+    let now = scheduling_time_ms();
+    for a in &accounts[..2] {
+        sample(&pool, a, &["auto", OPUS, GPT], now - 30_000);
+    }
+    sample(&pool, &accounts[2], &[GPT], now - 30_000);
+    pool.reconcile_schedule().await;
+    let reserved = pool.acquire("auto", 0., &[]).await.unwrap();
+    for a in &accounts[..2] {
+        sample(&pool, a, &[GPT], now - 25_000);
+    }
+    pool.reconcile_schedule().await;
+    assert!(reserved.commit().is_err());
+    drop(reserved);
+    assert_eq!(
+        pool.schedule_snapshot("auto").unwrap()["pending_accounts"],
+        2
+    );
+    for model in [OPUS, "auto"] {
+        assert!(pool.acquire(model, 0., &[]).await.is_err());
+    }
+    assert_eq!(
+        pool.acquire(GPT, 0., &[]).await.unwrap().account_id(),
+        "gpt"
+    );
+    for a in &accounts[..2] {
+        sample(&pool, a, &[GPT], now - 50);
+    }
+    pool.reconcile_schedule().await;
+    let view = pool.schedule_snapshot("auto").unwrap();
+    assert_eq!(view["pending_accounts"], 0);
+    assert_eq!(view["non_claude_accounts"], 3);
+    let incidents = view["rotation"]["incidents"].as_array().unwrap();
+    for id in [OPUS, "auto"] {
+        assert!(
+            incidents
+                .iter()
+                .any(|incident| incident["model"] == id && incident["last_loss_ms"].is_number()),
+            "{incidents:?}"
+        );
+    }
+    // Fewer ready seats can freeze optional capacity for all siblings.
+    // Only a real removal should create loss history and recovery trials.
+    for incident in incidents.iter().filter(|incident| incident["model"] == GPT) {
+        assert!(incident["last_loss_ms"].is_null(), "{incident:?}");
+        assert_eq!(incident["continuous"], false);
+        assert_eq!(incident["recovering"], 0);
+    }
+    assert!(pool.acquire("auto", 0., &[]).await.is_err());
+    assert_eq!(pool.queued(), 0);
+}
+
+#[tokio::test]
 async fn a_fresh_timestamp_does_not_establish_catalog_trust_for_unknown_models_or_duplicate_owners()
 {
     let a = account("a");
     let pool = AccountPool::new(vec![a.clone()], fixed(1, 1).pool);
-    sample(&pool, &a, &["auto"], scheduling_time_ms() - 30);
+    let now = scheduling_time_ms();
+    sample(&pool, &a, &["auto"], now - 30_000);
     let state = pool.schedule_health().unwrap();
     assert!(!state.ready);
     assert_eq!(state.unverified, 1);
-    sample(&pool, &a, &[GPT], scheduling_time_ms() - 10);
+    sample(&pool, &a, &[GPT], now - 25_000);
+    assert_eq!(
+        pool.schedule_snapshot("auto").unwrap()["pending_accounts"],
+        1
+    );
+    sample(&pool, &a, &[GPT], now - 10);
+    assert_eq!(
+        pool.schedule_snapshot("auto").unwrap()["non_claude_accounts"],
+        1
+    );
     assert!(pool.schedule_health().unwrap().ready);
     let mut alias = a.clone();
     alias.id = "b".into();

@@ -34,7 +34,7 @@ pub enum CatalogStatus {
     Unknown,
     Claude,
     NonClaude,
-    /// An identity previously offered Claude. It has not yet been released.
+    /// An identity previously offered Claude or auto. It has not yet been released.
     Pending,
     /// An explicit, complete [] can prove absence but offers no models.
     Empty,
@@ -136,7 +136,22 @@ pub struct Proof {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Catalog {
+    #[serde(deserialize_with = "restore_entries")]
     entries: BTreeMap<String, Entry>,
+}
+
+fn restore_entries<'de, D>(deserializer: D) -> Result<BTreeMap<String, Entry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut entries = BTreeMap::<String, Entry>::deserialize(deserializer)?;
+    for entry in entries
+        .values_mut()
+        .filter(|entry| entry.seen_auto.is_none())
+    {
+        entry.upgrade_auto_evidence();
+    }
+    Ok(entries)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -147,6 +162,10 @@ struct Entry {
     last_finished_ms: Option<u64>,
     last_positive_ms: Option<u64>,
     first_positive_ms: Option<u64>,
+    /// None on older checkpoints whose negatives did not exclude auto.
+    /// This protects an identity without inventing a named Claude observation.
+    #[serde(default)]
+    seen_auto: Option<bool>,
     verified: Option<Verified>,
     release: Release,
     /// A network outage breaks an in-progress pair. A pair already complete
@@ -220,22 +239,27 @@ pub fn is_claude(model: &str) -> bool {
         || lower.starts_with("anthropic.claude")
 }
 
+/// Auto shares the account protection boundary, but is not a named
+/// Claude model and cannot prove Claude availability or recovery.
+pub fn is_claude_or_auto(model: &str) -> bool {
+    model.eq_ignore_ascii_case("auto") || is_claude(model)
+}
+
 fn known_non_claude(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     !lower.contains("claude")
         && !lower.contains("anthropic")
-        && (lower == "auto"
-            || [
-                "gpt-",
-                "glm-",
-                "deepseek-",
-                "minimax-",
-                "qwen",
-                "gemini-",
-                "mistral-",
-            ]
-            .iter()
-            .any(|prefix| lower.starts_with(prefix) && lower.len() > prefix.len()))
+        && [
+            "gpt-",
+            "glm-",
+            "deepseek-",
+            "minimax-",
+            "qwen",
+            "gemini-",
+            "mistral-",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix) && lower.len() > prefix.len())
 }
 
 /// Classify a complete upstream snapshot without applying absence history.
@@ -244,11 +268,7 @@ pub fn classify(models: &[String]) -> CatalogStatus {
         CatalogStatus::Empty
     } else if models.iter().any(|model| is_claude(model)) {
         CatalogStatus::Claude
-    } else if models.iter().all(|model| known_non_claude(model))
-        && models
-            .iter()
-            .any(|model| !model.eq_ignore_ascii_case("auto"))
-    {
+    } else if models.iter().all(|model| known_non_claude(model)) {
         CatalogStatus::NonClaude
     } else {
         // An unfamiliar family might be a new spelling of Claude. It cannot
@@ -305,6 +325,50 @@ impl Release {
 }
 
 impl Entry {
+    fn requires_confirmation(&self) -> bool {
+        self.last_positive_ms.is_some() || self.seen_auto == Some(true)
+    }
+
+    fn upgrade_auto_evidence(&mut self) {
+        // Only the latest complete scan kept actual model IDs. Older
+        // nonempty negatives might have contained auto alongside GPT.
+        // A checkpoint of repeated explicit [] is already unambiguous.
+        let saw_auto = self.verified.as_ref().is_some_and(|snapshot| {
+            snapshot
+                .models
+                .iter()
+                .any(|model| model.eq_ignore_ascii_case("auto"))
+        }) || self
+            .generation_results
+            .get("auto")
+            .is_some_and(|r| r.last_success_ms.is_some());
+        self.seen_auto = Some(saw_auto);
+        let protect = self.requires_confirmation();
+        let Some(snapshot) = self.verified.as_mut() else {
+            return;
+        };
+        let status = classify(&snapshot.models);
+        if status == CatalogStatus::Ambiguous {
+            snapshot.status = status;
+            self.negatives.clear();
+            self.release = Release::default();
+            for result in self.generation_results.values_mut() {
+                result.reverified_ms = None;
+            }
+        } else if status == CatalogStatus::NonClaude {
+            self.negatives.retain(|sample| {
+                sample.started_ms == snapshot.started_ms
+                    && sample.finished_ms == snapshot.finished_ms
+            });
+            if protect && self.release.count > 0 {
+                self.release.count = 1;
+                self.release.first_ms = snapshot.finished_ms;
+                self.release.last_ms = snapshot.finished_ms;
+                self.release.first_valid_until_ms = snapshot.valid_until_ms;
+            }
+        }
+    }
+
     fn status(&self, cfg: &CatalogConfig, now_ms: u64) -> CatalogStatus {
         let Some(snapshot) = &self.verified else {
             return match self.source {
@@ -317,7 +381,7 @@ impl Entry {
             return CatalogStatus::Stale;
         }
         if snapshot.status == CatalogStatus::NonClaude
-            && self.last_positive_ms.is_some()
+            && self.requires_confirmation()
             && (!self.release.compatible(cfg) || self.release.count < cfg.absence_confirmations)
         {
             return CatalogStatus::Pending;
@@ -425,6 +489,10 @@ impl Entry {
         }
         let deadline = expires_at(sample.finished_ms, cfg);
         let status = classify(&sample.models);
+        *self.seen_auto.get_or_insert(false) |= sample
+            .models
+            .iter()
+            .any(|model| model.eq_ignore_ascii_case("auto"));
         for (model, record) in &mut self.generation_results {
             let Some(denied) = record.denial_ms else {
                 continue;
@@ -452,7 +520,7 @@ impl Entry {
         } else {
             self.first_positive_ms = None;
         }
-        if status == CatalogStatus::NonClaude && self.last_positive_ms.is_some() {
+        if status == CatalogStatus::NonClaude && self.requires_confirmation() {
             self.release.observe(cfg, &sample);
         } else {
             self.release = Release::default();
@@ -540,6 +608,7 @@ impl Catalog {
             previous.clear_evidence();
             previous.source = CatalogSource::Unknown;
             previous.last_positive_ms = previous.last_positive_ms.max(current.last_positive_ms);
+            previous.seen_auto = previous.seen_auto.max(current.seen_auto);
             previous.last_started_ms = previous.last_started_ms.max(current.last_started_ms);
             previous.last_finished_ms = previous.last_finished_ms.max(current.last_finished_ms);
             previous.generation = previous.generation.max(current.generation);
@@ -573,7 +642,7 @@ impl Catalog {
                 CatalogStatus::NonClaude => Some(AccountGroup::NonClaude),
                 _ => None,
             },
-            protected: seen_claude && status != CatalogStatus::NonClaude,
+            protected: entry.requires_confirmation() && status != CatalogStatus::NonClaude,
             status,
             generation: entry.generation,
             verified_at_ms,
@@ -663,13 +732,27 @@ impl Catalog {
         }
         // A response from a long stream submitted *before* a negative scan
         // cannot contradict it. A new real success requires new evidence.
-        if is_claude(model)
+        let auto = model.eq_ignore_ascii_case("auto");
+        if is_claude_or_auto(model)
             && entry.verified.as_ref().is_some_and(|snapshot| {
-                snapshot.finished_ms < started_ms && snapshot.status != CatalogStatus::Claude
+                snapshot.finished_ms < started_ms
+                    && if auto {
+                        matches!(
+                            snapshot.status,
+                            CatalogStatus::NonClaude | CatalogStatus::Empty
+                        )
+                    } else {
+                        snapshot.status != CatalogStatus::Claude
+                    }
             })
         {
             self.invalidate(id, now_ms);
-            self.entries.get_mut(id).unwrap().last_positive_ms = Some(now_ms);
+            let entry = self.entries.get_mut(id).unwrap();
+            if auto {
+                entry.seen_auto = Some(true);
+            } else {
+                entry.last_positive_ms = Some(now_ms);
+            }
             return;
         }
         let key = model_key(model);

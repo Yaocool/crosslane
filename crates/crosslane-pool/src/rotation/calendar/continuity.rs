@@ -57,9 +57,13 @@ impl Rotation {
             return true;
         }
         let old = &self.workers[old_id];
+        // Preserve an existing auto route even after the last demand hint
+        // expires. It cannot qualify either worker as healthy Claude capacity.
         old.models
             .iter()
-            .filter(|m| crate::catalog::is_claude(m) && self.verified_for_handoff(old_id, old, m))
+            .filter(|m| {
+                crate::catalog::is_claude_or_auto(m) && self.verified_for_handoff(old_id, old, m)
+            })
             .all(|model| {
                 let covers = |service: Option<&usize>| {
                     let supports = |id: &str, w: &Worker| {

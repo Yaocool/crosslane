@@ -86,11 +86,15 @@ max_concurrency = 3
 | Claude 列 | JSON 值 | 含义 |
 |---|---|---|
 | 有 | `claude` | 可信目录包含至少一个 Claude 模型。只有 Sonnet 的账号不能因此运行 Opus。 |
-| 无 | `non_claude` | 目录存在可识别的非 Claude 模型且不含 Claude，所需复核已通过。 |
-| 待确认 | `pending` | 曾有 Claude，可信目录近期只返回其他可识别的模型。 |
-| 未知 | `unknown` | 空目录、仅 auto、未知模型族、静态兜底、过期、重复身份或其他证据不足的情况。 |
+| 无 | `non_claude` | 目录只包含可识别的非 Claude 模型，没有 Claude 或 `auto`，所需复核已通过。 |
+| 待确认 | `pending` | 曾有 Claude 或 `auto`，最新可信目录只返回其他可识别的模型。 |
+| 未知 | `unknown` | 没有具体 Claude 型号却仍有 `auto`（包括 `auto + GPT`）、空目录、未知模型族、静态兜底、过期、重复身份或其他证据不足的情况。 |
 
-在执行或 hold 模式下，待确认账号暂停接收新的 Claude 和 GPT 请求，已发送的请求继续，未发送的预约还须在发包前重新检查。Claude 重新出现会重新按 Claude 组评估。默认最少需要两次独立可信结果，后一次查询须在前一次完成至少 20 秒后开始。到时仍需实际刷新成功，失败或超时不会自动放行。确认无 Claude 后还要遵守已有的排空和轮休。首次发现的纯 GPT 账号没有历史 Claude 记录时可以直接归为无 Claude。
+在执行或 hold 模式下，纳管账号进入待确认或未知状态后暂停接收新请求，已发送的请求继续，未发送的预约还须在发包前重新检查。默认最少需要两次独立可信结果，后一次查询须在前一次完成至少 20 秒后开始。到时仍需实际刷新成功，失败或超时不会自动放行。确认无 Claude 后还要遵守已有的排空和轮休。首次发现的纯 GPT 账号没有历史 Claude 或 `auto` 记录时可以直接归为无 Claude。
+
+**Kiro 的 `auto` 是自动选模入口。** 请求这个模型时，账号要有可信的具体 Claude 型号，且目录中实际列出 `auto`。它与 Claude 共用账号并发和轮休。两者同时消失时，模型告警按照目录实际变化列出缺失项。若只有 `auto` 先恢复，该账号保持未知，之前的缺失确认作废。若只有具体 Claude 型号先恢复，按实际型号重新评估，仍不派发 `auto`。
+
+只授权了 Claude 的条件分流规则不会接管 `auto`。已显式配置的普通映射、`features.default_model_id` 兜底和严格原模型请求仍按原规则执行。这里的模型 ID 与调度配置中的 `mode = "auto"` 和 `size_mode = "auto"` 相互独立。
 
 在 `[pool.scheduling.catalog]` 中可调整 `absence_confirmations` 和 `confirmation_interval_seconds`。两次以上的复核须能在 `max_stale_seconds` 内完成。整组缺失另有独立的复查和授权规则，详见第 5 节。`pool list --group unknown` 包含所有未分组账号，`--group pending` 只看待确认。`observe` 只模拟这个过程，范围外账号仅展示最近获得的上游目录结果。
 

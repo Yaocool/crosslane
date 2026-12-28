@@ -218,7 +218,7 @@ async fn timed_fixture(
         .respond_with(move |request: &wiremock::Request| {
             starts.lock().unwrap().push(Instant::now());
             let ids = if account_index(request) < count.load(Ordering::SeqCst) {
-                vec![SOURCE, "claude-sonnet-5", TARGET]
+                vec![SOURCE, "claude-sonnet-5", "auto", TARGET]
             } else {
                 vec![TARGET]
             };
@@ -553,6 +553,7 @@ async fn automatic_claude_loss_reaches_gpt_within_a_minute_without_manual_refres
         .await;
         configure(&daemon, original, ready).await;
         assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+        assert_eq!(generate(&daemon, port, "auto", false).await, 200);
         // No config change or manual refresh after the upstream change.
         let removed = Instant::now();
         claude.store(0, Ordering::SeqCst);
@@ -565,6 +566,7 @@ async fn automatic_claude_loss_reaches_gpt_within_a_minute_without_manual_refres
         .await;
         let detected = removed.elapsed();
         assert_eq!(generate(&daemon, port, SOURCE, false).await, 503);
+        assert_ne!(generate(&daemon, port, "auto", false).await, 200);
         until_for(&daemon, Duration::from_secs(35), |s| {
             s["failover"]["scopes"][0]["approved"] == true
                 && s["accounts"]
@@ -580,6 +582,9 @@ async fn automatic_claude_loss_reaches_gpt_within_a_minute_without_manual_refres
         eprintln!("Kiro mock, {original} lost / {ready} GPT-only, automatic detection {detected:?}, first GPT response {elapsed:?}");
         assert!(elapsed >= Duration::from_secs(if ready > 0 { 5 } else { 20 }));
         assert!(elapsed < Duration::from_secs(60));
+        // The approved source is the exact Claude ID. Loss of the auto
+        // router must not widen that permission to another request.
+        assert_ne!(generate(&daemon, port, "auto", false).await, 200);
         let requests = upstream.received_requests().await.unwrap();
         let pages = starts
             .lock()
@@ -607,13 +612,15 @@ async fn automatic_claude_loss_reaches_gpt_within_a_minute_without_manual_refres
             .iter()
             .filter(|r| r.url.path() == "/generateAssistantResponse")
             .collect::<Vec<_>>();
-        assert_eq!(calls.len(), 2);
-        let body: Value = calls[1].body_json().unwrap();
-        assert_eq!(
-            body["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
-            TARGET
-        );
-        assert!(ready == 0 || account_index(calls[1]) >= original);
+        assert_eq!(calls.len(), 3);
+        for (call, expected) in calls.iter().zip([SOURCE, "auto", TARGET]) {
+            let body: Value = call.body_json().unwrap();
+            assert_eq!(
+                body["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
+                expected
+            );
+        }
+        assert!(ready == 0 || account_index(calls[2]) >= original);
         daemon.stop().await;
     }
 }

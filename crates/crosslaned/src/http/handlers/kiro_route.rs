@@ -148,9 +148,9 @@ impl Scope<'_> {
             || (policy.includes(&[])
                 && self.service.uses_global_account_pool()
                 && self.service.account_ids.is_empty()
-                && crosslane_pool::catalog::is_claude(&crosslane_core::model_policy::model_key(
-                    model,
-                )))
+                && crosslane_pool::catalog::is_claude_or_auto(
+                    &crosslane_core::model_policy::model_key(model),
+                ))
         {
             // This is the scheduler's deterministic Claude branch. No
             // inventory scan is needed for an exclusively untagged service.
@@ -589,6 +589,20 @@ impl Scope<'_> {
                 if !self
                     .conditional_visible(rule, &canonical, can_transfer)
                     .await
+                {
+                    continue;
+                }
+            } else if winner.is_none() && source.eq_ignore_ascii_case("auto") {
+                // A static list or stale display cache is not an auto entitlement.
+                // Check the direct route only. Visibility survives a busy shift,
+                // and accounts outside the schedule retain their legacy scope.
+                let route = self.base_request(source);
+                if !self
+                    .state
+                    .pool()
+                    .preview_route(source, self.accounts, &route)
+                    .await
+                    .visible
                 {
                     continue;
                 }

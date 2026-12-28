@@ -549,17 +549,174 @@ fn equivalent_spelling_does_not_clear_a_denial_or_block_a_different_version() {
 }
 
 #[test]
-fn a_router_name_alone_cannot_remove_claude_protection_or_authorize_a_target() {
+fn auto_never_certifies_a_named_claude_or_an_unprotected_gpt_account() {
+    assert!(is_claude_or_auto("AuTo"));
+    assert!(is_claude_or_auto(OPUS));
+    assert!(!is_claude("auto"));
+    assert!(!is_claude_or_auto(GPT));
+    assert!(!is_claude_or_auto("auto-preview"));
     let mut catalog = Catalog::default();
     for at in [10, 5020] {
         observe(&mut catalog, "a", sample(at, at + 1, &["auto"]));
     }
     assert_eq!(view(&catalog, "a", 5021).status, CatalogStatus::Ambiguous);
     assert_eq!(proof(&catalog, &["a"], 5021).status, ProofStatus::Unknown);
-    observe(&mut catalog, "a", sample(5030, 5031, &["auto", GPT]));
-    assert_eq!(view(&catalog, "a", 5031).status, CatalogStatus::NonClaude);
+    observe(&mut catalog, "a", sample(5030, 5031, &["AUTO", GPT]));
+    let mixed = view(&catalog, "a", 5031);
+    assert_eq!(mixed.status, CatalogStatus::Ambiguous);
+    assert!(mixed.protected && mixed.group.is_none() && !mixed.seen_claude);
+    assert_eq!(proof(&catalog, &["a"], 5031).status, ProofStatus::Unknown);
+    assert_eq!(
+        catalog.model_access("a", GPT, &CatalogConfig::default(), 5031),
+        ModelAccess::Blocked
+    );
     observe(&mut catalog, "a", sample(5040, 5041, &["auto", HAIKU]));
     assert_eq!(view(&catalog, "a", 5041).status, CatalogStatus::Claude);
+    assert_eq!(proof(&catalog, &["a"], 5041).first_positive_ms, Some(5041));
+}
+
+#[test]
+fn auto_return_interrupts_both_absence_checks_without_claiming_claude_recovery() {
+    let mut catalog = Catalog::default();
+    observe(&mut catalog, "a", sample(0, 1, &["auto", OPUS, GPT]));
+    for at in [10, 5010] {
+        observe(&mut catalog, "a", sample(at, at, &[GPT]));
+    }
+    assert_eq!(view(&catalog, "a", 5010).status, CatalogStatus::Pending);
+    assert_eq!(proof(&catalog, &["a"], 5010).status, ProofStatus::Absent);
+    observe(
+        &mut catalog,
+        "a",
+        sample(6000, 6001, &[GPT, "auto"]).scoped(),
+    );
+    let interrupted = proof(&catalog, &["a"], 6001);
+    assert_eq!(interrupted.status, ProofStatus::Unknown);
+    assert_eq!(interrupted.last_positive_ms, Some(1));
+    assert_eq!(interrupted.first_positive_ms, None);
+    assert_eq!(view(&catalog, "a", 6001).confirmations, 0);
+    observe(&mut catalog, "a", sample(20_010, 20_011, &[GPT]));
+    assert_eq!(proof(&catalog, &["a"], 20_011).status, ProofStatus::Pending);
+    assert_eq!(view(&catalog, "a", 20_011).status, CatalogStatus::Pending);
+    observe(&mut catalog, "a", sample(40_011, 40_012, &[GPT]));
+    assert_eq!(view(&catalog, "a", 40_012).status, CatalogStatus::NonClaude);
+    observe(&mut catalog, "a", sample(40_013, 40_014, &[HAIKU, GPT]));
+    assert_eq!(view(&catalog, "a", 40_014).status, CatalogStatus::Claude);
+    assert_eq!(
+        proof(&catalog, &["a"], 40_014).first_positive_ms,
+        Some(40_014)
+    );
+}
+
+#[test]
+fn auto_only_history_survives_restart_and_identity_merge_without_a_claude_grant() {
+    let mut catalog = Catalog::default();
+    observe(&mut catalog, "uid", sample(0, 1, &["auto", GPT]));
+    observe(&mut catalog, "email", sample(0, 1, &[GPT]));
+    assert_eq!(view(&catalog, "email", 1).status, CatalogStatus::NonClaude);
+    catalog.migrate("email", "uid");
+    observe(&mut catalog, "uid", sample(2, 3, &[GPT]));
+    let mut catalog: Catalog =
+        serde_json::from_value(serde_json::to_value(catalog).unwrap()).unwrap();
+    let pending = view(&catalog, "uid", 3);
+    assert_eq!(pending.status, CatalogStatus::Pending);
+    assert!(pending.protected && !pending.seen_claude);
+    observe(&mut catalog, "uid", sample(20_003, 20_004, &[GPT]));
+    let released = view(&catalog, "uid", 20_004);
+    assert_eq!(released.status, CatalogStatus::NonClaude);
+    assert!(!released.protected && !released.seen_claude);
+    let absence = proof(&catalog, &["uid"], 20_004);
+    assert_eq!(absence.status, ProofStatus::Absent);
+    assert!(!absence.seen_claude);
+}
+
+#[test]
+fn only_a_new_auto_success_contradicts_an_absence_and_never_proves_claude() {
+    let mut catalog = Catalog::default();
+    for at in [1, 5001] {
+        observe(&mut catalog, "a", sample(at, at, &[GPT]));
+    }
+    catalog.model_success("a", "auto", 11, 5010);
+    assert_eq!(proof(&catalog, &["a"], 5010).status, ProofStatus::Absent);
+    assert_eq!(view(&catalog, "a", 5010).status, CatalogStatus::NonClaude);
+    catalog.model_success("a", "AUTO", 5011, 5020);
+    let interrupted = proof(&catalog, &["a"], 5020);
+    assert_eq!(interrupted.status, ProofStatus::Unknown);
+    assert!(!interrupted.seen_claude);
+    assert_eq!(interrupted.last_positive_ms, None);
+    assert!(view(&catalog, "a", 5020).refresh_due);
+    observe(&mut catalog, "a", sample(5021, 5022, &[GPT]));
+    assert_eq!(view(&catalog, "a", 5022).status, CatalogStatus::Pending);
+    assert_eq!(proof(&catalog, &["a"], 5022).status, ProofStatus::Pending);
+}
+
+#[test]
+fn legacy_auto_checkpoint_rechecks_unverifiable_negatives_but_keeps_raw_evidence() {
+    let mut catalog = Catalog::default();
+    for id in ["mixed", "former", "named"] {
+        observe(&mut catalog, id, sample(0, 1, &[OPUS, GPT]));
+    }
+    for at in [10, 20_011] {
+        for id in ["mixed", "former", "native"] {
+            observe(&mut catalog, id, sample(at, at, &[GPT]));
+        }
+        observe(&mut catalog, "empty", sample(at, at, &[]));
+    }
+    catalog.reject_model("mixed", OPUS, 20_012, 90_000);
+    let mut state = serde_json::to_value(catalog).unwrap();
+    for entry in state["entries"].as_object_mut().unwrap().values_mut() {
+        entry.as_object_mut().unwrap().remove("seen_auto");
+    }
+    // The old classifier stored these IDs as non_claude, with two
+    // confirmations and two rounds that might both have included auto.
+    state["entries"]["mixed"]["verified"]["models"] = serde_json::json!(["auto", GPT]);
+    let mut catalog: Catalog = serde_json::from_value(state).unwrap();
+    let mixed = view(&catalog, "mixed", 20_012);
+    assert_eq!(mixed.status, CatalogStatus::Ambiguous);
+    assert!(mixed.protected && mixed.seen_claude);
+    assert_eq!(mixed.confirmations, 0);
+    assert_eq!(
+        proof(&catalog, &["mixed"], 20_012).status,
+        ProofStatus::Unknown
+    );
+    assert!(catalog.unresolved_denials("mixed").any(|id| id == OPUS));
+    assert_eq!(
+        view(&catalog, "named", 20_012).status,
+        CatalogStatus::Claude
+    );
+    assert_eq!(
+        view(&catalog, "native", 20_012).status,
+        CatalogStatus::NonClaude
+    );
+    assert_eq!(
+        proof(&catalog, &["native"], 20_012).status,
+        ProofStatus::Pending
+    );
+    assert_eq!(
+        proof(&catalog, &["empty"], 20_012).status,
+        ProofStatus::Absent
+    );
+    let former = view(&catalog, "former", 20_012);
+    assert_eq!(former.status, CatalogStatus::Pending);
+    assert_eq!(former.confirmations, 1);
+    for id in ["mixed", "former", "native"] {
+        observe(&mut catalog, id, sample(40_011, 40_012, &[GPT]));
+    }
+    assert_eq!(
+        view(&catalog, "mixed", 40_012).status,
+        CatalogStatus::Pending
+    );
+    assert_eq!(
+        proof(&catalog, &["mixed"], 40_012).status,
+        ProofStatus::Pending
+    );
+    assert_eq!(
+        view(&catalog, "former", 40_012).status,
+        CatalogStatus::NonClaude
+    );
+    assert_eq!(
+        proof(&catalog, &["native", "former"], 40_012).status,
+        ProofStatus::Absent
+    );
 }
 
 #[test]

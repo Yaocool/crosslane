@@ -41,6 +41,9 @@ fn minutes(n: u64) -> u64 {
 pub struct Member {
     pub id: String,
     pub models: Vec<String>,
+    /// Still listed after losing the protected group. These are evidence
+    /// against a loss incident only, never candidate or handoff capacity.
+    pub retained_models: Vec<String>,
     pub domain: String,
     pub active: usize,
     pub sent: usize,
@@ -69,6 +72,7 @@ impl Default for Member {
         Self {
             id: String::new(),
             models: Vec::new(),
+            retained_models: Vec::new(),
             domain: String::new(),
             active: 0,
             sent: 0,
@@ -751,7 +755,9 @@ impl Rotation {
                         &w.models
                     };
                     for model in previous {
-                        if all_lost || !m.models.contains(model) {
+                        if (all_lost || !m.models.contains(model))
+                            && !m.retained_models.contains(model)
+                        {
                             if repeated && !all_lost {
                                 self.calendar.pause(&m.id, &w.domain, Some(model), now, p);
                             }

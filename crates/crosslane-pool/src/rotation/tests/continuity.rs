@@ -461,3 +461,124 @@ fn simultaneous_busy_survivors_can_stagger_without_lifting_any_limit() {
             .all(|&i| r.view(&data[i].id, OPUS).ordinary <= 1));
     }
 }
+
+#[test]
+fn handoff_preserves_auto_only_where_it_was_verified() {
+    let cfg = enable(manual(1, 2));
+    let edge = 180 * MINUTE;
+    for (old_auto, trial, successor_auto, extend) in [
+        (false, false, false, false),
+        (true, false, false, true),
+        (true, true, false, false),
+        (true, false, true, false),
+    ] {
+        let mut data = roster(2);
+        if old_auto {
+            data[0].models.push("auto".into());
+        }
+        if trial {
+            data[0].handoff_trials.push("auto".into());
+        }
+        if successor_auto {
+            data[1].models.push("auto".into());
+        }
+        let mut r = Rotation::default();
+        refresh(&mut r, 0, &cfg, &data[..1]);
+        refresh(&mut r, edge - 1, &cfg, &data);
+        assert_eq!(r.prebooked(&data[1].id), !extend);
+        refresh(&mut r, edge, &cfg, &data);
+        assert_eq!(r.report().extended, usize::from(extend));
+        if extend {
+            // A fresh catalogue does not make an unverified trial a successor.
+            data[1].models.push("auto".into());
+            data[1].handoff_trials.push("auto".into());
+            refresh(&mut r, edge + 1, &cfg, &data);
+            assert_eq!(ready(&r, &data), [0]);
+            data[1].handoff_trials.clear();
+            refresh(&mut r, edge + 2, &cfg, &data);
+            assert_eq!(r.report().extended, 0);
+        }
+        assert_eq!(ready(&r, &data), [1]);
+    }
+}
+
+#[test]
+fn simultaneous_handoffs_retain_only_the_last_verified_auto_holder() {
+    let cfg = enable(manual(4, 2));
+    let mut data = roster(10);
+    let mut r = Rotation::default();
+    refresh(&mut r, 0, &cfg, &data);
+    let old = ready(&r, &data);
+    assert_eq!(old.len(), 4);
+    for &i in &old {
+        data[i].models.push("auto".into());
+    }
+    let edge = 180 * MINUTE;
+    refresh(&mut r, edge - 1, &cfg, &data);
+    refresh(&mut r, edge, &cfg, &data);
+    assert_eq!(r.report().extended, 1);
+    assert_eq!(r.report().available, 4);
+    assert_eq!(model_total(&r, &data, "auto"), 2);
+    assert_eq!(
+        old.iter()
+            .filter(|&&i| r.view(&data[i].id, OPUS).phase == Phase::Resting)
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn auto_cannot_substitute_for_verified_claude_handoff_eligibility() {
+    let cfg = enable(manual(1, 2));
+    let mut data = roster(1);
+    data[0].models.push("auto".into());
+    data[0].handoff_trials = vec![OPUS.into(), SONNET.into()];
+    let mut r = Rotation::default();
+    refresh(&mut r, 0, &cfg, &data);
+    refresh(&mut r, 180 * MINUTE, &cfg, &data);
+    assert_eq!(r.report().extended, 0);
+    assert_eq!(r.view(&data[0].id, "auto").phase, Phase::Resting);
+
+    let cfg = enable(manual(2, 2));
+    let mut data = roster(6);
+    let mut r = Rotation::default();
+    refresh(&mut r, 0, &cfg, &data);
+    let holders = ready(&r, &data);
+    // A peer covers the named models. The candidate itself must still
+    // provide one of them before it can take over for the auto holder.
+    for (index, member) in data.iter_mut().enumerate() {
+        if index != holders[1] {
+            member.models.push("auto".into());
+        }
+        if !holders.contains(&index) {
+            member.handoff_trials = vec![OPUS.into(), SONNET.into()];
+        }
+    }
+    refresh(&mut r, 1, &cfg, &data);
+    assert!(r.last_holder_risk(&data[holders[0]].id).is_some());
+}
+
+#[test]
+fn auto_coverage_in_another_service_cannot_release_the_last_local_holder() {
+    let cfg = enable(manual(2, 2));
+    let mut data = roster(6);
+    let mut r = Rotation::default();
+    refresh(&mut r, 0, &cfg, &data);
+    let old = ready(&r, &data);
+    for m in &mut data {
+        m.services = vec![1, 2];
+    }
+    for (service, &i) in old.iter().enumerate() {
+        data[i].services = vec![service + 1];
+        data[i].models.push("auto".into());
+    }
+    let edge = 180 * MINUTE;
+    refresh(&mut r, edge - 1, &cfg, &data);
+    refresh(&mut r, edge, &cfg, &data);
+    assert_eq!(r.report().extended, 2);
+    let spare = (0..data.len()).find(|i| !old.contains(i)).unwrap();
+    data[spare].models.push("auto".into());
+    refresh(&mut r, edge + 1, &cfg, &data);
+    assert_eq!(r.report().extended, 0);
+    assert_eq!(r.view(&data[spare].id, "auto").ordinary, 2);
+}

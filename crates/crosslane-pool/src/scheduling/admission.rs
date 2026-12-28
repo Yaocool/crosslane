@@ -450,7 +450,7 @@ impl Live {
 
     fn rejected(&mut self, req: &Request, error: PoolError) -> Decision {
         if req.route.group == Some(crosslane_core::config::AccountGroup::Claude)
-            || crate::catalog::is_claude(&crosslane_core::model_policy::model_key(&req.model))
+            || super::policy::protected_request(&req.model)
         {
             self.rejected = true;
         }
