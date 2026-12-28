@@ -1,0 +1,224 @@
+//! Kiro's manual device flow is independent of the Chromium SSO feature.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crosslane_core::account::Account;
+use crosslane_ipc::protocol::RpcError;
+use crosslane_kiro::UsageLimits;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::super::{accounts, Handled};
+use crate::providers::kiro_login::{Login, Phase};
+use crate::sso::device::{self, Failure, Grant};
+use crate::state::AppState;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start {
+    provider: String,
+    auth: String,
+    start_url: Option<String>,
+    region: String,
+    email: Option<String>,
+}
+
+fn email(value: &str) -> Result<String, RpcError> {
+    let value = value.trim();
+    if value.len() > 254
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !matches!(value.split_once('@'), Some((name, domain))
+            if !name.is_empty() && !domain.is_empty() && !domain.contains('@'))
+    {
+        return Err(RpcError::bad_params("invalid Kiro email address"));
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+pub(crate) async fn start(state: &Arc<AppState>, params: Value) -> Handled {
+    let input: Start = serde_json::from_value(params)
+        .map_err(|_| RpcError::bad_params("invalid Kiro device login parameters"))?;
+    if input.provider != "kiro" || input.auth != "device-flow" {
+        return Err(RpcError::bad_params("expected Kiro device-flow login"));
+    }
+    let expected = input.email.as_deref().map(email).transpose()?;
+    if let Some(address) = &expected {
+        if state.with_accounts(|store| store.find(address).is_some()) {
+            return Err(RpcError::bad_params(format!(
+                "account already exists: {address}"
+            )));
+        }
+    }
+    let start_url = input
+        .start_url
+        .unwrap_or_else(|| state.config.current().sso.start_url.clone());
+    if start_url.trim().is_empty() {
+        return Err(RpcError::bad_params(
+            "请提供 --start-url 或设置 [sso].start_url",
+        ));
+    }
+    let endpoint = device::endpoint(&input.region).map_err(RpcError::bad_params)?;
+    #[cfg(test)]
+    let endpoint = state
+        .providers
+        .kiro_logins
+        .test_endpoint
+        .get()
+        .cloned()
+        .unwrap_or(endpoint);
+    let (grant, challenge) = device::start(endpoint, input.region, start_url.trim())
+        .await
+        .map_err(RpcError::bad_params)?;
+    let login = state.providers.kiro_logins.create(&state.shutdown)?;
+    let mut result = login.status();
+    result["challenge"] = json!(challenge);
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        let phase = run(&state, &login, grant, expected)
+            .await
+            .unwrap_or_else(|error| Phase::Failed {
+                error: error.message,
+            });
+        login.set(phase);
+        // Retain a terminal snapshot briefly for late status requests.
+        let weak = Arc::downgrade(&state);
+        drop(state);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        if let Some(state) = weak.upgrade() {
+            state.providers.kiro_logins.remove(&login.id);
+        }
+    });
+    Ok(result)
+}
+
+async fn run(
+    state: &Arc<AppState>,
+    login: &Login,
+    grant: Grant,
+    expected: Option<String>,
+) -> Result<Phase, RpcError> {
+    let builder_id = grant.builder_id;
+    let credentials = tokio::select! {
+        _ = login.cancelled.cancelled() => return Ok(Phase::Cancelled),
+        result = grant.authorize() => match result {
+            Ok(credentials) => credentials,
+            Err(Failure::Expired) => return Ok(Phase::Expired),
+            Err(Failure::Denied) => return Ok(Phase::Denied),
+            Err(Failure::InvalidClient) => return Err(RpcError::internal("AWS device login client expired or is invalid")),
+            Err(Failure::Failed) => return Err(RpcError::internal("AWS device token exchange failed")),
+        }
+    };
+    // The device code is consumed. Keep the credentials only in this future
+    // while discovering profiles and (if necessary) waiting for a choice.
+    let account = accounts::new_sso_account(String::new(), credentials, vec![]);
+    let timeout = Duration::from_secs(
+        600.min(
+            account
+                .credentials
+                .expires_at
+                .saturating_sub(super::super::now_secs())
+                .max(0) as u64,
+        ),
+    );
+    let (account, limits) = tokio::select! {
+        _ = login.cancelled.cancelled() => return Ok(Phase::Cancelled),
+        _ = tokio::time::sleep(timeout) => return Ok(Phase::Expired),
+        result = validate(state, login, account, builder_id, expected) => result?,
+    };
+    if !login.set(Phase::Saving) {
+        return Ok(Phase::Cancelled);
+    }
+    let account = accounts::save_sso_account(state, account, limits).await?;
+    Ok(Phase::Authorized { account })
+}
+
+async fn validate(
+    state: &Arc<AppState>,
+    login: &Login,
+    mut account: Account,
+    builder_id: bool,
+    expected: Option<String>,
+) -> Result<(Account, UsageLimits), RpcError> {
+    let client = state.kiro();
+    let profiles = client
+        .device_login_profiles(&account, builder_id)
+        .await
+        .map_err(|_| {
+            RpcError::internal(
+                "Kiro profile discovery failed; check organization access and device flow settings",
+            )
+        })?;
+    account.profile_arn = Some(match profiles.as_slice() {
+        [] => {
+            return Err(RpcError::bad_params(
+                "no Kiro profile available for device login",
+            ))
+        }
+        [only] => only.clone(),
+        _ => {
+            login
+                .ask(|reply| Phase::SelectingProfile { profiles, reply })
+                .await?
+        }
+    });
+    let limits = client.get_usage_limits(&account).await.map_err(|_| {
+        RpcError::internal(
+            "Kiro account validation failed during usage limits; account was not saved",
+        )
+    })?;
+    let user_id = accounts::authenticated_sso_user_id(&limits)?;
+    let actual = limits
+        .user_info
+        .as_ref()
+        .and_then(|user| email(&user.email).ok());
+    account.email = match (expected, actual) {
+        (Some(expected), Some(actual)) if expected != actual => {
+            return Err(RpcError::bad_params(
+                "Kiro 登录邮箱与指定邮箱不符，未保存账号",
+            ))
+        }
+        (Some(_), None) => {
+            return Err(RpcError::bad_params(
+                "Kiro 未返回完整邮箱，无法核实指定账号。未保存账号，可使用原有 SSO 登录",
+            ))
+        }
+        (_, Some(actual)) => actual,
+        // Some directories put a display name in the email field. Only
+        // unpinned logins can supply a local address for that stable identity.
+        (None, None) => {
+            login
+                .ask(|reply| Phase::ConfirmEmail {
+                    user_id: user_id.clone(),
+                    reply,
+                })
+                .await?
+        }
+    };
+    account.upstream_user_id = Some(user_id);
+    accounts::validate_account_input(&account)?;
+    Ok((account, limits))
+}
+
+pub(crate) fn confirm(state: &Arc<AppState>, params: Value) -> Handled {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Confirm {
+        provider: String,
+        task_id: String,
+        profile_arn: Option<String>,
+        email: Option<String>,
+    }
+    let input: Confirm = serde_json::from_value(params)
+        .map_err(|_| RpcError::bad_params("invalid Kiro device confirmation"))?;
+    if input.provider != "kiro" {
+        return Err(RpcError::bad_params(
+            "only Kiro device logins accept confirmation",
+        ));
+    }
+    state.providers.kiro_logins.get(&input.task_id)?.confirm(
+        input.profile_arn,
+        input.email.as_deref().map(email).transpose()?,
+    )?;
+    Ok(json!({"confirmed": true}))
+}

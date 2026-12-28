@@ -1,0 +1,335 @@
+use super::*;
+use crosslane_kiro::{endpoint::EndpointOverrides, KiroClient};
+use serde_json::{json, Value};
+use std::time::Duration;
+use wiremock::matchers::{body_json, header, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const START: &str = "https://example.awsapps.com/start";
+const PROFILE: &str = "arn:aws:codewhisperer:eu-central-1:123456789012:profile/first";
+const SECOND: &str = "arn:aws:codewhisperer:us-east-1:123456789012:profile/second";
+
+async fn fixture() -> (TempDir, Arc<AppState>, MockServer) {
+    let (dir, state) = state_with(vec![]).await;
+    let server = MockServer::start().await;
+    let mut config = Config::default();
+    config.sso.start_url = START.into();
+    state.config.replace(config);
+    state
+        .providers
+        .kiro_logins
+        .test_endpoint
+        .set(server.uri())
+        .unwrap();
+    state.set_test_kiro(
+        KiroClient::new(
+            Default::default(),
+            EndpointOverrides {
+                management_url: Some(server.uri()),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    Mock::given(method("POST"))
+        .and(path("/client/register"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "clientId":"test-client", "clientSecret":"test-secret"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).and(path("/device_authorization"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "deviceCode":"device-private", "userCode":"ABCD-EFGH", "expiresIn":30, "interval":1,
+            "verificationUri":"https://example.awsapps.com/start/#/device",
+            "verificationUriComplete":"https://example.awsapps.com/start/#/device?user_code=ABCD-EFGH"
+        }))).mount(&server).await;
+    (dir, state, server)
+}
+
+async fn grant(server: &MockServer, profiles: Value, identity: Value) {
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .and(body_json(json!({
+            "clientId":"test-client","clientSecret":"test-secret","deviceCode":"device-private",
+            "grantType":"urn:ietf:params:oauth:grant-type:device_code"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "accessToken":"access-private","refreshToken":"refresh-private","expiresIn":3600
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/ListAvailableProfiles"))
+        .and(header("authorization", "Bearer access-private"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(profiles))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/getUsageLimits"))
+        .and(header("authorization", "Bearer access-private"))
+        .and(query_param("isEmailRequired", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"userInfo":identity})))
+        .mount(server)
+        .await;
+}
+
+fn params() -> Value {
+    json!({"provider":"kiro","auth":"device-flow","region":"eu-west-1"})
+}
+
+async fn call(state: &Arc<AppState>, name: &str, params: Value) -> Value {
+    let result = expect_ok(dispatch(state, Request::new(1, name, params)).await);
+    for secret in [
+        "device-private",
+        "test-secret",
+        "access-private",
+        "refresh-private",
+    ] {
+        assert!(!result.to_string().contains(secret));
+    }
+    result
+}
+
+async fn start(state: &Arc<AppState>, params: Value) -> Value {
+    let result = call(state, method::V2_LOGIN_START, params).await;
+    assert_eq!(result["challenge"]["user_code"], "ABCD-EFGH");
+    assert_eq!(result["challenge"]["interval_secs"], 1);
+    json!({"provider":"kiro", "task_id":result["id"]})
+}
+
+async fn progress(state: &Arc<AppState>, task: &Value) -> Value {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let result = call(state, method::V2_LOGIN_STATUS, task.clone()).await;
+            assert!(result.get("challenge").is_none());
+            if result["status"] != "pending" && result["status"] != "saving" {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("login progress")
+}
+
+#[tokio::test]
+async fn device_login_registers_once_and_persists_refreshable_idc_credentials() {
+    let (_dir, state, server) = fixture().await;
+    grant(
+        &server,
+        json!({"profiles":[{"arn":PROFILE}]}),
+        json!({"userId":"user-1","email":"User@Example.com"}),
+    )
+    .await;
+    let mut input = params();
+    input["email"] = json!("user@example.com");
+    let task = start(&state, input).await;
+    let result = progress(&state, &task).await;
+    assert_eq!(result["status"], "authorized", "{result}");
+    assert_eq!(result["account"]["email"], "user@example.com");
+    assert_eq!(call(&state, method::V2_LOGIN_CANCEL, task).await, result);
+    let requests = server.received_requests().await.unwrap();
+    let registration = requests[0].body_json::<Value>().unwrap();
+    assert_eq!(registration["issuerUrl"], START);
+    assert_eq!(
+        registration["grantTypes"],
+        json!([
+            "urn:ietf:params:oauth:grant-type:device_code",
+            "refresh_token"
+        ])
+    );
+    assert!(registration.get("redirectUris").is_none());
+    assert_eq!(requests[1].body_json::<Value>().unwrap()["startUrl"], START);
+    assert!(requests
+        .iter()
+        .all(|r| !String::from_utf8_lossy(&r.body).contains("user@example.com")));
+    let saved = AccountStore::load(&state.paths.accounts_file)
+        .await
+        .unwrap();
+    let account = saved.find("user@example.com").unwrap();
+    assert_eq!(account.upstream_user_id.as_deref(), Some("user-1"));
+    assert_eq!(account.profile_arn.as_deref(), Some(PROFILE));
+    assert_eq!(account.credentials.auth_method, AuthMethod::Idc);
+    assert_eq!(account.credentials.region, "eu-west-1");
+    assert_eq!(
+        account.credentials.client_secret.as_deref(),
+        Some("test-secret")
+    );
+    assert_eq!(
+        account.credentials.refresh_token.as_deref(),
+        Some("refresh-private")
+    );
+    assert_eq!(state.with_accounts(|store| store.len()), 1);
+}
+
+#[tokio::test]
+async fn device_login_confirms_only_offered_profiles_and_missing_email() {
+    let (_dir, state, server) = fixture().await;
+    grant(
+        &server,
+        json!({"profiles":[{"arn":PROFILE},{"arn":PROFILE},{"arn":SECOND}]}),
+        json!({"userId":"user-1","email":"Some Display Name"}),
+    )
+    .await;
+    let task = start(&state, params()).await;
+    let select = progress(&state, &task).await;
+    assert_eq!(select["profiles"], json!([PROFILE, SECOND]));
+    let mut choice = task.clone();
+    choice["profile_arn"] = json!("arn:aws:codewhisperer:us-east-1:123456789012:profile/other");
+    assert!(matches!(
+        dispatch(
+            &state,
+            Request::new(1, method::V2_LOGIN_CONFIRM, choice.clone())
+        )
+        .await,
+        Response::Err { .. }
+    ));
+    choice["profile_arn"] = json!(SECOND);
+    call(&state, method::V2_LOGIN_CONFIRM, choice).await;
+    assert_eq!(progress(&state, &task).await["status"], "confirm_email");
+    assert!(state.with_accounts(|store| store.is_empty()));
+    let mut label = task.clone();
+    label["email"] = json!("local@example.com");
+    call(&state, method::V2_LOGIN_CONFIRM, label).await;
+    assert_eq!(progress(&state, &task).await["status"], "authorized");
+    let stored = AccountStore::load(&state.paths.accounts_file)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored
+            .find("local@example.com")
+            .unwrap()
+            .profile_arn
+            .as_deref(),
+        Some(SECOND)
+    );
+}
+
+#[tokio::test]
+async fn device_login_never_saves_another_user_or_an_unverified_identity() {
+    for identity in [
+        json!({"email":"same@different.example","userId":"user-1"}),
+        json!({"email":"same","userId":"user-1"}),
+        json!({"email":"same@example.com"}),
+    ] {
+        let (_dir, state, server) = fixture().await;
+        grant(&server, json!({"profiles":[{"arn":PROFILE}]}), identity).await;
+        let mut input = params();
+        input["email"] = json!("same@example.com");
+        let task = start(&state, input).await;
+        assert_eq!(progress(&state, &task).await["status"], "failed");
+        assert!(state.with_accounts(|store| store.is_empty()));
+    }
+}
+
+#[tokio::test]
+async fn device_login_checks_input_and_cancels_before_first_poll() {
+    let (_dir, state, server) = fixture().await;
+    for (key, value) in [
+        ("region", "eu-west-1.example.com/"),
+        ("start_url", "http://invalid"),
+        ("email", "invalid"),
+        ("browser", "secret"),
+        ("auth", "device-flow-headless"),
+    ] {
+        let mut input = params();
+        input[key] = json!(value);
+        assert!(matches!(
+            dispatch(&state, Request::new(1, method::V2_LOGIN_START, input)).await,
+            Response::Err { .. }
+        ));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let task = start(&state, params()).await;
+    assert_eq!(
+        call(&state, method::V2_LOGIN_CANCEL, task.clone()).await["status"],
+        "cancelled"
+    );
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(progress(&state, &task).await["status"], "cancelled");
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn device_login_handles_pending_then_denial_without_leaking_response() {
+    let (_dir, state, server) = fixture().await;
+    Mock::given(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(json!({"error":"authorization_pending"})),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_json(json!({"error":"access_denied","error_description":"test-secret"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let task = start(&state, params()).await;
+    assert_eq!(progress(&state, &task).await["status"], "denied");
+    assert!(state.with_accounts(|s| s.is_empty()));
+}
+
+#[tokio::test]
+async fn only_explicit_builder_id_login_uses_the_fixed_profile() {
+    for builder in [false, true] {
+        let (_dir, state, server) = fixture().await;
+        grant(
+            &server,
+            json!({"profiles":[]}),
+            json!({"userId":"user-1","email":"user@example.com"}),
+        )
+        .await;
+        let mut input = params();
+        if builder {
+            input["region"] = json!("us-east-1");
+            input["start_url"] = json!("https://view.awsapps.com/start");
+        }
+        let task = start(&state, input).await;
+        let result = progress(&state, &task).await;
+        let requests = server.received_requests().await.unwrap();
+        let registration = requests[0].body_json::<Value>().unwrap();
+        assert_eq!(registration.get("issuerUrl").is_none(), builder);
+        assert_eq!(
+            requests
+                .iter()
+                .any(|r| r.url.path() == "/ListAvailableProfiles"),
+            !builder
+        );
+        if builder {
+            assert_eq!(result["status"], "authorized", "{result}");
+            assert_eq!(state.with_accounts(|s| s.len()), 1);
+        } else {
+            assert_eq!(result["status"], "failed", "{result}");
+            assert!(state.with_accounts(|s| s.is_empty()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn device_login_backs_off_on_slow_down_and_stops_on_expiry() {
+    let (_dir, state, server) = fixture().await;
+    Mock::given(path("/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error":"slow_down"})))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error":"expired_token"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let before = std::time::Instant::now();
+    let task = start(&state, params()).await;
+    assert_eq!(progress(&state, &task).await["status"], "expired");
+    // 1 second before the first request, then interval + 5 seconds.
+    assert!(before.elapsed() >= Duration::from_secs(7));
+    assert!(state.with_accounts(|s| s.is_empty()));
+}

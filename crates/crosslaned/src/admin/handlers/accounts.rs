@@ -485,21 +485,7 @@ pub(super) async fn handle_account_add_sso(
     })
     .await
     .map_err(|error| RpcError::internal(error.to_string()))?;
-    let mut account = Account {
-        id: new_account_id(),
-        email: email.clone(),
-        label: None,
-        enabled: true,
-        machine_id: new_machine_id(),
-        profile_arn: None,
-        upstream_user_id: None,
-        credentials,
-        usage: None,
-        subscription: None,
-        tags,
-        created_at: now_secs(),
-        credit_exhausted: false,
-    };
+    let mut account = new_sso_account(email.clone(), credentials, tags);
     match state.kiro().resolve_profile_arn(&account).await {
         Ok(profile_arn) => account.profile_arn = Some(profile_arn),
         Err(error) => {
@@ -534,6 +520,36 @@ pub(super) async fn handle_account_add_sso(
         );
     }
     account.upstream_user_id = Some(upstream_user_id);
+    to_value(save_sso_account(state, account, limits).await?)
+}
+
+pub(super) fn new_sso_account(
+    email: String,
+    credentials: crosslane_core::account::Credentials,
+    tags: Vec<String>,
+) -> Account {
+    Account {
+        id: new_account_id(),
+        email,
+        label: None,
+        enabled: true,
+        machine_id: new_machine_id(),
+        profile_arn: None,
+        upstream_user_id: None,
+        credentials,
+        usage: None,
+        subscription: None,
+        tags,
+        created_at: now_secs(),
+        credit_exhausted: false,
+    }
+}
+
+pub(super) async fn save_sso_account(
+    state: &Arc<AppState>,
+    mut account: Account,
+    limits: crosslane_kiro::UsageLimits,
+) -> Result<crosslane_ipc::protocol::AccountSummary, RpcError> {
     if let Some(usage) = limits.normalized_usage(now_secs()) {
         account.credit_exhausted =
             crosslane_pool::usage_credit_exhausted(&usage, &state.runtime_config_snapshot().pool);
@@ -547,7 +563,7 @@ pub(super) async fn handle_account_add_sso(
             .map_err(|error| RpcError::bad_params(error.to_string()))
     })
     .await?;
-    to_value(summary)
+    Ok(summary)
 }
 
 pub(super) fn sso_account_validation_error(

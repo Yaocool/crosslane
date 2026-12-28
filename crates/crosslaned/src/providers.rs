@@ -20,6 +20,7 @@ use tracing::warn;
 use crate::stats::ModelCache;
 
 pub(crate) mod browser_login;
+pub(crate) mod kiro_login;
 
 pub struct ProviderManager {
     model_policy: Arc<crosslane_provider::ModelPolicy>,
@@ -28,6 +29,7 @@ pub struct ProviderManager {
     kiro_models: Arc<ModelCache>,
     catalog_observer: Option<Arc<dyn crosslane_copilot::CatalogObserver>>,
     pub browser_logins: browser_login::BrowserLoginManager,
+    pub kiro_logins: kiro_login::KiroLogins,
 }
 
 struct CopilotEntry {
@@ -44,6 +46,7 @@ impl ProviderManager {
             kiro_models,
             catalog_observer: None,
             browser_logins: browser_login::BrowserLoginManager::default(),
+            kiro_logins: kiro_login::KiroLogins::default(),
         }
     }
 
@@ -214,7 +217,7 @@ impl ProviderAdapter for KiroProvider {
                     ProviderProtocol::OpenAiChat,
                     ProviderProtocol::OpenAiResponses,
                 ],
-                device_flow: false,
+                device_flow: true,
                 token_import: true,
                 model_discovery: true,
                 token_counting: CapabilitySupport::Adapted,

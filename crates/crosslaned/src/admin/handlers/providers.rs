@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use super::{accounts::compare_account_names, parse_params, to_value, Handled};
 use crate::state::AppState;
 
+pub(super) mod kiro_device;
 pub(super) mod refresh;
 
 pub(super) async fn handle_capabilities(state: &Arc<AppState>) -> Handled {
@@ -34,6 +35,7 @@ pub(super) async fn handle_capabilities(state: &Arc<AppState>) -> Handled {
             "provider_scoped_model_mapping",
             crosslane_ipc::protocol::MODEL_MAPPING_SERVICE_EXCLUSIONS_FEATURE,
             "provider_scoped_statistics",
+            "kiro_device_flow",
             "copilot_device_flow",
             "copilot_native_messages",
             "copilot_native_chat_completions",
@@ -350,6 +352,9 @@ pub(super) async fn handle_account_import_token(state: &Arc<AppState>, params: V
 }
 
 pub(super) async fn handle_login_start(state: &Arc<AppState>, params: Value) -> Handled {
+    if params["provider"] == "kiro" {
+        return kiro_device::start(state, params).await;
+    }
     #[derive(Deserialize)]
     struct Params {
         provider: String,
@@ -426,6 +431,9 @@ pub(super) async fn handle_login_start(state: &Arc<AppState>, params: Value) -> 
 
 pub(super) async fn handle_login_status(state: &Arc<AppState>, params: Value) -> Handled {
     let (provider, task_id) = parse_login_task(params)?;
+    if provider == "kiro" {
+        return Ok(state.providers.kiro_logins.get(&task_id)?.status());
+    }
     if let Some(result) = state.providers.browser_logins.status(&provider, &task_id) {
         return to_value(result);
     }
@@ -440,6 +448,9 @@ pub(super) async fn handle_login_status(state: &Arc<AppState>, params: Value) ->
 
 pub(super) async fn handle_login_cancel(state: &Arc<AppState>, params: Value) -> Handled {
     let (provider, task_id) = parse_login_task(params)?;
+    if provider == "kiro" {
+        return Ok(state.providers.kiro_logins.get(&task_id)?.cancel());
+    }
     if let Some(result) = state.providers.browser_logins.cancel(&provider, &task_id) {
         return to_value(result);
     }

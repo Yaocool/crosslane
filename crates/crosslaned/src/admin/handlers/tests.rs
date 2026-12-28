@@ -13,6 +13,7 @@ mod config_persistence;
 mod config_snapshot;
 mod force_removal;
 mod identity_selection;
+mod kiro_device;
 mod service_transactions;
 
 fn sample_account(id: &str, email: &str, enabled: bool) -> Account {

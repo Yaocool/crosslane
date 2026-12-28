@@ -1248,7 +1248,7 @@ impl KiroClient {
     async fn fetch_profile_arn_once(&self, account: &Account) -> Result<String, KiroError> {
         tokio::time::timeout(
             Duration::from_secs(10),
-            self.fetch_profile_arn_pages(account),
+            self.fetch_profile_arn_pages(account, None),
         )
         .await
         .unwrap_or_else(|_| {
@@ -1257,10 +1257,47 @@ impl KiroClient {
                 endpoint: "ListAvailableProfiles".into(),
                 message: "profile discovery timed out after 10 seconds".into(),
             })
-        })
+        })?
+        .into_iter()
+        .next()
+        .ok_or_else(|| build_error("missing Kiro profile"))
     }
 
-    async fn fetch_profile_arn_pages(&self, account: &Account) -> Result<String, KiroError> {
+    /// Device login must offer all assigned profiles, without caching an
+    /// implicit first choice or falling back to Builder ID for an organization.
+    pub async fn device_login_profiles(
+        &self,
+        account: &Account,
+        builder_id: bool,
+    ) -> Result<Vec<String>, KiroError> {
+        if builder_id {
+            return Ok(vec![KIRO_BUILDER_ID_PROFILE_ARN.into()]);
+        }
+        let mut profiles = Vec::new();
+        let mut last_error = None;
+        // A region without access must not discard usable profiles from
+        // another region. Only accept completely enumerated pages.
+        for url in self.profile_discovery_urls(account)? {
+            match self.fetch_profile_arn_pages(account, Some(url)).await {
+                Ok(regional) => profiles.extend(regional),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if profiles.is_empty() {
+            if let Some(error) = last_error {
+                return Err(error);
+            }
+        }
+        profiles.sort_unstable();
+        profiles.dedup();
+        Ok(profiles)
+    }
+
+    async fn fetch_profile_arn_pages(
+        &self,
+        account: &Account,
+        device_region: Option<url::Url>,
+    ) -> Result<Vec<String>, KiroError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Profiles {
@@ -1281,8 +1318,13 @@ impl KiroClient {
             .acquire_owned()
             .await
             .map_err(build_error)?;
-        let urls = self.profile_discovery_urls(account)?;
+        let collect_all = device_region.is_some();
+        let urls = match device_region {
+            Some(url) => vec![url],
+            None => self.profile_discovery_urls(account)?,
+        };
         let govcloud = account_api_region(account)?.starts_with("us-gov-");
+        let mut candidates = Vec::new();
         let mut fallback_allowed = false;
         let mut last_error = None;
         for url in urls {
@@ -1316,12 +1358,12 @@ impl KiroClient {
                             endpoint: "ListAvailableProfiles".into(),
                             message: format!("invalid profile discovery response: {error}"),
                         })?;
-                    if let Some(profile_arn) = profiles
+                    for profile_arn in profiles
                         .profiles
                         .into_iter()
                         .filter_map(|profile| profile.arn)
                         .map(|profile_arn| profile_arn.trim().to_owned())
-                        .find(|profile_arn| {
+                        .filter(|profile_arn| {
                             profile_arn.starts_with("arn:")
                                 && profile_arn.len() <= 2_048
                                 && (!govcloud
@@ -1334,7 +1376,16 @@ impl KiroClient {
                             endpoint = %url,
                             "Kiro profile ARN discovered"
                         );
-                        return Ok(profile_arn);
+                        if !collect_all {
+                            return Ok(vec![profile_arn]);
+                        }
+                        if profile_arn != KIRO_BUILDER_ID_PROFILE_ARN
+                            && profile_arn_region(&profile_arn).is_some()
+                            && profile_arn.contains(":profile/")
+                            && !profile_arn.chars().any(char::is_control)
+                        {
+                            candidates.push(profile_arn);
+                        }
                     }
                     if let Some(token) = profiles.next_token.filter(|token| !token.is_empty()) {
                         if page + 1 == MAX_DISCOVERY_PAGES || !seen_tokens.insert(token.clone()) {
@@ -1367,9 +1418,12 @@ impl KiroClient {
             }
         }
 
-        if fallback_allowed && !govcloud {
+        if !candidates.is_empty() {
+            return Ok(candidates);
+        }
+        if !collect_all && fallback_allowed && !govcloud {
             debug!(account = %account.id, "using Kiro Builder ID profile ARN");
-            return Ok(KIRO_BUILDER_ID_PROFILE_ARN.into());
+            return Ok(vec![KIRO_BUILDER_ID_PROFILE_ARN.into()]);
         }
         Err(last_error.unwrap_or_else(|| KiroError {
             status: Some(502),

@@ -92,6 +92,8 @@ pub mod method {
     pub const V2_LOGIN_STATUS: &str = "v2.login.status";
     /// Cancel an interactive login task.
     pub const V2_LOGIN_CANCEL: &str = "v2.login.cancel";
+    /// Select an offered Kiro profile or confirm a missing local account email.
+    pub const V2_LOGIN_CONFIRM: &str = "v2.login.confirm";
     /// Supply a one-time code to a remote authorization browser.
     pub const V2_LOGIN_SUBMIT_CODE: &str = "v2.login.submitCode";
     /// Enable or disable a provider-neutral account.
@@ -250,6 +252,7 @@ pub mod method {
         V2_LOGIN_START,
         V2_LOGIN_STATUS,
         V2_LOGIN_CANCEL,
+        V2_LOGIN_CONFIRM,
         V2_LOGIN_SUBMIT_CODE,
         V2_ACCOUNT_SET_ENABLED,
         V2_ACCOUNT_REMOVE,

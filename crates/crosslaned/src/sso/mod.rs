@@ -1,9 +1,10 @@
-//! IAM Identity Center authorization-code + PKCE login.
+//! IAM Identity Center login. Only the authorization-code flow needs Chromium.
+
+pub(crate) mod device;
 
 #[cfg(feature = "sso")]
 pub(crate) mod browser;
 
-#[cfg(feature = "sso")]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "sso")]
@@ -11,20 +12,19 @@ use anyhow::Context;
 use anyhow::{anyhow, Result};
 #[cfg(any(feature = "sso", test))]
 use base64::Engine;
-#[cfg(feature = "sso")]
 use crosslane_core::account::AuthMethod;
 use crosslane_core::account::Credentials;
 #[cfg(any(feature = "sso", test))]
 use rand::RngCore;
+use serde::Deserialize;
 #[cfg(feature = "sso")]
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 #[cfg(any(feature = "sso", test))]
 use sha2::{Digest, Sha256};
 #[cfg(feature = "sso")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(feature = "sso")]
 use tokio::net::TcpListener;
-#[cfg(feature = "sso")]
 use url::Url;
 
 #[cfg(feature = "sso")]
@@ -190,7 +190,6 @@ async fn wait_for_login_outcome(
     .map_err(|_| anyhow!("SSO login timed out after {timeout_secs} seconds"))?
 }
 
-#[cfg(feature = "sso")]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Registration {
@@ -233,7 +232,6 @@ async fn register_client(
     decode_response(response, "client registration").await
 }
 
-#[cfg(feature = "sso")]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TokenResponse {
@@ -370,7 +368,6 @@ fn random_urlsafe(bytes: usize) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random)
 }
 
-#[cfg(feature = "sso")]
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
