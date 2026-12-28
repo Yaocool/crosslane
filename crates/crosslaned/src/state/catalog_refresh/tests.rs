@@ -14,6 +14,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
 
+mod account_batch;
+
 async fn fixture(
     server: &MockServer,
     mode: UntaggedMode,
@@ -765,6 +767,7 @@ fn parallel_success_does_not_erase_a_concurrent_throttle() {
         local_generation: "pending:a".into(),
         provisional: false,
         binding: [1; 32],
+        plan: PlanKey::default(),
         revision: 1,
     };
     let mut error = KiroError {
@@ -796,6 +799,7 @@ fn retry_after_outlives_bearer_rotation_but_unauthorized_can_be_rechecked() {
         local_generation: "pending:a".into(),
         provisional: false,
         binding: [1; 32],
+        plan: PlanKey::default(),
         revision: 1,
     };
     let replacement = FetchKey {

@@ -169,6 +169,44 @@ passwords; `add-sso --headful` remains available for manual browser verification
 
 For Kiro endpoint and protocol details, see [client compatibility](client-compatibility.md#kiro-endpoints-and-upstream-refusals).
 
+#### Plan changes and batch refreshes
+
+After a Kiro upgrade, renewal or quota reset, use `--status-only` to query
+quota and subscription with the existing credentials. This does not rotate
+tokens or send inference requests. Enabled OAuth accounts also verify the model
+catalog when dynamic discovery is on. Static Kiro API keys have no OAuth catalog.
+
+```bash
+crosslane account refresh acc_00000001 user@example.com --status-only
+crosslane --json account refresh --provider kiro --all --status-only --concurrency 4
+crosslane account refresh --provider kiro acc_00000001 acc_00000002 --concurrency 2
+```
+
+The third command forces token rotation. Status-only defaults to
+Kiro. Ordinary `--all` still covers every provider unless scoped. Manual batches
+include disabled accounts without enabling them. Background jobs scan enabled
+accounts only. IDs, emails and `provider/account_id` references are deduplicated.
+
+Overlapping Kiro batches and timers on one daemon share refresh results for the
+same account and credential. A status check can add model discovery to a
+pending usage check. If authentication repair replaces a grant during the
+check, stale results are discarded and the check can retry once on the new
+grant. A later, separate forced refresh still rotates the token.
+
+During proactive renewal, an eligible account can keep accepting requests
+within its existing limits while its token remains valid and unrejected.
+If every token expires or is rejected, the pool can still run out of usable
+accounts. Prefer `--status-only` for a subscription or quota change.
+
+Set `account_refresh_concurrency = 4` under the existing `[tasks]` section for
+future batches and background token, status and quota checks. Use
+`--concurrency` to override the batch size for one invocation. The range is 1–8,
+with a combined ceiling of eight concurrent maintenance operations per daemon.
+Inference limits are independent. Batch failures return a nonzero exit code
+and preserve successes and `errors` in JSON. If a successful token rotation
+reports `status_error`, retry only the status check. Plain `--all` can still
+use older daemons. Upgrade `crosslaned` for the new arguments.
+
 ### GitHub Copilot
 
 Create a Copilot provider, then authorize an account through GitHub Device

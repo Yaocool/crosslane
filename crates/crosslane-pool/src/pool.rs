@@ -170,6 +170,14 @@ impl Drop for QueueGuard {
 }
 
 impl AccountLease {
+    /// The pool keeps a healthy bearer selectable during a proactive renewal.
+    /// Avoid joining a slow issuer call on the request's dispatch budget.
+    pub fn renewing_usable_token(&self, account: &Account, now: i64) -> bool {
+        self.state.serving_during_renewal()
+            && !account.credentials.access_token.trim().is_empty()
+            && !account.is_token_expiring(now, 0)
+    }
+
     pub async fn account(&self) -> Account {
         self.state.account.read().await.clone()
     }
@@ -707,19 +715,54 @@ impl AccountPool {
         revision: u64,
         valid: impl FnOnce(&Account) -> bool,
     ) -> bool {
+        self.finish_quota_recheck(owner, revision, None, valid)
+            .await
+    }
+
+    /// Keep even a disk-only exhaustion flag until status and model discovery
+    /// have both completed for the same grant and observation.
+    pub async fn recover_verified_quota_if(
+        &self,
+        owner: &Arc<AccountState>,
+        revision: u64,
+        generation: u64,
+        valid: impl FnOnce(&Account) -> bool,
+    ) -> bool {
+        self.finish_quota_recheck(owner, revision, Some(generation), valid)
+            .await
+    }
+
+    async fn finish_quota_recheck(
+        &self,
+        owner: &Arc<AccountState>,
+        revision: u64,
+        generation: Option<u64>,
+        valid: impl FnOnce(&Account) -> bool,
+    ) -> bool {
         let members = self.accounts.read().await;
         let mut errors = owner.quota_errors.lock().await;
-        let account = owner.account.read().await;
+        let mut account = owner.account.write().await;
         let mut until = owner.cooling_until.lock().await;
         if !members
             .get(&account.id)
             .is_some_and(|state| Arc::ptr_eq(state, owner))
             || owner.quota_revision() != revision
             || !account.enabled
-            || account.credit_exhausted
             || !valid(&account)
-            || !owner.clear_exhaustion()
         {
+            return false;
+        }
+        if let Some(generation) = generation {
+            if owner.status_generation() != generation
+                || account.usage.as_ref().is_none_or(|usage| {
+                    effective_credit_limit(usage, &self.config()) <= usage.current
+                })
+            {
+                return false;
+            }
+            account.credit_exhausted = false;
+        }
+        if account.credit_exhausted || !owner.clear_exhaustion() {
             return false;
         }
         errors.clear();
@@ -874,11 +917,33 @@ impl AccountPool {
     /// not be verified. External caches must follow the same decision as
     /// the pool, including for imports which reuse an email and local ID.
     pub async fn replace_accounts_tracking_owners(&self, accounts: Vec<Account>) -> Vec<String> {
+        self.replace_changed_accounts(accounts, &HashSet::new())
+            .await
+    }
+
+    /// Unchanged disk rows must not roll back another account's in-flight
+    /// token rotation, UID promotion, quota observation or local charges.
+    pub async fn replace_changed_accounts(
+        &self,
+        accounts: Vec<Account>,
+        unchanged: &HashSet<String>,
+    ) -> Vec<String> {
         let mut next = IndexMap::new();
         let mut inventory = IndexMap::new();
         let mut current = self.accounts.write().await;
         for account in accounts {
             let id = account.id.clone();
+            // Dispatch checks eligibility with try_read(). A write lock on
+            // every unaffected row would briefly veto unrelated sends.
+            if let Some(existing) = current.get(&id).filter(|_| unchanged.contains(&id)) {
+                let live = existing.account.read().await;
+                if crate::RefreshedCredentials::same_owner(&live, &account) {
+                    let identity = crate::scheduling::Registration::new(&live);
+                    inventory.insert(id.clone(), (identity, Arc::clone(existing)));
+                    next.insert(id, Arc::clone(existing));
+                    continue;
+                }
+            }
             let identity = crate::scheduling::Registration::new(&account);
             let state = if let Some(existing) = current.get(&id) {
                 let mut old = existing.account.write().await;

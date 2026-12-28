@@ -461,3 +461,94 @@ async fn ambiguous_owners_do_not_supply_capacity_or_empty_start_evidence() {
         ProofStatus::Unknown
     );
 }
+
+#[tokio::test]
+async fn one_member_shift_keeps_its_cap_and_live_grant_during_proactive_renewal() {
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    for (seconds, rejected, available) in
+        [(180, false, true), (-1, false, false), (180, true, false)]
+    {
+        let server = MockServer::start().await;
+        let signal = Arc::new(tokio::sync::Notify::new());
+        let started = signal.clone();
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                started.notify_one();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "accessToken":"renewed","expiresIn":3600
+                }))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut cfg = fixed(1, 1);
+        cfg.pool.untagged.as_mut().unwrap().claude.queue.capacity = 0;
+        cfg.pool.untagged.as_mut().unwrap().rotation.shortage_policy =
+            crosslane_core::config::ShortagePolicy::Adaptive;
+        let (pool, accounts) = seeded(&cfg, 1, 0).await;
+        drop(
+            pool.acquire(OPUS, 0., &[])
+                .await
+                .expect("one adaptive seat"),
+        );
+        let id = &accounts[0].id;
+        let runtime = pool.get(id).await.unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        {
+            let mut a = runtime.account.write().await;
+            a.credentials.client_id = Some("client".into());
+            a.credentials.client_secret = Some("secret".into());
+            a.credentials.refresh_token = Some("refresh".into());
+            a.credentials.expires_at = now + seconds;
+        }
+        let old = runtime.account.read().await.clone();
+        let refresher = crate::TokenRefresher::new(300)
+            .unwrap()
+            .with_endpoint(server.uri());
+        let pending = async {
+            if rejected {
+                refresher
+                    .refresh_after_auth_failure_and_persist(
+                        &pool,
+                        id,
+                        &old.credentials.access_token,
+                        || async { Ok(None) },
+                        |_| async { Ok(()) },
+                    )
+                    .await
+                    .unwrap()
+                    .changed
+            } else {
+                refresher.refresh_account(&pool, id, false).await.unwrap()
+            }
+        };
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = signal.notified() => {}
+            _ = &mut pending => panic!("expected request before publication"),
+        }
+        pool.reconcile_schedule().await;
+        let lease = pool.acquire(OPUS, 0., &[]).await;
+        if available {
+            let lease = lease.unwrap();
+            assert!(lease.renewing_usable_token(&old, now));
+            lease.commit_for(&old).unwrap();
+            assert!(pool.acquire(OPUS, 0., &[]).await.is_err());
+            assert!(pending.await);
+            assert_eq!(runtime.active(), 1);
+            assert!(pool.acquire(OPUS, 0., &[]).await.is_err());
+            drop(lease);
+        } else {
+            assert_eq!(runtime.health(), AccountHealth::Refreshing);
+            assert!(lease.is_err());
+            assert!(pending.await);
+        }
+        let fresh = pool.acquire(OPUS, 0., &[]).await.unwrap();
+        assert_eq!(fresh.account().await.credentials.access_token, "renewed");
+        assert!(fresh.commit_for(&old).is_err());
+    }
+}

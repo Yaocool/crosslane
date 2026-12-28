@@ -48,12 +48,16 @@ pub struct AccountState {
     // subset that crossed the send boundary before activation or a retag.
     pub(crate) legacy_sent: AtomicUsize,
     health: AtomicU8,
+    // Unix seconds. Nonzero only while an unrejected bearer can cover a
+    // proactive renewal. The deadline also applies to already issued leases.
+    renewing_until: AtomicU64,
     pub(crate) refresh_lock: Mutex<()>,
     pub(crate) last_used_ms: AtomicU64,
     pub(crate) consecutive_errors: AtomicU32,
     pub(crate) cooling_until: Mutex<Option<Instant>>,
     pub(crate) quota_errors: Mutex<VecDeque<Instant>>,
     pub(crate) quota_revision: AtomicU64,
+    status_generation: AtomicU64,
     pub(crate) supported_models: RwLock<Option<AccountModels>>,
 }
 
@@ -64,18 +68,26 @@ impl AccountState {
             active: AtomicUsize::new(0),
             legacy_sent: AtomicUsize::new(0),
             health: AtomicU8::new(AccountHealth::Available as u8),
+            renewing_until: AtomicU64::new(0),
             refresh_lock: Mutex::new(()),
             last_used_ms: AtomicU64::new(0),
             consecutive_errors: AtomicU32::new(0),
             cooling_until: Mutex::new(None),
             quota_errors: Mutex::new(VecDeque::new()),
             quota_revision: AtomicU64::new(0),
+            status_generation: AtomicU64::new(0),
             supported_models: RwLock::new(None),
         })
     }
 
     pub fn health(&self) -> AccountHealth {
         let value = self.health.load(Ordering::Acquire);
+        if value == REFRESH_IN_PROGRESS {
+            let until = self.renewing_until.load(Ordering::Acquire);
+            if until != 0 && now_ms() / 1000 < until {
+                return AccountHealth::Available;
+            }
+        }
         if value & REFRESH_IN_PROGRESS != 0 {
             AccountHealth::Refreshing
         } else {
@@ -89,6 +101,24 @@ impl AccountState {
 
     pub(crate) fn begin_refresh(&self) {
         self.health.fetch_or(REFRESH_IN_PROGRESS, Ordering::AcqRel);
+    }
+
+    pub(crate) fn allow_renewal_until(&self, expires_at: i64) {
+        self.renewing_until
+            .store(expires_at.max(0) as u64, Ordering::Release);
+    }
+
+    pub(crate) fn serving_during_renewal(&self) -> bool {
+        self.renewing_until.load(Ordering::Acquire) != 0
+            && self.health() == AccountHealth::Available
+    }
+
+    /// Withdraw only the rejected bearer, without banning a newer grant.
+    pub async fn reject_renewing_token(&self, rejected: &str) {
+        let current = self.account.read().await;
+        if current.credentials.access_token == rejected {
+            self.allow_renewal_until(0);
+        }
     }
 
     pub(crate) fn restore_health_after_refresh(&self, installed: bool) {
@@ -105,6 +135,7 @@ impl AccountState {
                     previous
                 })
             });
+        self.allow_renewal_until(0);
     }
 
     pub fn active(&self) -> usize {
@@ -149,6 +180,18 @@ impl AccountState {
     /// Fence in-flight usage checks against newer rejections and explicit resets.
     pub fn quota_revision(&self) -> u64 {
         self.quota_revision.load(Ordering::Acquire)
+    }
+
+    /// Called under the account write lock. Subscription-only responses must
+    /// fence older observations even when no numerical usage was returned.
+    pub fn accept_status(&self, generation: u64) -> bool {
+        self.status_generation
+            .fetch_max(generation, Ordering::AcqRel)
+            < generation
+    }
+
+    pub fn status_generation(&self) -> u64 {
+        self.status_generation.load(Ordering::Acquire)
     }
 
     pub(crate) fn exhaust_quota(&self) {

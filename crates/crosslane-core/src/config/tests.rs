@@ -1542,3 +1542,13 @@ fn disabled_models_validate_exact_global_ids_and_round_trip() {
     assert!(!decoded.is_model_disabled("claude-sonnet-4.5"));
     assert_eq!(decoded.models.disabled, config.models.disabled);
 }
+
+#[test]
+fn refresh_concurrency_defaults_for_legacy_tasks_and_rejects_unbounded_batches() {
+    let mut config: Config = toml::from_str("[tasks]\nstatus_check_interval_ms = 30000\n").unwrap();
+    assert_eq!(config.tasks.account_refresh_concurrency, 4);
+    for width in [0, 1, 4, 8, 9] {
+        config.tasks.account_refresh_concurrency = width;
+        assert_eq!(config.validate().is_ok(), (1..=8).contains(&width));
+    }
+}

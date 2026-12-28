@@ -135,6 +135,7 @@ fn response_timeout(method_name: &str) -> Duration {
         | method::DIAGNOSE_ENDPOINTS
         | method::ACCOUNT_REFRESH
         | method::V2_ACCOUNT_REFRESH
+        | method::V2_ACCOUNT_REFRESH_BATCH
         | method::ACCOUNT_PROBE
         | method::V2_ACCOUNT_PROBE
         | method::TASK_RUN => Duration::from_secs(600),

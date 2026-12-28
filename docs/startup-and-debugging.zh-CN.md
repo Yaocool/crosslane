@@ -151,6 +151,26 @@ Kiro 批量添加使用独立的 `email,password` 两列 CSV；支持带引号�
 
 Kiro 上游端点与协议说明见[客户端兼容](client-compatibility.zh-CN.md#kiro-端点与上游拒绝)。
 
+#### 套餐变更与批量刷新
+
+Kiro 刚升级、续费或重置额度时，优先使用 `--status-only`。它使用现有凭证查询额度与订阅，不轮换 Token，也不发起推理。已启用动态发现的 OAuth 账号会同时核实模型目录。Kiro API Key 没有 OAuth 目录，只更新可查询的状态。
+
+```bash
+crosslane account refresh acc_00000001 user@example.com --status-only
+crosslane --json account refresh --provider kiro --all --status-only --concurrency 4
+crosslane account refresh --provider kiro acc_00000001 acc_00000002 --concurrency 2
+```
+
+第三条会强制刷新所选账号的 Token。省略 `--provider` 时，`--status-only` 限定 Kiro，普通 `--all` 沿用所有来源。手动 `--all` 包含禁用账号，不改变启用开关。后台任务只扫描启用账号。ID、邮箱和 `provider/account_id` 可以混用，指向同一账号的参数会合并。
+
+同一个守护进程内，重叠的 Kiro 批次和后台任务会共享同账号、同凭据的刷新结果。后发的状态检查若还需要模型目录，只补查目录。如果鉴权修复先换了 Token，旧凭据的迟到结果不能覆盖新状态，状态任务最多再用新凭据补查一次。前一轮结束后再次手动强刷会重新换证。
+
+主动续期期间，原本能接单的账号可在旧 Token 仍有效且未被拒绝时按原有上限接单。旧 Token 已过期、被拒或账号不满足调度条件时不能借续期接单。全池都没有可用凭据时仍可能暂时无号可用。仅套餐或额度变化时优先使用 `--status-only`。
+
+每批默认同时处理 4 个账号。`--concurrency` 仅覆盖本次命令，范围为 1–8。在现有 `[tasks]` 中设置 `account_refresh_concurrency = 4` 可调整后续批次及后台 Token、状态和额度恢复检查。单个守护进程的这些维护批次合计最多并行 8 个。这些参数不改变推理请求的并发上限。
+
+单号失败时其他账号继续处理。批量命令有失败时返回非零退出码，`--json` 会保留成功结果和 `errors`。Token 已刷新但附带状态检查失败时，查看 `status_error`，只需重试状态同步。运行旧版守护进程时，普通 `--all` 仍可使用，新增参数需同时升级 `crosslaned`。
+
 ### GitHub Copilot
 
 先创建 Copilot 来源，再通过 GitHub Device Flow 授权，或从标准输入导入已有 token：

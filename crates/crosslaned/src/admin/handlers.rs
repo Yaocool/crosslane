@@ -94,6 +94,7 @@ pub async fn dispatch(state: &Arc<AppState>, request: Request) -> Response {
         method::V2_ACCOUNT_REFRESH => {
             providers::handle_account_refresh(state, request.params).await
         }
+        method::V2_ACCOUNT_REFRESH_BATCH => providers::refresh::batch(state, request.params).await,
         method::V2_ACCOUNT_TAG => providers::handle_account_tag(state, request.params).await,
         method::V2_ACCOUNT_PROBE => providers::handle_account_probe(state, request.params).await,
         method::V2_ACCOUNT_RESET_HEALTH => {

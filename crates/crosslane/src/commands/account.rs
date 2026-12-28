@@ -20,6 +20,7 @@ use crate::output::{format_timestamp, print_json, render_table};
 
 mod copilot_input;
 mod kiro_sso;
+mod refresh;
 
 #[cfg(test)]
 use crosslane_ipc::protocol::AccountSummary;
@@ -366,20 +367,27 @@ GitHub Copilot
         /// 账号 ID 或邮箱。
         id: String,
     },
-    /// 立即刷新 Kiro/Copilot 账号 token。
+    /// 并发刷新指定账号的 Token，或仅同步 Kiro 套餐、额度及模型。
     #[command(
-        after_help = "--all 省略 --provider 时覆盖全部来源；使用 --provider 限定实例。\n\n示例：\n  crosslane account refresh --provider kiro --all\n  crosslane account refresh --provider copilot --all",
-        group(clap::ArgGroup::new("refresh_target").required(true).multiple(false).args(["id", "all"]))
+        after_help = "可一次指定多个账号，重复目标只刷新一次。--status-only 默认仅查询 Kiro 管理接口。\\n\\n示例：\\n  crosslane account refresh acc_a acc_b\\n  crosslane account refresh --provider kiro --all --concurrency 4\\n  crosslane account refresh --all --status-only\\n  crosslane account refresh --provider copilot --all",
+        group(clap::ArgGroup::new("refresh_target").required(true).multiple(false).args(["ids", "all"]))
     )]
     Refresh {
-        /// 账号 ID、邮箱或 provider/account_id；与 --all 二选一。
-        id: Option<String>,
-        /// 刷新所选来源的全部账号；省略来源时覆盖全部实例。
-        #[arg(long, conflicts_with = "id")]
+        /// 一个或多个 ID、邮箱或 provider/account_id。
+        #[arg(num_args = 1.., value_name = "ID_OR_EMAIL")]
+        ids: Vec<String>,
+        /// 刷新所选来源的全部账号。
+        #[arg(long)]
         all: bool,
-        /// 限定提供源；--all 时默认聚合全部来源。
+        /// 限定提供源。刷新 Token 时默认覆盖全部来源。
         #[arg(long)]
         provider: Option<String>,
+        /// 只同步 Kiro 账号状态，不强制刷新 Token，不发送推理请求。
+        #[arg(long)]
+        status_only: bool,
+        /// 本次并发数 1–8，默认使用守护进程的 tasks.account_refresh_concurrency。
+        #[arg(long,value_parser=clap::value_parser!(u8).range(1..=8))]
+        concurrency: Option<u8>,
     },
     /// 探测 Kiro/Copilot 账号可用端点与模型。
     #[command(
@@ -1828,57 +1836,14 @@ pub async fn run(client: &mut AdminClient, command: AccountCommand, json: bool) 
                 );
             }
         }
-        AccountCommand::Refresh { id, all, provider } => {
-            if all {
-                let provider = provider.as_deref().unwrap_or("all");
-                let list: ProviderAccountListResult = client
-                    .call(
-                        method::V2_ACCOUNT_LIST,
-                        serde_json::json!({"provider":provider}),
-                    )
-                    .await?;
-                let mut failures = list
-                    .errors
-                    .iter()
-                    .map(|(provider, error)| format!("{provider}: {error}"))
-                    .collect::<Vec<_>>();
-                let mut results = Vec::new();
-                for account in list.accounts {
-                    match client
-                        .call::<serde_json::Value>(
-                            method::V2_ACCOUNT_REFRESH,
-                            serde_json::json!({
-                                "provider":account.provider_id,
-                                "id":account.id
-                            }),
-                        )
-                        .await
-                    {
-                        Ok(result) => results.push(result),
-                        Err(error) => failures.push(error.to_string()),
-                    }
-                }
-                if json {
-                    print_json(&serde_json::json!({"results":results,"errors":failures}))?;
-                } else {
-                    println!("已刷新 {} 个账号", results.len());
-                }
-                if !failures.is_empty() {
-                    return Err(anyhow!(
-                        "{} 个账号刷新失败：{}",
-                        failures.len(),
-                        failures.join("; ")
-                    ));
-                }
-            } else {
-                let result: serde_json::Value = client
-                    .call(
-                        method::V2_ACCOUNT_REFRESH,
-                        serde_json::json!({"id":id,"provider":provider}),
-                    )
-                    .await?;
-                print_result(&result, json, "账号 token 已刷新")?;
-            }
+        AccountCommand::Refresh {
+            ids,
+            all,
+            provider,
+            status_only,
+            concurrency,
+        } => {
+            refresh::run(client, ids, all, provider, status_only, concurrency, json).await?;
         }
         AccountCommand::Probe { id, all, provider } => {
             let result = if all {

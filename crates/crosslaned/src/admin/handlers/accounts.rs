@@ -818,28 +818,19 @@ pub(super) async fn handle_account_refresh(
             .id
             .ok_or_else(|| RpcError::bad_params("id is required unless all=true"))?]
     };
-    let mut refreshed = Vec::new();
-    for id in ids {
-        match state.refresh_account_token(&pool, &id, true).await {
-            Ok(outcome) => {
-                let usage_refreshed = crate::tasks::refresh_account_usage(state, &pool, &id)
-                    .await
-                    .unwrap_or(false);
-                refreshed.push(serde_json::json!({
-                    "id":id,"ok":true,"refreshed":outcome.changed,
-                    "persisted":outcome.persisted(),
-                    "persistence_error":outcome.persistence_error
-                        .as_deref()
-                        .map(crosslane_translate::sanitize_error_message),
-                    "usage_refreshed":usage_refreshed
-                }))
-            }
-            Err(error) => refreshed.push(serde_json::json!({
-                "id":id,"ok":false,"error":crosslane_translate::sanitize_error_message(&error.to_string())
-            })),
-        }
-    }
-    persist_pool_snapshot(state).await?;
+    let width = state.config.current().tasks.account_refresh_concurrency;
+    let targets = state
+        .refresh_targets(&pool, ids.iter().map(String::as_str))
+        .await;
+    let targets = &targets;
+    let refreshed = stream::iter(ids)
+        .map(|id| async move {
+            super::providers::refresh::kiro(state, &id, targets.get(&id), false).await
+        })
+        .buffered(width)
+        .collect::<Vec<_>>()
+        .await;
+    super::providers::refresh::finish_kiro(state).await?;
     to_value(refreshed)
 }
 

@@ -2748,3 +2748,74 @@ async fn model_list_accounts_groups_exact_sets_and_distinguishes_unknown_from_em
 
 #[path = "cli_actions/scheduling.rs"]
 mod scheduling;
+
+#[tokio::test]
+async fn account_refresh_scopes_status_and_keeps_old_single_token_shape() {
+    let (output, requests) = run(
+        &[
+            "account",
+            "refresh",
+            "a",
+            "user@example.com",
+            "--status-only",
+            "--concurrency",
+            "2",
+        ],
+        vec![json!({"results":[],"errors":[],"complete":true,"succeeded":2})],
+    )
+    .await;
+    assert_success(&output);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, method::V2_ACCOUNT_REFRESH_BATCH);
+    assert_eq!(
+        requests[0].params,
+        json!({"provider":"kiro","ids":["a","user@example.com"],"all":false,"status_only":true,"concurrency":2})
+    );
+
+    let (output, requests)=run(&["account","refresh","--provider","kiro","--all"],
+        vec![json!({"results":[[{"ok":true}]],"errors":["kiro/b: failed"],"complete":false,"succeeded":1})]).await;
+    assert!(!output.status.success());
+    assert_eq!(requests[0].method, method::V2_ACCOUNT_REFRESH_BATCH);
+    assert_eq!(requests[0].params["all"], true);
+    assert_eq!(requests[0].params["status_only"], false);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["succeeded"],
+        1
+    );
+
+    for (success, row) in [
+        (true, json!({"ok":true,"persisted":true})),
+        (false, json!({"ok":false,"error":"failed"})),
+        (false, json!({"ok":true,"persisted":false})),
+    ] {
+        let (output, requests) = run(&["account", "refresh", "a"], vec![json!([row])]).await;
+        assert_eq!(output.status.success(), success);
+        assert_eq!(requests[0].method, method::V2_ACCOUNT_REFRESH);
+        assert_eq!(requests[0].params, json!({"id":"a","provider":null}));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!([row])
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_refresh_arguments_do_not_send_a_token_rpc() {
+    for args in [
+        &["account", "refresh", "a", "--all"][..],
+        &["account", "refresh", "a", "--concurrency", "0"][..],
+        &["account", "refresh", "--all", "--concurrency", "9"][..],
+        &[
+            "account",
+            "refresh",
+            "--all",
+            "--status-only",
+            "-p",
+            "copilot",
+        ][..],
+    ] {
+        let (output, requests) = run(args, vec![]).await;
+        assert!(!output.status.success(), "{args:?}");
+        assert!(requests.is_empty());
+    }
+}

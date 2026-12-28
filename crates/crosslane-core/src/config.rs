@@ -578,6 +578,8 @@ impl ModelsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TasksConfig {
+    /// Parallel account maintenance per batch, shared by CLI defaults and timers.
+    pub account_refresh_concurrency: usize,
     /// Token 预刷新扫描间隔。
     pub token_refresh_interval_ms: u64,
     /// 状态检查间隔。
@@ -586,9 +588,14 @@ pub struct TasksConfig {
     pub stats_persist_interval_ms: u64,
 }
 
+impl TasksConfig {
+    pub const MAX_ACCOUNT_REFRESH_CONCURRENCY: usize = 8;
+}
+
 impl Default for TasksConfig {
     fn default() -> Self {
         Self {
+            account_refresh_concurrency: 4,
             token_refresh_interval_ms: 300_000,
             status_check_interval_ms: 60_000,
             stats_persist_interval_ms: 60_000,
@@ -1905,6 +1912,14 @@ impl Config {
                 );
             }
         }
+        if !(1..=TasksConfig::MAX_ACCOUNT_REFRESH_CONCURRENCY)
+            .contains(&self.tasks.account_refresh_concurrency)
+        {
+            return invalid_config(
+                "tasks.account_refresh_concurrency",
+                "must be between 1 and 8",
+            );
+        }
         for (field, value) in [
             (
                 "tasks.token_refresh_interval_ms",
@@ -2940,6 +2955,8 @@ cache_ttl_ms = 3600000
 # 以下任务间隔中，token_refresh/status_check 仅用于 Kiro；stats_persist 为全局统计。
 # Copilot 的短期 API token 由提供源独立按需刷新，模型缓存时间在 [provider.models] 配置。
 [tasks]
+# 单批账号刷新并发数（1–8），用于 Token、套餐额度和耗尽恢复检查。
+account_refresh_concurrency = 4
 # 扫描即将过期 token 的周期。
 token_refresh_interval_ms = 300000
 # 刷新账号额度、订阅与健康状态的周期。

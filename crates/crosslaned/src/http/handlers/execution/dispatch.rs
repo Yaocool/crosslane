@@ -745,7 +745,8 @@ async fn dispatch_upstream(
                 .config
                 .current()
                 .effective_token_refresh_before_expiry(),
-        ) && refresh_expiring(state, &lease, &account).await?
+        ) && !lease.renewing_usable_token(&account, now_secs())
+            && refresh_expiring(state, &lease, &account).await?
         {
             tracing::info!(
                 event = "upstream.token.refreshed",

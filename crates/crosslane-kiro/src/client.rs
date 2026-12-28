@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use crosslane_core::account::{Account, AuthMethod, Subscription, SubscriptionKind, Usage};
+use crosslane_core::account::{
+    Account, AuthMethod, PlanKey, Subscription, SubscriptionKind, Usage,
+};
 use crosslane_core::config::{AgentMode, UpstreamConfig};
 use crosslane_translate::{validate_kiro_tool_history, KiroPayload, WebSearchResults};
 use dashmap::mapref::entry::Entry;
@@ -728,11 +730,12 @@ pub struct KiroClient {
     upstream: UpstreamConfig,
     short_slots: Arc<tokio::sync::Semaphore>,
     stream_slots: Arc<StreamSlots>,
-    model_fetches: Arc<DashMap<(String, String), InFlightModelFetch>>,
+    model_fetches: Arc<DashMap<ModelFetchKey, InFlightModelFetch>>,
     profile_fetches: Arc<DashMap<ProfileFetchKey, InFlightProfileFetch>>,
     profile_cache: Arc<Mutex<lru::LruCache<ProfileFetchKey, CachedProfile>>>,
 }
 
+type ModelFetchKey = (String, String, Option<String>, PlanKey);
 type ProfileFetchKey = (String, String, String);
 
 struct CachedProfile {
@@ -1982,7 +1985,12 @@ impl KiroClient {
                 ModelSource::Static,
             ));
         }
-        let fetch_key = (account.id.clone(), account.credentials.access_token.clone());
+        let fetch_key = (
+            account.id.clone(),
+            account.credentials.access_token.clone(),
+            account.profile_arn.clone(),
+            account.plan_key(),
+        );
         let fetch_id = Uuid::new_v4();
         let fetch = match self.model_fetches.entry(fetch_key.clone()) {
             Entry::Occupied(entry) => entry.get().future.clone(),

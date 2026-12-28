@@ -308,13 +308,22 @@ async fn verified_loss_uses_an_authorized_target_once_and_recovery_prefers_claud
     assert!(qps["gateway_60s"].as_f64().unwrap() >= 2. / 60.);
     assert_eq!(qps["claude_60s"], 1. / 60.);
     assert!(pool["schedule"]["oldest_wait_ms"].is_null());
+    let removed = Instant::now();
     claude.store(0, Ordering::SeqCst);
     refresh(&daemon).await;
+    let detected = Instant::now();
     // A single sweep is insufficient and cannot silently switch models.
     assert_eq!(generate(&daemon, port, SOURCE, false).await, 503);
     until(&daemon, |s| s["failover"]["scopes"][0]["approved"] == true).await;
     assert_ne!(generate(&daemon, port, SOURCE, true).await, 200);
     assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    eprintln!(
+        "Kiro mock, 6 lost Claude / 2 ready GPT: forced detection {:?}, first successful GPT response after detection {:?}",
+        detected.duration_since(removed),
+        detected.elapsed()
+    );
+    // The example explicitly requires a five-second end-to-start gap.
+    assert!(removed.elapsed() >= Duration::from_secs(5));
     until(&daemon, |s| {
         s["failover"]["scopes"][0]["first_success_ms"].is_number()
     })

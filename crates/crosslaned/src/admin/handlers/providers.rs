@@ -12,6 +12,8 @@ use serde_json::{json, Value};
 use super::{accounts::compare_account_names, parse_params, to_value, Handled};
 use crate::state::AppState;
 
+pub(super) mod refresh;
+
 pub(super) async fn handle_capabilities(state: &Arc<AppState>) -> Handled {
     let descriptors = state.providers.descriptors().await;
     to_value(json!({
@@ -26,6 +28,7 @@ pub(super) async fn handle_capabilities(state: &Arc<AppState>) -> Handled {
             "provider_scoped_accounts",
             "provider_scoped_account_tags",
             "provider_scoped_account_probe",
+            "provider_scoped_account_refresh_batch",
             "provider_scoped_models",
             crosslane_ipc::protocol::GLOBAL_MODEL_DISABLE_FEATURE,
             "provider_scoped_model_mapping",
@@ -542,6 +545,7 @@ pub(super) async fn handle_account_refresh(state: &Arc<AppState>, params: Value)
         )
         .await;
     }
+    let _slot = state.maintenance_slot().await;
     let runtime = copilot_runtime(state, reference.provider_id.as_str()).await?;
     to_value(
         runtime
@@ -1024,6 +1028,20 @@ pub(super) async fn resolve_account_ref(
     explicit_provider: Option<&str>,
     id: &str,
 ) -> Result<ResolvedAccountRef, RpcError> {
+    let (provider, account_id) = split_account_ref(explicit_provider, id)?;
+    let list: ProviderAccountListResult = if let Some(provider) = provider {
+        account_list_for_provider(state, &parse_provider_id(provider)?, false).await?
+    } else {
+        serde_json::from_value(cached_account_list(state, Value::Null).await?)
+            .map_err(|error| RpcError::internal(error.to_string()))?
+    };
+    match_account_ref(&list, provider, account_id, id)
+}
+
+fn split_account_ref<'a>(
+    explicit_provider: Option<&'a str>,
+    id: &'a str,
+) -> Result<(Option<&'a str>, &'a str), RpcError> {
     let explicit_provider = explicit_provider.filter(|provider| *provider != "all");
     let id = id.trim();
     let (qualified_provider, account_id) = id
@@ -1037,19 +1055,25 @@ pub(super) async fn resolve_account_ref(
             "qualified account reference conflicts with --provider",
         ));
     }
-    let list: ProviderAccountListResult =
-        if let Some(provider) = explicit_provider.or(qualified_provider) {
-            account_list_for_provider(state, &parse_provider_id(provider)?, false).await?
-        } else {
-            serde_json::from_value(cached_account_list(state, Value::Null).await?)
-                .map_err(|error| RpcError::internal(error.to_string()))?
-        };
-    if !list.complete {
+    if account_id.is_empty() {
+        return Err(RpcError::bad_params("missing account reference"));
+    }
+    Ok((explicit_provider.or(qualified_provider), account_id))
+}
+
+fn match_account_ref(
+    list: &ProviderAccountListResult,
+    provider: Option<&str>,
+    account_id: &str,
+    id: &str,
+) -> Result<ResolvedAccountRef, RpcError> {
+    if !list.complete && provider.is_none_or(|p| list.errors.contains_key(p)) {
         return Err(RpcError::bad_params("cannot resolve an unqualified account while provider discovery is incomplete; specify --provider"));
     }
     let matches = list
         .accounts
-        .into_iter()
+        .iter()
+        .filter(|account| provider.is_none_or(|p| p == account.provider_id))
         .filter(|account| {
             account.id == account_id
                 || account.display_name.eq_ignore_ascii_case(account_id)

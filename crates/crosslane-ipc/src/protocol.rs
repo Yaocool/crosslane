@@ -100,6 +100,8 @@ pub mod method {
     pub const V2_ACCOUNT_REMOVE: &str = "v2.account.remove";
     /// Refresh a provider-neutral account.
     pub const V2_ACCOUNT_REFRESH: &str = "v2.account.refresh";
+    /// Bounded batch refresh, including read-only Kiro management queries.
+    pub const V2_ACCOUNT_REFRESH_BATCH: &str = "v2.account.refreshBatch";
     /// Update provider-neutral account tags.
     pub const V2_ACCOUNT_TAG: &str = "v2.account.tag";
     /// Probe one provider-neutral account's authentication and model catalog.
@@ -250,6 +252,7 @@ pub mod method {
         V2_ACCOUNT_SET_ENABLED,
         V2_ACCOUNT_REMOVE,
         V2_ACCOUNT_REFRESH,
+        V2_ACCOUNT_REFRESH_BATCH,
         V2_ACCOUNT_TAG,
         V2_ACCOUNT_PROBE,
         V2_ACCOUNT_RESET_HEALTH,

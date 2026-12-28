@@ -84,12 +84,21 @@ pub(in crate::admin) async fn refresh_kiro_api_key_usage(
     state: &Arc<AppState>,
     id: &str,
 ) -> Handled {
-    let changed = crate::tasks::refresh_account_usage(state, &state.pool(), id)
+    let pool = state.pool();
+    let target = state
+        .refresh_target(&pool, id)
+        .await
+        .ok_or_else(|| RpcError::bad_params("account not found"))?;
+    let _slot = state.maintenance_slot().await;
+    let status = crate::tasks::refresh_account_status(state, &pool, &target, false)
         .await
         .map_err(|error| RpcError {
             code: 502,
             message: crosslane_translate::sanitize_error_message(&error.to_string()),
         })?;
-    persist_pool_snapshot(state).await?;
-    Ok(serde_json::json!({"ok":true,"refreshed":false,"persisted":true,"usage_refreshed":changed}))
+    drop(_slot);
+    super::providers::refresh::finish_kiro(state).await?;
+    Ok(
+        serde_json::json!({"ok":true,"refreshed":false,"persisted":true,"usage_refreshed":status.usage_refreshed}),
+    )
 }

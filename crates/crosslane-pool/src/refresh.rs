@@ -16,7 +16,7 @@ use crate::{AccountHealth, AccountPool, AccountState};
 
 const SOCIAL_REFRESH_URL: &str = "https://prod.us-east-1.auth.desktop.kiro.dev/refreshToken";
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error, Clone)]
 pub enum RefreshError {
     #[error("account not found")]
     NotFound,
@@ -290,15 +290,49 @@ impl TokenRefresher {
         PFut: Future<Output = Result<(), String>>,
     {
         let state = pool.get(account_id).await.ok_or(RefreshError::NotFound)?;
+        let account = state.account.read().await.clone();
+        self.refresh_if_current(
+            pool,
+            (&state, &account),
+            force,
+            rejected_access_token,
+            reload,
+            persist,
+        )
+        .await
+    }
+
+    /// Revalidate both the live registration and the selected credential
+    /// under the issuer lock. An operator can replace either while an admin
+    /// batch is queued or another process is holding the file lock.
+    pub async fn refresh_if_current<R, RFut, P, PFut>(
+        &self,
+        pool: &AccountPool,
+        selected: (&Arc<AccountState>, &Account),
+        force: bool,
+        rejected_access_token: Option<&str>,
+        reload: R,
+        persist: P,
+    ) -> Result<RefreshOutcome, RefreshError>
+    where
+        R: FnOnce() -> RFut,
+        RFut: Future<Output = Result<Option<ReloadedCredentials>, String>>,
+        P: FnOnce(RefreshedCredentials) -> PFut,
+        PFut: Future<Output = Result<(), String>>,
+    {
+        let (state, expected) = selected;
+        let account_id = expected.id.as_str();
         let _singleflight = state.refresh_lock.lock().await;
         let replacement;
         let _replacement_flight;
-        let mut snapshot = registered_account(pool, account_id, &state)
+        let mut snapshot = registered_account(pool, account_id, state)
             .await
             .ok_or(RefreshError::NotFound)?
             .clone();
-        if rejected_access_token
-            .is_some_and(|rejected| snapshot.credentials.access_token.as_str() != rejected)
+        if !same_grant(expected, &snapshot)
+            || (!force && !snapshot.enabled)
+            || rejected_access_token
+                .is_some_and(|rejected| snapshot.credentials.access_token.as_str() != rejected)
         {
             return Ok(RefreshOutcome::unchanged());
         }
@@ -306,14 +340,21 @@ impl TokenRefresher {
             return Ok(RefreshOutcome::unchanged());
         }
         validate_refreshable(&snapshot)?;
-        let mut refreshing = Refreshing::begin(&state);
+        let proactive = rejected_access_token.is_none()
+            && !snapshot.credentials.access_token.trim().is_empty()
+            && !snapshot.is_token_expiring(now_secs(), 0)
+            && state.health() == AccountHealth::Available;
+        if proactive {
+            state.allow_renewal_until(snapshot.credentials.expires_at);
+        }
+        let mut refreshing = Refreshing::begin(state);
         let mut result = self.request_tokens(&snapshot).await;
         if snapshot.credentials.auth_method == AuthMethod::Idc
             && result
                 .as_ref()
                 .is_err_and(|failure| failure.status() == Some(400))
         {
-            if !registered_account(pool, account_id, &state)
+            if !registered_account(pool, account_id, state)
                 .await
                 .is_some_and(|account| same_grant(&snapshot, &account))
             {
@@ -322,7 +363,7 @@ impl TokenRefresher {
             let reloaded = match reload().await {
                 Ok(reloaded) => reloaded,
                 Err(error) => {
-                    let Some(account) = registered_account(pool, account_id, &state).await else {
+                    let Some(account) = registered_account(pool, account_id, state).await else {
                         return Ok(RefreshOutcome::unchanged());
                     };
                     if !same_grant(&snapshot, &account) {
@@ -346,13 +387,13 @@ impl TokenRefresher {
                         let Some(active) = pool.get(account_id).await else {
                             return Ok(RefreshOutcome::unchanged());
                         };
-                        let replaced = !Arc::ptr_eq(&active, &state);
+                        let replaced = !Arc::ptr_eq(&active, state);
                         let target = if replaced {
                             replacement = active;
                             _replacement_flight = replacement.refresh_lock.lock().await;
                             &replacement
                         } else {
-                            &state
+                            state
                         };
                         let Some(mut account) = registered_account(pool, account_id, target).await
                         else {
@@ -409,6 +450,11 @@ impl TokenRefresher {
                     account.credentials.refresh_token = Some(refresh_token);
                 }
                 account.credentials.expires_at = now_secs().saturating_add(expires_in);
+                if proactive {
+                    refreshing
+                        .state
+                        .allow_renewal_until(account.credentials.expires_at);
+                }
                 if let Some(profile_arn) = profile_arn.as_ref() {
                     account.profile_arn = Some(profile_arn.clone());
                 }
@@ -428,7 +474,14 @@ impl TokenRefresher {
                 })
             }
             Err(failure) => {
-                if force || snapshot.credentials.expires_at <= now_secs() {
+                // A maintenance batch can hit the same transient issuer
+                // failure on every account. Preserve unexpired, unrejected
+                // grants. Actual authentication failures still fail closed.
+                let transient = matches!(failure.status(), None | Some(408 | 429 | 500..=599));
+                if rejected_access_token.is_some()
+                    || (force && !transient)
+                    || snapshot.credentials.expires_at <= now_secs()
+                {
                     refreshing.state.set_health(AccountHealth::Banned);
                 }
                 Err(failure.into_refresh_error())
@@ -535,7 +588,7 @@ impl TokenRefresher {
         let accounts = pool.snapshot().await;
         let mut failures = Vec::new();
         for account in accounts {
-            if account.is_token_expiring(now_secs(), self.before_expiry_secs) {
+            if account.enabled && account.is_token_expiring(now_secs(), self.before_expiry_secs) {
                 if let Err(error) = self.refresh_account(pool, &account.id, false).await {
                     failures.push((account.id, error));
                 }
@@ -1274,6 +1327,49 @@ mod tests {
         guard.installed = true;
         drop(guard);
         assert_eq!(state.health(), AccountHealth::Banned);
+    }
+
+    #[tokio::test]
+    async fn manual_issuer_throttling_preserves_only_unexpired_unrejected_tokens() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/refresh"))
+            .respond_with(ResponseTemplate::new(429))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let refresher = TokenRefresher::new(300)
+            .unwrap()
+            .with_endpoint(format!("{}/refresh", server.uri()));
+        for (valid, rejected) in [(true, false), (true, true), (false, false)] {
+            let mut a = account();
+            a.credentials.expires_at = if valid { now_secs() + 3600 } else { 0 };
+            let pool = AccountPool::new(vec![a.clone()], PoolConfig::default());
+            let result = if rejected {
+                refresher
+                    .refresh_after_auth_failure_and_persist(
+                        &pool,
+                        &a.id,
+                        &a.credentials.access_token,
+                        || ready(Ok(None)),
+                        |_| ready(Ok(())),
+                    )
+                    .await
+                    .map(|v| v.changed)
+            } else {
+                refresher.refresh_account(&pool, &a.id, true).await
+            };
+            assert!(result.is_err());
+            let health = pool.get(&a.id).await.unwrap().health();
+            assert_eq!(
+                health,
+                if valid && !rejected {
+                    AccountHealth::Available
+                } else {
+                    AccountHealth::Banned
+                }
+            );
+        }
     }
 
     #[tokio::test]

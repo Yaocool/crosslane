@@ -18,7 +18,7 @@ pub enum AuthMethod {
 }
 
 /// 订阅等级。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubscriptionKind {
     /// 免费版。
@@ -84,7 +84,7 @@ impl fmt::Debug for Credentials {
 }
 
 /// 账号额度用量。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     /// 已使用 credits。
     pub current: f64,
@@ -110,7 +110,7 @@ impl Usage {
 }
 
 /// 账号订阅信息。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Subscription {
     /// 标准化订阅等级。
     pub kind: SubscriptionKind,
@@ -133,7 +133,7 @@ fn default_true() -> bool {
 }
 
 /// 账号实体。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Account {
     /// `acc_<8hex>`。
     pub id: String,
@@ -171,7 +171,30 @@ pub struct Account {
     pub credit_exhausted: bool,
 }
 
+/// Model discovery is scoped to a grant and its current subscription.
+/// Running usage and countdowns do not change the plan.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub struct PlanKey {
+    kind: Option<SubscriptionKind>,
+    raw_type: Option<String>,
+    base_limit: Option<u64>,
+}
+
 impl Account {
+    pub fn plan_key(&self) -> PlanKey {
+        PlanKey {
+            kind: self.subscription.as_ref().map(|plan| plan.kind),
+            raw_type: self
+                .subscription
+                .as_ref()
+                .and_then(|plan| plan.raw_type.clone()),
+            base_limit: self
+                .usage
+                .as_ref()
+                .map(|u| u.limit_without_overage().to_bits()),
+        }
+    }
+
     /// Return the operator-facing account name, preferring a non-empty label.
     pub fn display_name(&self) -> &str {
         self.label

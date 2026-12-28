@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use crosslane_core::account::Account;
+use crosslane_core::account::{Account, PlanKey};
 use crosslane_kiro::{KiroError, ModelInfo, ModelSource};
 use crosslane_pool::catalog::{CatalogSample, CatalogSource};
 use crosslane_pool::{identity_key, scheduling_time_ms, AccountPool};
@@ -18,7 +18,7 @@ use super::{lock, read_lock, AppState};
 mod tests;
 
 const MAX_DISCOVERY_CALLS: usize = 8;
-type Flight = AsyncMutex<Option<Result<Vec<ModelInfo>, KiroError>>>;
+type Flight = AsyncMutex<Option<Result<(Vec<ModelInfo>, ModelSource), KiroError>>>;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct FetchKey {
@@ -26,6 +26,7 @@ struct FetchKey {
     local_generation: String,
     provisional: bool,
     binding: [u8; 32],
+    plan: PlanKey,
     revision: u64,
 }
 
@@ -47,6 +48,7 @@ impl FetchKey {
         }
         Self {
             identity: identity_key(account),
+            plan: account.plan_key(),
             local_generation: format!("pending:{:x}", hash.finalize()),
             provisional,
             binding: binding(account),
@@ -279,7 +281,7 @@ impl AppState {
         pool: &AccountPool,
         account: &Account,
         round: Option<u64>,
-    ) -> Result<Vec<ModelInfo>, KiroError> {
+    ) -> Result<(Vec<ModelInfo>, ModelSource), KiroError> {
         let key = FetchKey::new(account, self.catalog_refresh.revision());
         let slot = self.catalog_refresh.flight(&key);
         let mut pending = slot.lock().await;
@@ -297,7 +299,7 @@ impl AppState {
         account: &Account,
         round: Option<u64>,
         key: &FetchKey,
-    ) -> Result<Vec<ModelInfo>, KiroError> {
+    ) -> Result<(Vec<ModelInfo>, ModelSource), KiroError> {
         let refresh = &self.catalog_refresh;
         let permit = refresh.slots.acquire().await.map_err(|_| stale())?;
         let runtime = pool.get(&account.id).await.ok_or_else(stale)?;
@@ -307,6 +309,7 @@ impl AppState {
                 && refresh.revision() == key.revision
                 && identity_key(actual) == key.identity
                 && binding(actual) == key.binding
+                && actual.plan_key() == key.plan
         };
         if !current(&*runtime.account.read().await) {
             return Err(stale());
@@ -323,7 +326,7 @@ impl AppState {
             {
                 let models = crosslane_kiro::static_models_for_account(account);
                 if !models.is_empty() {
-                    return Ok(models);
+                    return Ok((models, ModelSource::Fallback));
                 }
             }
             return Err(local_error("catalog refresh is in backoff"));
@@ -398,6 +401,6 @@ impl AppState {
             self.model_alerts
                 .catalog("kiro", &actual.id, actual.display_name(), ids.collect());
         }
-        Ok(models)
+        Ok((models, source))
     }
 }

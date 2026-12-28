@@ -873,40 +873,267 @@ impl DiscoveredModels {
 }
 
 async fn status_check(state: &Arc<AppState>) -> anyhow::Result<String> {
-    let pool = state.pool();
-    let accounts = pool.snapshot().await;
-    let mut healthy = 0;
-    let mut failed = 0;
-    for account in accounts.into_iter().filter(|account| account.enabled) {
-        let status_ok = match refresh_account_usage(state, &pool, &account.id).await {
-            Ok(_) => true,
-            Err(error) => {
-                debug!(
-                    account_id = %account.id,
-                    account_name = account.display_name(),
-                    %error,
-                    "usage status check failed"
-                );
-                false
-            }
-        };
-        if status_ok {
-            healthy += 1;
-        } else {
-            failed += 1;
-        }
-    }
-    crate::alerts::sync_quota_incidents(state).await;
-    persist_pool_accounts(state).await?;
+    let (healthy, failed, _) = status_sweep(state, false).await?;
     Ok(format!("ok: {healthy} healthy, {failed} failed"))
 }
 
+async fn health_recheck(state: &Arc<AppState>) -> anyhow::Result<String> {
+    let (_, _, recovered) = status_sweep(state, true).await?;
+    Ok(format!("ok: recovered {recovered}"))
+}
+
+async fn status_sweep(
+    state: &Arc<AppState>,
+    exhausted_only: bool,
+) -> anyhow::Result<(usize, usize, usize)> {
+    let pool = state.pool();
+    let ids = pool
+        .snapshot()
+        .await
+        .into_iter()
+        .filter(|a| a.enabled)
+        .map(|a| a.id)
+        .collect::<Vec<_>>();
+    let pool = &pool;
+    let targets = state
+        .refresh_targets(pool, ids.iter().map(String::as_str))
+        .await;
+    let targets = &targets;
+    let mut checks = futures::stream::iter(ids)
+        .map(|id| async move {
+            let target = targets.get(&id)?;
+            let runtime = target.owner();
+            if exhausted_only
+                && runtime.health() != crosslane_pool::AccountHealth::Exhausted
+                && !runtime.account.read().await.credit_exhausted
+            {
+                return None;
+            }
+            let _slot = state.maintenance_slot().await;
+            if !runtime.account.read().await.enabled {
+                return None;
+            }
+            let status = refresh_account_status(state, pool, target, false).await;
+            Some((id, status))
+        })
+        .buffer_unordered(state.config.current().tasks.account_refresh_concurrency);
+    let (mut healthy, mut failed, mut recovered) = (0, 0, 0);
+    while let Some(result) = checks.next().await {
+        let Some((id, result)) = result else { continue };
+        match result {
+            Ok(status) if status.error.is_none() => {
+                healthy += 1;
+                recovered += usize::from(status.recovered);
+            }
+            _ => {
+                failed += 1;
+                debug!(account_id = %id, "usage status check failed");
+            }
+        }
+    }
+    if healthy + failed > 0 || !exhausted_only {
+        pool.reconcile_schedule().await;
+        crate::alerts::sync_quota_incidents(state).await;
+        persist_pool_accounts(state).await?;
+    }
+    Ok((healthy, failed, recovered))
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct AccountStatus {
+    pub usage_refreshed: bool,
+    pub subscription_refreshed: bool,
+    pub models_refreshed: bool,
+    pub recovered: bool,
+    pub error: Option<String>,
+}
+
+/// A completed observation is reusable only by callers that were already
+/// queued for this registration, grant, plan and quota generation.
+pub(crate) struct StatusReceipt {
+    finished: std::time::Instant,
+    account: crosslane_core::account::Account,
+    revision: u64,
+    quota_revision: u64,
+    generation: u64,
+    result: Result<AccountStatus, String>,
+}
+
+pub(crate) async fn refresh_account_status(
+    state: &Arc<AppState>,
+    pool: &crosslane_pool::AccountPool,
+    target: &crate::state::RefreshTarget,
+    refresh_models: bool,
+) -> anyhow::Result<AccountStatus> {
+    let mut last = target.status_lock().await;
+    let runtime = target.owner();
+    let mut account = target.status_account(pool).await?;
+    let mut upgrade = None;
+    if let Some(receipt) = last.as_ref().filter(|r| {
+        r.finished >= target.started
+            && r.quota_revision == runtime.quota_revision()
+            && r.generation == runtime.status_generation()
+            && r.account.credentials == account.credentials
+            && state
+                .catalog_refresh
+                .accepts(r.revision, &r.account, &account)
+            && r.account.plan_key() == account.plan_key()
+    }) {
+        let status = receipt.result.clone().map_err(anyhow::Error::msg)?;
+        if !refresh_models || status.models_refreshed || status.error.is_some() {
+            return Ok(status);
+        }
+        // Upgrade a timer's usage-only check without reading quota twice.
+        upgrade = Some(status);
+    }
+    let mut retry = true;
+    let mut verify = refresh_models;
+    loop {
+        let revision = state.catalog_refresh.revision();
+        let quota_revision = runtime.quota_revision();
+        let mut generation = runtime.status_generation();
+        let mut recovery = false;
+        let result = if let Some(mut status) = upgrade.take() {
+            verify_status_models(state, pool, &account, revision, &mut status).await;
+            Ok(status)
+        } else {
+            match observe_account_usage(state, pool, runtime.clone(), account.clone()).await {
+                Ok(Some(obs)) => {
+                    account = obs.account.clone();
+                    generation = obs.generation;
+                    recovery = obs.was_exhausted && obs.positive_usage && account.enabled;
+                    // The plan may already be published when a token rotation
+                    // interrupts discovery. A retry must still verify models.
+                    verify |= obs.plan_changed || recovery;
+                    finish_account_status(state, pool, &obs, verify, recovery).await
+                }
+                Ok(None) => Err(anyhow::anyhow!("Kiro returned no account status")),
+                Err(error) => Err(error),
+            }
+        };
+        // If auth repair won while usage/discovery was in flight, retry once
+        // on the locally rotated credential. Never follow an operator import,
+        // newer quota rejection or config change into a new observation.
+        if retry
+            && !result
+                .as_ref()
+                .is_ok_and(|s| s.error.is_none() && (!recovery || s.recovered))
+            && quota_revision == runtime.quota_revision()
+            && revision == state.catalog_refresh.revision()
+        {
+            let current = target.status_account(pool).await?;
+            if current.credentials != account.credentials {
+                account = current;
+                retry = false;
+                continue;
+            }
+        }
+        *last = Some(StatusReceipt {
+            finished: std::time::Instant::now(),
+            account,
+            revision,
+            quota_revision,
+            generation,
+            result: result.as_ref().cloned().map_err(ToString::to_string),
+        });
+        return result;
+    }
+}
+
+/// Keep a partial result when model discovery fails after a plan update.
+async fn finish_account_status(
+    state: &Arc<AppState>,
+    pool: &crosslane_pool::AccountPool,
+    obs: &UsageObservation,
+    refresh_models: bool,
+    recover: bool,
+) -> anyhow::Result<AccountStatus> {
+    let id = &obs.account.id;
+    let account = &obs.account;
+    let mut status = AccountStatus {
+        usage_refreshed: obs.reported_usage,
+        subscription_refreshed: obs.reported_subscription,
+        ..Default::default()
+    };
+    anyhow::ensure!(
+        status.usage_refreshed || status.subscription_refreshed,
+        "Kiro returned no quota or subscription"
+    );
+    if refresh_models {
+        verify_status_models(state, pool, account, obs.revision, &mut status).await;
+        if status.error.is_some() {
+            return Ok(status);
+        }
+    }
+    if recover {
+        status.recovered = pool
+            .recover_verified_quota_if(
+                &obs.runtime,
+                obs.quota_revision,
+                obs.generation,
+                |current| {
+                    state
+                        .catalog_refresh
+                        .accepts(obs.revision, account, current)
+                        && account.plan_key() == current.plan_key()
+                        && state
+                            .authoritative_usage(id)
+                            .is_some_and(|latest| latest.generation == obs.generation)
+                },
+            )
+            .await;
+    }
+    Ok(status)
+}
+
+async fn verify_status_models(
+    state: &Arc<AppState>,
+    pool: &crosslane_pool::AccountPool,
+    account: &crosslane_core::account::Account,
+    revision: u64,
+    status: &mut AccountStatus,
+) {
+    // Kiro API keys have no OAuth profile. Their static model catalog is
+    // neither an upstream discovery failure nor proof of Claude access.
+    if account.enabled
+        && account.credentials.auth_method != crosslane_core::account::AuthMethod::ApiKey
+        && state.config.current().models.dynamic_discovery
+    {
+        let scan = state.models.start_scan();
+        match state.discover_account_catalog(pool, account, None).await {
+            Ok((models, crosslane_kiro::ModelSource::Upstream)) if !models.is_empty() => {
+                let Some(runtime) = pool.get(&account.id).await else {
+                    status.error = Some("account removed during model refresh".into());
+                    return;
+                };
+                let current = runtime.account.read().await;
+                if !state.catalog_refresh.accepts(revision, account, &current)
+                    || account.plan_key() != current.plan_key()
+                    || !state.publish_model_catalog(revision, scan, models, true)
+                {
+                    status.error =
+                        Some("account or configuration changed during model refresh".into());
+                } else {
+                    status.models_refreshed = true;
+                }
+            }
+            _ => status.error = Some("Kiro model catalog could not be verified".into()),
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn refresh_account_usage(
     state: &Arc<AppState>,
     pool: &crosslane_pool::AccountPool,
     account_id: &str,
 ) -> anyhow::Result<bool> {
-    Ok(observe_account_usage(state, pool, account_id)
+    let runtime = pool
+        .get(account_id)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("account not found"))?;
+    let account = runtime.account.read().await.clone();
+    Ok(observe_account_usage(state, pool, runtime, account)
         .await?
         .is_some())
 }
@@ -916,21 +1143,23 @@ struct UsageObservation {
     account: crosslane_core::account::Account,
     revision: u64,
     quota_revision: u64,
+    generation: u64,
     reported_usage: bool,
+    reported_subscription: bool,
+    positive_usage: bool,
+    was_exhausted: bool,
+    plan_changed: bool,
 }
 
 async fn observe_account_usage(
     state: &Arc<AppState>,
     pool: &crosslane_pool::AccountPool,
-    account_id: &str,
+    runtime: Arc<crosslane_pool::AccountState>,
+    account: crosslane_core::account::Account,
 ) -> anyhow::Result<Option<UsageObservation>> {
-    let runtime = pool
-        .get(account_id)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("account not found: {account_id}"))?;
+    let account_id = account.id.as_str();
     let revision = state.catalog_refresh.revision();
     let quota_revision = runtime.quota_revision();
-    let account = runtime.account.read().await.clone();
     let generation = state.begin_usage_check();
     let limits = state.kiro().get_usage_limits(&account).await?;
     let usage = limits.normalized_usage(crate::meter::now_secs());
@@ -983,6 +1212,10 @@ async fn observe_account_usage(
             anyhow::bail!("Kiro identity changed for account {account_id}; refusing to replace the stored binding");
         }
     }
+    anyhow::ensure!(
+        runtime.accept_status(generation),
+        "discarded superseded account status"
+    );
     if let Some(existing) = duplicate_identity {
         warn!(
             account_id,
@@ -993,9 +1226,18 @@ async fn observe_account_usage(
         current.upstream_user_id.clone_from(&upstream_user_id);
     }
     let reported_usage = usage.is_some();
+    let reported_subscription = subscription.is_some();
+    let policy = &state.runtime_config_snapshot().pool;
+    let was_exhausted =
+        current.credit_exhausted || runtime.health() == crosslane_pool::AccountHealth::Exhausted;
+    let positive_usage = usage
+        .as_ref()
+        .is_some_and(|u| crosslane_pool::effective_credit_limit(u, policy) > u.current);
+    let prior_plan = current.plan_key();
+    let known_plan = current.subscription.is_some() || current.usage.is_some();
     if let Some(usage) = usage {
         current.credit_exhausted =
-            crosslane_pool::usage_credit_exhausted(&usage, &state.runtime_config_snapshot().pool);
+            was_exhausted || crosslane_pool::usage_credit_exhausted(&usage, policy);
         current.usage = Some(usage.clone());
         state.publish_authoritative_usage(account_id, usage, generation);
     }
@@ -1009,58 +1251,16 @@ async fn observe_account_usage(
     }
     Ok(Some(UsageObservation {
         runtime,
+        plan_changed: known_plan && prior_plan != snapshot.plan_key(),
         account: snapshot,
         revision,
         quota_revision,
+        generation,
         reported_usage,
+        reported_subscription,
+        positive_usage,
+        was_exhausted,
     }))
-}
-
-async fn health_recheck(state: &Arc<AppState>) -> anyhow::Result<String> {
-    let pool = state.pool();
-    let accounts = pool.snapshot().await;
-    let mut recovered = 0;
-    for account in accounts.into_iter().filter(|account| account.enabled) {
-        let exhausted = pool
-            .get(&account.id)
-            .await
-            .is_some_and(|runtime| runtime.health() == crosslane_pool::AccountHealth::Exhausted);
-        if !account.credit_exhausted && !exhausted {
-            continue;
-        }
-        let Ok(Some(observation)) = observe_account_usage(state, &pool, &account.id).await else {
-            continue;
-        };
-        // The usage response may have bound the UID for the first time.
-        // Subscription or identity information alone cannot prove recovery.
-        let account = &observation.account;
-        if !observation.reported_usage || !account.enabled || account.credit_exhausted {
-            continue;
-        }
-        if state.config.current().models.dynamic_discovery
-            && state.discover_account_models(&pool, account).await.is_err()
-        {
-            continue;
-        }
-        if pool
-            .recover_quota_if(
-                &observation.runtime,
-                observation.quota_revision,
-                |current| {
-                    state
-                        .catalog_refresh
-                        .accepts(observation.revision, account, current)
-                },
-            )
-            .await
-        {
-            recovered += 1;
-        }
-    }
-    if recovered > 0 {
-        persist_pool_accounts(state).await?;
-    }
-    Ok(format!("ok: recovered {recovered}"))
 }
 
 pub async fn run_named(state: &Arc<AppState>, name: &str) -> anyhow::Result<serde_json::Value> {

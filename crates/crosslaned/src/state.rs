@@ -24,6 +24,7 @@ use crosslane_translate::{
     model::{apply_adaptive_thinking, thinking_enabled_for_model, ThinkingDecision},
     KiroPayload, TokenCountCache, WebSearchReplayCodec,
 };
+use futures::StreamExt;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -38,7 +39,9 @@ use crate::stats::{ModelCache, StatsStore};
 use crate::tasks::TaskRegistry;
 
 mod catalog_refresh;
+mod maintenance;
 use catalog_refresh::CatalogRefresh;
+pub(crate) use maintenance::RefreshTarget;
 
 pub struct TokenRefreshReport {
     pub checked: usize,
@@ -158,6 +161,8 @@ pub struct AppState {
     pub(crate) provider_scheduler: crate::provider_routing::ProviderScheduler,
     model_refresh: tokio::sync::Notify,
     pub(crate) catalog_refresh: CatalogRefresh,
+    maintenance_slots: tokio::sync::Semaphore,
+    maintenance: maintenance::Flights,
     refresher: RwLock<TokenRefresher>,
     tls_config: RwLock<Option<axum_server::tls_rustls::RustlsConfig>>,
     runtime_handle: Option<tokio::runtime::Handle>,
@@ -369,6 +374,10 @@ impl AppState {
             responses_sessions: ResponsesSessionStore::default(),
             response_client_contexts: crate::http::responses::ResponseClientContexts::default(),
             task_registry: TaskRegistry::default(),
+            maintenance: Default::default(),
+            maintenance_slots: tokio::sync::Semaphore::new(
+                crosslane_core::config::TasksConfig::MAX_ACCOUNT_REFRESH_CONCURRENCY,
+            ),
             proxy_services: Arc::new(crate::http::ProxyServiceManager::default()),
             status_http: crate::status_http::ListenerManager::default(),
             admin_rest: crate::admin::rest::SharedState::default(),
@@ -562,14 +571,25 @@ impl AppState {
     /// Callers must hold the account storage transaction when this is part of
     /// a write operation.
     pub(crate) async fn install_account_store(&self, next: AccountStore) {
-        let (invalidated_ids, scope_changed) = self.with_accounts(|current| {
+        self.install_account_writeback(next, HashSet::new()).await;
+    }
+
+    /// Rows written solely from our runtime are already live. Replaying the
+    /// snapshot after save() could undo a later grant, charge or quota block.
+    async fn install_account_writeback(&self, next: AccountStore, live: HashSet<String>) {
+        let (invalidated_ids, scope_changed, unchanged) = self.with_accounts(|current| {
             let mut ids = Vec::new();
+            let mut unchanged = live;
             let mut changed = false;
             for account in current.all() {
                 let Some(replacement) = next.find(&account.id) else {
                     changed = true;
                     continue;
                 };
+                if replacement == account {
+                    unchanged.insert(account.id.clone());
+                    continue;
+                }
                 if replacement.credentials != account.credentials
                     || replacement.profile_arn != account.profile_arn
                 {
@@ -581,11 +601,14 @@ impl AppState {
                     || replacement.credentials.region != account.credentials.region
                     || replacement.credentials.auth_method != account.credentials.auth_method;
             }
-            (ids, changed)
+            (ids, changed, unchanged)
         });
         let snapshot = next.all().to_vec();
         self.replace_accounts(next);
-        let retired = self.pool().replace_accounts_tracking_owners(snapshot).await;
+        let retired = self
+            .pool()
+            .replace_changed_accounts(snapshot, &unchanged)
+            .await;
         if scope_changed || !retired.is_empty() {
             self.models.invalidate_scans();
         }
@@ -594,6 +617,7 @@ impl AppState {
             endpoint_cache.clear_account(account_id);
         }
         for account_id in retired {
+            lock(&self.maintenance).remove(&account_id);
             write_lock(&self.authoritative_usage).remove(&account_id);
             self.clear_credit_transition(&account_id);
             self.model_alerts.forget("kiro", &account_id);
@@ -789,17 +813,17 @@ impl AppState {
     fn commit_runtime_config(&self, previous: &Config, next: &Config, kiro: Option<KiroClient>) {
         let mut runtime = write_lock(&self.runtime_config);
         let managed = previous.pool.untagged.is_some() || next.pool.untagged.is_some();
-        let catalog_changed = managed
-            && (kiro.is_some()
-                || previous.pool.untagged != next.pool.untagged
-                || previous.models.dynamic_discovery != next.models.dynamic_discovery
-                || previous.provider.iter().find(|p| p.kind == "kiro")
-                    != next.provider.iter().find(|p| p.kind == "kiro")
-                || previous.proxy_service != next.proxy_service
-                || serde_json::to_value(&previous.model_mapping).ok()
-                    != serde_json::to_value(&next.model_mapping).ok()
-                || serde_json::to_value(&previous.api_key).ok()
-                    != serde_json::to_value(&next.api_key).ok());
+        let catalog_changed = kiro.is_some()
+            || previous.models.dynamic_discovery != next.models.dynamic_discovery
+            || managed
+                && (previous.pool.untagged != next.pool.untagged
+                    || previous.provider.iter().find(|p| p.kind == "kiro")
+                        != next.provider.iter().find(|p| p.kind == "kiro")
+                    || previous.proxy_service != next.proxy_service
+                    || serde_json::to_value(&previous.model_mapping).ok()
+                        != serde_json::to_value(&next.model_mapping).ok()
+                    || serde_json::to_value(&previous.api_key).ok()
+                        != serde_json::to_value(&next.api_key).ok());
         if catalog_changed {
             self.catalog_refresh.reconfigure();
         }
@@ -897,6 +921,17 @@ impl AppState {
         account: &Account,
         round: Option<u64>,
     ) -> Result<Vec<ModelInfo>, KiroError> {
+        self.discover_account_catalog(pool, account, round)
+            .await
+            .map(|(models, _)| models)
+    }
+
+    pub(crate) async fn discover_account_catalog(
+        &self,
+        pool: &AccountPool,
+        account: &Account,
+        round: Option<u64>,
+    ) -> Result<(Vec<ModelInfo>, crosslane_kiro::ModelSource), KiroError> {
         if self.config.current().pool.schedules(&account.tags) {
             return self.discover_scheduled_models(pool, account, round).await;
         }
@@ -919,6 +954,7 @@ impl AppState {
         let current = pool.get(&account.id).await.ok_or_else(stale)?;
         let actual = runtime.account.read().await;
         if !Arc::ptr_eq(&runtime, &current)
+            || account.plan_key() != actual.plan_key()
             || !self.catalog_refresh.accepts(revision, account, &actual)
         {
             return Err(stale());
@@ -929,7 +965,7 @@ impl AppState {
             self.model_alerts
                 .catalog("kiro", &account.id, actual.display_name(), ids.collect());
         }
-        Ok(models)
+        Ok((models, source))
     }
 
     /// Rebuild model controls for the actual target, including continuations
@@ -1095,116 +1131,6 @@ impl AppState {
         read_lock(&self.refresher).clone()
     }
 
-    /// Refreshes one account and immediately re-enables endpoints rejected by
-    /// the previous token. Successful endpoint preferences are retained.
-    pub async fn refresh_account_token(
-        &self,
-        pool: &AccountPool,
-        account_id: &str,
-        force: bool,
-    ) -> Result<RefreshOutcome, RefreshError> {
-        if let Some(outcome) = Self::api_key_refresh_outcome(pool, account_id, force, None).await {
-            return outcome;
-        }
-        let (account_name, account_enabled) = self.account_refresh_identity(pool, account_id).await;
-        let result = match self.lock_account_refresh(account_id).await {
-            Ok(_coordination) => {
-                self.refresher()
-                    .refresh_account_and_persist_with_reload(
-                        pool,
-                        account_id,
-                        force,
-                        || async move { self.reload_account_credentials(pool, account_id).await },
-                        |refreshed| async move {
-                            self.persist_refreshed_credentials(pool, refreshed).await
-                        },
-                    )
-                    .await
-            }
-            Err(error) => Err(RefreshError::CredentialReload(format!(
-                "failed to coordinate token refresh: {error}"
-            ))),
-        };
-        self.finish_token_refresh_with_identity(account_id, &account_name, account_enabled, result)
-    }
-
-    /// Refreshes credentials for an authentication failure tied to the exact
-    /// access token used by that failed upstream request.
-    pub async fn refresh_account_token_after_auth_failure(
-        &self,
-        pool: &AccountPool,
-        account_id: &str,
-        rejected_access_token: &str,
-    ) -> Result<RefreshOutcome, RefreshError> {
-        if let Some(outcome) =
-            Self::api_key_refresh_outcome(pool, account_id, true, Some(rejected_access_token)).await
-        {
-            return outcome;
-        }
-        let (account_name, account_enabled) = self.account_refresh_identity(pool, account_id).await;
-        let result = match self.lock_account_refresh(account_id).await {
-            Ok(_coordination) => {
-                self.refresher()
-                    .refresh_after_auth_failure_and_persist(
-                        pool,
-                        account_id,
-                        rejected_access_token,
-                        || async move { self.reload_account_credentials(pool, account_id).await },
-                        |refreshed| async move {
-                            self.persist_refreshed_credentials(pool, refreshed).await
-                        },
-                    )
-                    .await
-            }
-            Err(error) => Err(RefreshError::CredentialReload(format!(
-                "failed to coordinate token refresh: {error}"
-            ))),
-        };
-        self.finish_token_refresh_with_identity(account_id, &account_name, account_enabled, result)
-    }
-
-    async fn api_key_refresh_outcome(
-        pool: &AccountPool,
-        account_id: &str,
-        force: bool,
-        rejected_access_token: Option<&str>,
-    ) -> Option<Result<RefreshOutcome, RefreshError>> {
-        let runtime = pool.get(account_id).await?;
-        let account = runtime.account.read().await;
-        if account.credentials.auth_method != AuthMethod::ApiKey {
-            return None;
-        }
-        // Static keys have no OAuth refresh lifecycle: do not acquire refresh
-        // coordination locks or raise token-refresh incidents. A concurrent key
-        // rotation can still satisfy recovery of a request using the old key.
-        Some(
-            if !force
-                || rejected_access_token
-                    .is_some_and(|token| token != account.credentials.access_token)
-            {
-                Ok(RefreshOutcome {
-                    changed: false,
-                    persistence_error: None,
-                })
-            } else {
-                Err(RefreshError::NotRefreshable)
-            },
-        )
-    }
-
-    async fn account_refresh_identity(
-        &self,
-        pool: &AccountPool,
-        account_id: &str,
-    ) -> (String, bool) {
-        if let Some(runtime) = pool.get(account_id).await {
-            let account = runtime.account.read().await;
-            (account.display_name().to_owned(), account.enabled)
-        } else {
-            (account_id.to_owned(), false)
-        }
-    }
-
     /// Serializes refresh-token consumption for one account across daemon
     /// instances. The upstream request and durable commit are both inside this
     /// guard, so another process cannot consume the previous rotating token in
@@ -1355,6 +1281,9 @@ impl AppState {
             }
         }
 
+        let disk_unchanged = self.with_accounts(|current| {
+            current.find(&refreshed.account_id) == next.find(&refreshed.account_id)
+        });
         let credentials = refreshed.credentials;
         let profile_arn = refreshed.profile_arn;
         if !next.update(&refreshed.account_id, move |account| {
@@ -1365,8 +1294,18 @@ impl AppState {
         }) {
             return Err(format!("account not found: {}", refreshed.account_id));
         }
+        // A usage request may have just promoted the UID or recorded a plan
+        // while this refresh was waiting for the storage lock. Do not demote
+        // that live identity when installing the rotated credential row.
+        if disk_unchanged {
+            merge_runtime_account(&mut next, &*runtime.account.read().await);
+        }
         next.save().await.map_err(|error| error.to_string())?;
-        self.install_account_store(next).await;
+        let live = disk_unchanged
+            .then_some(refreshed.account_id)
+            .into_iter()
+            .collect();
+        self.install_account_writeback(next, live).await;
         Ok(())
     }
 
@@ -1389,12 +1328,27 @@ impl AppState {
         self.validate_or_restore_account_store(&next)
             .await
             .map_err(anyhow::Error::msg)?;
-        for account in snapshot {
-            merge_runtime_account(&mut next, &account);
-        }
+        let mut live = HashSet::new();
+        self.with_accounts(|current| {
+            for account in snapshot {
+                let unchanged = current.find(&account.id) == next.find(&account.id);
+                if merge_runtime_account(&mut next, &account) && unchanged {
+                    live.insert(account.id);
+                }
+            }
+        });
         next.save().await?;
-        self.install_account_store(next).await;
+        self.install_account_writeback(next, live).await;
         Ok(())
+    }
+
+    /// Limit overlapping maintenance batches across CLI calls and timers.
+    /// A request that needs a new grant does not queue behind bulk refreshes.
+    pub(crate) async fn maintenance_slot(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.maintenance_slots
+            .acquire()
+            .await
+            .expect("maintenance semaphore stays open")
     }
 
     /// Refreshes every expiring account through the same cache-invalidation
@@ -1416,29 +1370,49 @@ impl AppState {
             refreshed: Vec::new(),
             failures: Vec::new(),
         };
-        for account in accounts {
-            if account.is_token_expiring(crate::meter::now_secs(), before_expiry) {
-                report.eligible += 1;
-                let account_id = account.id.clone();
-                let account_name = account.display_name().to_owned();
-                match self.refresh_account_token(pool, &account.id, false).await {
-                    Ok(outcome) if outcome.changed && outcome.persisted() => {
-                        report.refreshed.push((account_id, account_name));
-                    }
-                    Ok(outcome) if outcome.changed => {
-                        report.failures.push((
-                            account_id,
-                            account_name,
-                            RefreshError::Persistence(outcome.persistence_error.unwrap_or_else(
-                                || "refreshed credentials were not persisted".into(),
-                            )),
-                        ))
-                    }
-                    Ok(_) => {}
-                    Err(error) => report.failures.push((account_id, account_name, error)),
+        let width = self.config.current().tasks.account_refresh_concurrency;
+        let now = crate::meter::now_secs();
+        let eligible = accounts
+            .into_iter()
+            .filter(|a| a.is_token_expiring(now, before_expiry))
+            .collect::<Vec<_>>();
+        let targets = self
+            .refresh_targets(pool, eligible.iter().map(|a| a.id.as_str()))
+            .await;
+        let targets = &targets;
+        let mut jobs = futures::stream::iter(eligible)
+            .map(|account| async move {
+                let _slot = self.maintenance_slot().await;
+                let result = match targets.get(&account.id) {
+                    Some(target) => self.refresh_target_token(pool, target, false, None).await,
+                    None => Err(RefreshError::NotFound),
+                };
+                (account, result)
+            })
+            .buffer_unordered(width);
+        while let Some((account, result)) = jobs.next().await {
+            report.eligible += 1;
+            let account_name = account.display_name().to_owned();
+            let account_id = account.id;
+            match result {
+                Ok(outcome) if outcome.changed && outcome.persisted() => {
+                    report.refreshed.push((account_id, account_name));
                 }
+                Ok(outcome) if outcome.changed => report.failures.push((
+                    account_id,
+                    account_name,
+                    RefreshError::Persistence(
+                        outcome
+                            .persistence_error
+                            .unwrap_or_else(|| "refreshed credentials were not persisted".into()),
+                    ),
+                )),
+                Ok(_) => {}
+                Err(error) => report.failures.push((account_id, account_name, error)),
             }
         }
+        report.refreshed.sort();
+        report.failures.sort_by(|a, b| a.0.cmp(&b.0));
         report
     }
 
