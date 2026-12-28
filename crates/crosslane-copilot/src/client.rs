@@ -275,6 +275,7 @@ impl CopilotSettings {
 
 #[derive(Debug, Clone)]
 struct CachedApiToken {
+    issued_at: Instant,
     token: String,
     endpoint: String,
     expires_at: i64,
@@ -1172,13 +1173,25 @@ impl CopilotProvider {
         &self,
         id_or_login: &str,
     ) -> Result<CopilotAccountSummary, ProviderError> {
+        self.refresh_account_since(id_or_login, Instant::now())
+            .await
+    }
+
+    /// A queued batch item can reuse an exchange finished since the batch
+    /// started. Leave the previous usable token in place during renewal.
+    pub async fn refresh_account_since(
+        &self,
+        id_or_login: &str,
+        started: Instant,
+    ) -> Result<CopilotAccountSummary, ProviderError> {
         let account = self
             .find_account(id_or_login)
             .await
             .ok_or_else(|| not_found_account(id_or_login))?;
-        self.token_cache.write().await.remove(&account.id);
+        let mut observed = started;
         let discovery = async {
-            let token = self.api_token(&account).await?;
+            let token = self.api_token_since(&account, Some(started)).await?;
+            observed = token.issued_at;
             let models = self.fetch_models_with_token(&token, None).await?;
             Ok::<_, ProviderError>((token, models))
         }
@@ -1187,6 +1200,15 @@ impl CopilotProvider {
             Ok(result) => result,
             Err(error) => {
                 let _mutation = self.mutation.lock().await;
+                if self
+                    .token_cache
+                    .read()
+                    .await
+                    .get(&account.id)
+                    .is_some_and(|t| t.issued_at > observed)
+                {
+                    return Err(error);
+                }
                 let snapshot = {
                     let mut cache = self.model_cache.write().await;
                     let Some(entry) = cache.accounts.get_mut(&account.id) else {
@@ -1212,10 +1234,19 @@ impl CopilotProvider {
         let mut accounts = self.accounts.write().await;
         let mut next = accounts.clone();
         let Some(current) = next.iter_mut().find(|candidate| candidate.id == account.id) else {
-            drop(accounts);
-            self.token_cache.write().await.remove(&account.id);
             return Err(not_found_account(id_or_login));
         };
+        if self
+            .token_cache
+            .read()
+            .await
+            .get(&account.id)
+            .is_none_or(|t| t.issued_at != observed)
+        {
+            return Err(internal_error(
+                "Copilot credentials changed during model discovery",
+            ));
+        }
         current.endpoint = Some(token.endpoint);
         current.supported_models = ids;
         current.last_error = None;
@@ -1579,11 +1610,28 @@ impl CopilotProvider {
     }
 
     async fn api_token(&self, account: &CopilotAccount) -> Result<CachedApiToken, ProviderError> {
-        let now = now_secs();
-        if let Some(cached) = self.token_cache.read().await.get(&account.id).cloned() {
-            if cached.expires_at > now.saturating_add(self.settings.refresh_before_secs) {
-                return Ok(cached);
+        self.api_token_since(account, None).await
+    }
+
+    async fn api_token_since(
+        &self,
+        account: &CopilotAccount,
+        forced_since: Option<Instant>,
+    ) -> Result<CachedApiToken, ProviderError> {
+        let reusable = |cached: &CachedApiToken| match forced_since {
+            Some(start) => cached.issued_at >= start && cached.expires_at > now_secs(),
+            None => {
+                cached.expires_at > now_secs().saturating_add(self.settings.refresh_before_secs)
             }
+        };
+        if let Some(cached) = self
+            .token_cache
+            .read()
+            .await
+            .get(&account.id)
+            .filter(|t| reusable(t))
+        {
+            return Ok(cached.clone());
         }
         let refresh_lock = {
             let mut locks = self.refresh_locks.lock().await;
@@ -1594,11 +1642,28 @@ impl CopilotProvider {
             )
         };
         let _refresh = refresh_lock.lock().await;
-        if let Some(cached) = self.token_cache.read().await.get(&account.id).cloned() {
-            if cached.expires_at > now_secs().saturating_add(self.settings.refresh_before_secs) {
-                return Ok(cached);
-            }
+        if let Some(cached) = self
+            .token_cache
+            .read()
+            .await
+            .get(&account.id)
+            .filter(|t| reusable(t))
+        {
+            return Ok(cached.clone());
         }
+        // A preceding exchange may have rotated GitHub credentials even
+        // when the subsequent Copilot API request failed.
+        let current = self
+            .find_account(&account.id)
+            .await
+            .filter(|a| {
+                a.github_user_id == account.github_user_id
+                    && a.id == account.id
+                    && a.created_at == account.created_at
+                    && a.enabled == account.enabled
+            })
+            .ok_or_else(|| not_found_account(&account.id))?;
+        let account = &current;
         let github_token = if account
             .credentials
             .github_expires_at
@@ -1623,22 +1688,31 @@ impl CopilotProvider {
         } else {
             account.credentials.github_access_token.clone()
         };
-        let token = self.exchange_token_value(&github_token).await?;
+        let mut token = self.exchange_token_value(&github_token).await?;
+        let _mutation = self.mutation.lock().await;
+        let mut accounts = self.accounts.write().await;
+        let mut next = accounts.clone();
+        let current = next
+            .iter_mut()
+            .find(|a| {
+                a.id == account.id
+                    && a.github_user_id == account.github_user_id
+                    && a.created_at == account.created_at
+                    && a.enabled == account.enabled
+                    && a.credentials.github_access_token == github_token
+            })
+            .ok_or_else(|| not_found_account(&account.id))?;
+        token.issued_at = Instant::now();
         self.token_cache
             .write()
             .await
             .insert(account.id.clone(), token.clone());
-        let _mutation = self.mutation.lock().await;
-        let mut accounts = self.accounts.write().await;
-        let mut next = accounts.clone();
-        if let Some(current) = next.iter_mut().find(|current| current.id == account.id) {
-            token.update_info(&mut current.info);
-            if let Err(error) = save_accounts(&self.accounts_path, &self.id, &next).await {
-                tracing::warn!(provider_id = %self.id, account_id = %account.id, %error,
-                    "failed to persist Copilot token deadline");
-            }
-            *accounts = next;
+        token.update_info(&mut current.info);
+        if let Err(error) = save_accounts(&self.accounts_path, &self.id, &next).await {
+            tracing::warn!(provider_id = %self.id, account_id = %account.id, %error,
+                "failed to persist Copilot token deadline");
         }
+        *accounts = next;
         Ok(token)
     }
 
@@ -1759,6 +1833,7 @@ impl CopilotProvider {
             ));
         }
         Ok(CachedApiToken {
+            issued_at: Instant::now(),
             token: token.token,
             endpoint,
             expires_at: token.expires_at,
@@ -2227,7 +2302,15 @@ impl CopilotProvider {
                             .await;
                     }
                     retried_auth = true;
-                    self.token_cache.write().await.remove(&account.id);
+                    {
+                        let mut cache = self.token_cache.write().await;
+                        if cache
+                            .get(&account.id)
+                            .is_some_and(|t| t.issued_at == token.issued_at)
+                        {
+                            cache.remove(&account.id);
+                        }
+                    }
                     token = match self.api_token(&account).await {
                         Ok(token) => token,
                         Err(error) => {
@@ -2376,21 +2459,27 @@ impl CopilotProvider {
 
         let mut discovered = BTreeMap::<String, (String, Vec<ProviderModel>)>::new();
         let mut errors = BTreeMap::<String, ProviderError>::new();
+        let mut observed = HashMap::new();
         let mut refreshes = stream::iter(accounts.into_iter().map(|account| async move {
+            let mut grant = Instant::now();
             let result = match self.api_token(&account).await {
-                Ok(token) => match self
-                    .fetch_models_with_token(&token, Some(&account.id))
-                    .await
-                {
-                    Ok(models) => Ok((token.endpoint, models)),
-                    Err(error) => Err(error),
-                },
+                Ok(token) => {
+                    grant = token.issued_at;
+                    match self
+                        .fetch_models_with_token(&token, Some(&account.id))
+                        .await
+                    {
+                        Ok(models) => Ok((token.endpoint, models)),
+                        Err(error) => Err(error),
+                    }
+                }
                 Err(error) => Err(error),
             };
-            (account.id.clone(), result)
+            (account.id.clone(), grant, result)
         }))
         .buffer_unordered(self.settings.model_refresh_concurrency);
-        while let Some((account_id, result)) = refreshes.next().await {
+        while let Some((account_id, grant, result)) = refreshes.next().await {
+            observed.insert(account_id.clone(), grant);
             match result {
                 Ok(snapshot) => {
                     discovered.insert(account_id, snapshot);
@@ -2417,8 +2506,17 @@ impl CopilotProvider {
             .filter(|id| account_ids.is_none_or(|ids| ids.contains(*id)))
             .cloned()
             .collect::<BTreeSet<_>>();
-        discovered.retain(|account_id, _| enabled_ids.contains(account_id));
-        errors.retain(|account_id, _| enabled_ids.contains(account_id));
+        {
+            let tokens = self.token_cache.read().await;
+            discovered.retain(|id, _| {
+                enabled_ids.contains(id)
+                    && tokens.get(id).is_some_and(|t| t.issued_at == observed[id])
+            });
+            errors.retain(|id, _| {
+                enabled_ids.contains(id)
+                    && tokens.get(id).is_none_or(|t| t.issued_at <= observed[id])
+            });
+        }
 
         let mut cache_snapshot = self.model_cache.read().await.clone();
         for (account_id, (_, models)) in &discovered {

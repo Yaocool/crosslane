@@ -343,6 +343,7 @@ async fn oauth_refresh_deadline_covers_the_body_and_releases_the_account_lock() 
     let mut account = provider.accounts.read().await[0].clone();
     account.credentials.github_expires_at = Some(now_secs() - 1);
     account.credentials.github_refresh_token = Some("fake-refresh-token".into());
+    provider.accounts.write().await[0] = account.clone();
     let error = tokio::time::timeout(Duration::from_secs(2), provider.api_token(&account))
         .await
         .expect("OAuth body must have a total deadline")
@@ -458,4 +459,181 @@ async fn account_queue_timeout_cancels_the_waiter_without_affecting_health() {
         .acquire_account(&[], "gpt-test", ProviderProtocol::OpenAiChat, false, None)
         .await
         .is_ok());
+}
+
+#[tokio::test]
+async fn failed_forced_exchange_keeps_the_usable_cached_token_for_requests() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    mount_account_exchange(&server, "github-token").await;
+    let provider = mock_provider(&server, dir.path()).await;
+    provider
+        .import_token("github-token".into(), None)
+        .await
+        .unwrap();
+    let account = provider.accounts.read().await[0].clone();
+    let old = provider.api_token(&account).await.unwrap();
+    server.reset().await;
+    let sent = Arc::new(tokio::sync::Notify::new());
+    let started = sent.clone();
+    Mock::given(method("GET"))
+        .and(path("/copilot_internal/v2/token"))
+        .respond_with(move |_: &wiremock::Request| {
+            started.notify_one();
+            ResponseTemplate::new(503)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let refresh = provider.refresh_account(&account.id);
+    tokio::pin!(refresh);
+    tokio::select! {
+        biased;
+        _ = sent.notified() => {}
+        _ = &mut refresh => panic!("expected an issuer request"),
+    }
+    let in_use = tokio::time::timeout(Duration::from_millis(500), provider.api_token(&account))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.issued_at, in_use.issued_at);
+    assert!(refresh.await.is_err());
+    assert_eq!(
+        provider.api_token(&account).await.unwrap().issued_at,
+        old.issued_at
+    );
+}
+
+#[tokio::test]
+async fn overlapping_exchanges_and_late_catalogs_respect_the_new_grant() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    mount_account_exchange(&server, "github-token").await;
+    let provider = mock_provider(&server, dir.path()).await;
+    provider
+        .import_token("github-token".into(), None)
+        .await
+        .unwrap();
+    let account = provider.accounts.read().await[0].clone();
+    server.reset().await;
+    let sent = Arc::new(tokio::sync::Notify::new());
+    let started = sent.clone();
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .and(header("authorization", "Bearer copilot-api-token"))
+        .respond_with(move |_: &wiremock::Request| {
+            started.notify_one();
+            ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"old-model"}]}))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/copilot_internal/v2/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "token":"next-token","expires_at":now_secs()+3600,"endpoints":{"api":server.uri()}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .and(header("authorization", "Bearer next-token"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"new-model"}]})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let prior = provider.models(true);
+    tokio::pin!(prior);
+    tokio::select! {
+        biased;
+        _ = sent.notified() => {}
+        _ = &mut prior => panic!("scheduled discovery did not start"),
+    }
+    let batch_start = Instant::now();
+    let (first, second) = tokio::join!(
+        provider.refresh_account_since(&account.id, batch_start),
+        provider.api_token_since(&account, Some(batch_start))
+    );
+    first.unwrap();
+    assert_eq!(second.unwrap().token, "next-token");
+    prior.await.unwrap();
+    assert_eq!(
+        provider.accounts.read().await[0].supported_models,
+        ["new-model"]
+    );
+    assert_eq!(
+        provider.model_cache.read().await.accounts[&account.id].models[0].id,
+        "new-model"
+    );
+}
+
+#[tokio::test]
+async fn a_late_401_retries_with_the_completed_renewal_without_another_exchange() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    mount_account_exchange(&server, "github-token").await;
+    let provider = mock_provider(&server, dir.path()).await;
+    provider
+        .import_token("github-token".into(), None)
+        .await
+        .unwrap();
+    let account = provider.accounts.read().await[0].clone();
+    server.reset().await;
+    let sent = Arc::new(tokio::sync::Notify::new());
+    let started = sent.clone();
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("authorization", "Bearer copilot-api-token"))
+        .respond_with(move |_: &wiremock::Request| {
+            started.notify_one();
+            ResponseTemplate::new(401)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/copilot_internal/v2/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "token":"next-token","expires_at":now_secs()+3600,"endpoints":{"api":server.uri()}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("authorization", "Bearer next-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"choices":[]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let request = provider.execute(ProviderRequest {
+        original_model: None,
+        protocol: ProviderProtocol::OpenAiChat,
+        model: "gpt-test".into(),
+        path: "/v1/chat/completions".into(),
+        headers: HeaderMap::new(),
+        body: bytes::Bytes::from_static(
+            br#"{"model":"gpt-test","messages":[{"role":"user","content":"hi"}]}"#,
+        ),
+        trace_id: "delayed-auth".into(),
+        service_id: "svc-test".into(),
+        account_pool: None,
+        continuation_account: None,
+        api_key_id: None,
+        client_context: Default::default(),
+    });
+    tokio::pin!(request);
+    tokio::select! {
+        biased;
+        _ = sent.notified() => {}
+        _ = &mut request => panic!("expected a request using old credentials"),
+    }
+    provider
+        .api_token_since(&account, Some(Instant::now()))
+        .await
+        .unwrap();
+    assert_eq!(request.await.unwrap().status, StatusCode::OK);
 }
