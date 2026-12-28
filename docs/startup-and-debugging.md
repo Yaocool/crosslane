@@ -173,6 +173,30 @@ passwords; `add-sso --headful` remains available for manual browser verification
 
 For Kiro endpoint and protocol details, see [client compatibility](client-compatibility.md#kiro-endpoints-and-upstream-refusals).
 
+#### Sign in from another device
+
+Run either command on the server and keep the terminal open. Open the displayed
+link in a browser on a computer or phone, check the account and device code,
+and approve the request. Crosslane retrieves credentials and adds the account.
+The server needs no Chromium installation or password for this flow.
+
+```bash
+crosslane account add --provider kiro --auth device-flow
+crosslane account add --provider kiro --auth device-flow --start-url https://example.awsapps.com/start --region us-east-1
+```
+
+The first command uses `[sso].start_url`. The second overrides it for one login.
+Use the AWS region of your Identity Center instance (default `us-east-1`).
+For a personal AWS Builder ID, use `--start-url https://view.awsapps.com/start`.
+AWS sets the device code lifetime.
+
+Choose a profile if several are available. If Kiro returns only a display name,
+check the user ID before entering a local account email. To require an exact
+email match, add `--email user@example.com`. A missing or different upstream
+address then prevents the account from being saved. Prompts go to stderr and
+`--json` prints the final account summary to stdout. Press Ctrl+C to cancel
+while waiting. If your organization disables device login, use the SSO flow above.
+
 #### Plan changes and batch refreshes
 
 After a Kiro upgrade, renewal or quota reset, use `--status-only` to query

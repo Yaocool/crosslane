@@ -19,6 +19,7 @@ use crate::client::AdminClient;
 use crate::output::{format_timestamp, print_json, render_table};
 
 mod copilot_input;
+mod kiro_device;
 mod kiro_sso;
 mod refresh;
 
@@ -122,10 +123,11 @@ pub enum AccountCommand {
         #[arg(long)]
         provider: Option<String>,
     },
-    /// 统一添加 Kiro SSO/API key 或 Copilot Device Flow/token 账号。
+    /// 添加 Kiro 或 Copilot 账号，支持两者的 Device Flow。
     #[command(
         after_help = r#"Kiro
   SSO 登录需要 daemon 支持 SSO。单账号用 --email 和 --password-stdin，批量用 --batch，CSV 每行包含 email,password。SSO 入口默认读取 [sso].start_url。
+  --auth device-flow 在任意设备的浏览器中授权，无需提交密码。默认使用 [sso].start_url，可用 --start-url 覆盖。可选 --email 严格校验登录邮箱。
   API key 导入需要 --email。使用 --token-stdin 读取 ksk_ 开头的 key，或用 --auth api-key 从 KIRO_API_KEY 读取。
 
 GitHub Copilot
@@ -137,6 +139,8 @@ GitHub Copilot
 示例：
   crosslane account add --provider kiro --auth sso --email user@example.com --password-stdin < /secure/kiro-password
   crosslane account add --provider kiro --auth sso --batch accounts.csv
+  crosslane account add --provider kiro --auth device-flow
+  crosslane account add --provider kiro --auth device-flow --start-url https://example.awsapps.com/start --region us-east-1
   crosslane account add --provider kiro --auth api-key --email user@example.com --token-stdin < /secure/kiro-key
   crosslane account add --provider copilot --auth device-flow
   crosslane account add --provider copilot --headless
@@ -152,7 +156,7 @@ GitHub Copilot
         // Validate the resolved value after propagation, allowing root scope.
         #[arg(long, default_value = "", hide_default_value = true)]
         provider: String,
-        /// Kiro 支持 sso、api-key，Copilot 支持 device-flow。省略时按来源和输入方式选择。
+        /// Kiro 支持 sso、api-key、device-flow，Copilot 支持 device-flow。省略时按来源和输入方式选择。
         #[arg(long, value_parser = ["device-flow", "sso", "api-key"])]
         auth: Option<String>,
         /// 从标准输入导入 Kiro API key 或 GitHub token。Kiro 需要 --email。
@@ -174,7 +178,7 @@ GitHub Copilot
         #[arg(long, value_name = "CSV", conflicts_with_all = ["username", "password_stdin", "sso_username", "credentials_stdin", "headless"])]
         batch: Option<String>,
         /// Kiro SSO 入口（--start-url）或 GitHub 组织/企业的 HTTPS SSO 入口。
-        #[arg(long, visible_alias = "start-url", requires = "browser_credentials")]
+        #[arg(long, visible_alias = "start-url")]
         sso_start_url: Option<String>,
         /// Kiro AWS 区域。
         #[arg(long, default_value = "us-east-1")]
@@ -1534,6 +1538,15 @@ pub async fn run(client: &mut AdminClient, command: AccountCommand, json: bool) 
         }
         AccountCommand::Add {
             provider,
+            username,
+            sso_start_url,
+            region,
+            ..
+        } if provider == "kiro" => {
+            kiro_device::add(client, sso_start_url, region, username, json).await?;
+        }
+        AccountCommand::Add {
+            provider,
             auth,
             token_stdin,
             username,
@@ -1911,6 +1924,32 @@ pub async fn run(client: &mut AdminClient, command: AccountCommand, json: bool) 
 fn normalize_add(command: AccountCommand) -> Result<AccountCommand> {
     match command {
         AccountCommand::Add {
+            ref provider,
+            ref auth,
+            token_stdin,
+            password_stdin,
+            headless,
+            credentials_stdin,
+            capture_headers,
+            ref sso_username,
+            ref label,
+            ref batch,
+            ..
+        } if provider == "kiro" && auth.as_deref() == Some("device-flow") => {
+            if token_stdin
+                || password_stdin
+                || headless
+                || credentials_stdin
+                || capture_headers
+                || sso_username.is_some()
+                || label.is_some()
+                || batch.is_some()
+            {
+                return Err(anyhow!("Kiro Device Flow 仅接受 --start-url、--region 和可选的 --email，请在浏览器中授权"));
+            }
+            Ok(command)
+        }
+        AccountCommand::Add {
             provider,
             auth,
             token_stdin,
@@ -1965,7 +2004,9 @@ fn normalize_add(command: AccountCommand) -> Result<AccountCommand> {
                         tags: vec![],
                     })
                 }
-                _ => Err(anyhow!("Kiro 支持 --auth sso 或 --auth api-key")),
+                _ => Err(anyhow!(
+                    "Kiro 支持 --auth sso、--auth device-flow 或 --auth api-key"
+                )),
             }
         }
         AccountCommand::Add {
@@ -1976,6 +2017,9 @@ fn normalize_add(command: AccountCommand) -> Result<AccountCommand> {
             ref username,
             ref sso_username,
             ref sso_start_url,
+            credentials_stdin,
+            headless,
+            ref batch,
             ..
         } => {
             if provider == "all" {
@@ -1990,6 +2034,14 @@ fn normalize_add(command: AccountCommand) -> Result<AccountCommand> {
                 && (username.is_some() || sso_username.is_some() || sso_start_url.is_some())
             {
                 return Err(anyhow!("Copilot token 导入不能同时提供浏览器登录参数"));
+            }
+            if sso_start_url.is_some()
+                && username.is_none()
+                && !credentials_stdin
+                && !headless
+                && batch.is_none()
+            {
+                return Err(anyhow!("Copilot --sso-start-url 需要浏览器登录参数"));
             }
             if region != "us-east-1" {
                 return Err(anyhow!("--region 仅适用于 Kiro"));
@@ -2006,7 +2058,7 @@ fn empty_account_hint(provider: &str, filtered: bool) -> String {
     }
     match provider {
         "all" => "暂无账号。Kiro 接入见 `crosslane guide kiro`；GitHub Copilot 接入见 `crosslane guide copilot`。".into(),
-        "kiro" => "暂无 Kiro 账号。使用 `crosslane account add --provider kiro --auth sso --email <EMAIL> --password-stdin`，或 --auth api-key；详情见 `crosslane guide kiro`。".into(),
+        "kiro" => "暂无 Kiro 账号。使用 `crosslane account add --provider kiro --auth sso --email <EMAIL> --password-stdin`，也可选择 --auth device-flow 或 --auth api-key。详情见 `crosslane guide kiro`。".into(),
         _ => format!("实例 {provider} 暂无账号。使用 `crosslane account add --provider {provider}` 自动选择认证方式；查看 `crosslane provider show {provider}` 获取该实例的接入命令。"),
     }
 }
@@ -2447,6 +2499,35 @@ mod tests {
                 ..
             }
         ));
+        for extra in [
+            &["--token-stdin"][..],
+            &["--headless"],
+            &["--email", "user@example.com", "--password-stdin"],
+            &["--batch", "accounts.csv"],
+            &["--credentials-stdin"],
+        ] {
+            let mut args = vec![
+                "crosslane",
+                "account",
+                "add",
+                "--provider",
+                "kiro",
+                "--auth",
+                "device-flow",
+            ];
+            args.extend_from_slice(extra);
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+        assert!(parse(&[
+            "crosslane",
+            "account",
+            "add",
+            "--provider",
+            "copilot",
+            "--start-url",
+            "https://example.com"
+        ])
+        .is_err());
         assert!(parse(&[
             "crosslane",
             "--provider",
@@ -2490,7 +2571,7 @@ mod tests {
 
         let kiro = empty_account_hint("kiro", false);
         assert!(kiro.contains("account add --provider kiro --auth sso"));
-        assert!(!kiro.contains("device-flow"));
+        assert!(kiro.contains("--auth device-flow"));
 
         let copilot = empty_account_hint("copilot", false);
         assert!(copilot.contains("account add --provider copilot`"));

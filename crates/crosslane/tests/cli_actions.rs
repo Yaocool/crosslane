@@ -12,6 +12,80 @@ use tokio::process::Command;
 
 const KIRO_SSO_START_URL: &str = "https://configured.awsapps.com/start";
 
+#[tokio::test]
+async fn kiro_device_login_needs_no_password_and_keeps_codes_out_of_json() {
+    let (output, requests) = run(
+        &[
+            "account", "add", "--provider", "kiro", "--auth", "device-flow",
+            "--start-url", KIRO_SSO_START_URL, "--region", "eu-west-1",
+        ],
+        vec![
+            json!({"id":"device-1","status":"pending","challenge":{
+                "user_code":"ABCD-EFGH","expires_at":2_000_000_000,
+                "verification_uri":"https://example.awsapps.com/start/#/device",
+                "verification_uri_complete":"https://example.awsapps.com/start/#/device?user_code=ABCD-EFGH"
+            }}),
+            json!({"status":"authorized","account":kiro_login_summary("user@example.com")}),
+        ],
+    ).await;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(requests[0].method, method::V2_LOGIN_START);
+    assert_eq!(
+        requests[0].params,
+        json!({
+            "provider":"kiro","auth":"device-flow","start_url":KIRO_SSO_START_URL,
+            "region":"eu-west-1","email":null
+        })
+    );
+    assert_eq!(requests[1].method, method::V2_LOGIN_STATUS);
+    assert_eq!(
+        requests[1].params,
+        json!({"provider":"kiro","task_id":"device-1"})
+    );
+    let stdout: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stdout["email"], "user@example.com");
+    assert!(!stdout.to_string().contains("ABCD-EFGH"));
+    let prompt = String::from_utf8_lossy(&output.stderr);
+    assert!(prompt.contains("/device?user_code=ABCD-EFGH"));
+    assert!(!prompt.contains("GitHub"));
+}
+
+#[tokio::test]
+async fn kiro_device_login_uses_daemon_defaults_and_only_confirms_the_chosen_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let (output, requests) = run_with_secret_input_in_workspace(
+        dir.path(),
+        &[
+            "-p",
+            "kiro",
+            "account",
+            "add",
+            "--auth",
+            "device-flow",
+            "--email",
+            "user@example.com",
+        ],
+        "2\n",
+        vec![
+            json!({"id":"device-2","challenge":{"user_code":"ABCD-EFGH","expires_at":2_000_000_000,
+                "verification_uri":"https://example.awsapps.com/start/#/device"}}),
+            json!({"status":"selecting_profile","profiles":["arn:a","arn:b"]}),
+            json!({"confirmed":true}),
+            json!({"status":"authorized","account":kiro_login_summary("user@example.com")}),
+        ],
+        None,
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(requests[0].params["email"], "user@example.com");
+    assert!(requests[0].params["start_url"].is_null());
+    assert_eq!(requests[2].method, method::V2_LOGIN_CONFIRM);
+    assert_eq!(
+        requests[2].params,
+        json!({"provider":"kiro","task_id":"device-2","profile_arn":"arn:b"})
+    );
+}
+
 fn kiro_sso_config() -> Value {
     json!({"path":"", "raw":"", "effective_json":{"sso":{"start_url":KIRO_SSO_START_URL}}})
 }

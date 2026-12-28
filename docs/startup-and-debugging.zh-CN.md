@@ -153,6 +153,26 @@ Kiro 批量添加使用独立的 `email,password` 两列 CSV；支持带引号�
 
 Kiro 上游端点与协议说明见[客户端兼容](client-compatibility.zh-CN.md#kiro-端点与上游拒绝)。
 
+#### 跨设备登录
+
+在服务器上运行以下任一命令，保持终端打开。在电脑或手机浏览器中打开命令显示的链接，
+核对账号和设备码后授权。Crosslane 自动获取凭据并添加账号。此方式无需在服务器上安装
+Chromium，也无需把密码交给 Crosslane。
+
+```bash
+crosslane account add --provider kiro --auth device-flow
+crosslane account add --provider kiro --auth device-flow --start-url https://example.awsapps.com/start --region us-east-1
+```
+
+第一条使用 `[sso].start_url`，第二条仅覆盖本次登录。区域填写 IAM Identity Center
+所在的 AWS 区域，默认 `us-east-1`。个人 AWS Builder ID 可使用
+`--start-url https://view.awsapps.com/start`。设备码有效期由 AWS 决定。
+
+有多个企业 Profile 时，按提示选择。若 Kiro 只返回显示名，请核对用户 ID 后补填
+本地登记邮箱。加上 `--email user@example.com` 可要求严格校验，Kiro 返回的完整
+邮箱缺失或不匹配时不会保存账号。登录提示写到 stderr，`--json` 在 stdout 输出
+最终账号摘要。等待期间按 Ctrl+C 可取消。组织禁用设备授权时仍可使用上面的 SSO 命令。
+
 #### 套餐变更与批量刷新
 
 Kiro 刚升级、续费或重置额度时，优先使用 `--status-only`。它使用现有凭证查询额度与订阅，不轮换 Token，也不发起推理。已启用动态发现的 OAuth 账号会同时核实模型目录。Kiro API Key 没有 OAuth 目录，只更新可查询的状态。

@@ -164,7 +164,7 @@ enum Command {
     },
     /// 账号管理。
     #[command(
-        after_help = "统一入口为 account add --provider <ID>。Kiro 使用 --auth sso 或 --auth api-key，也可用 account add-sso 或 account add-api-key。Copilot 使用 --auth device-flow 登录，或用 --token-stdin 导入已有 GitHub token。\n\n示例：\n  crosslane account list --provider kiro\n  crosslane account list --provider copilot\n  crosslane account probe --provider copilot ACCOUNT_ID\n  crosslane account overage show\n\n操作说明：crosslane guide kiro、crosslane guide copilot、crosslane guide account"
+        after_help = "统一入口为 account add --provider <ID>。Kiro 使用 --auth sso、--auth device-flow 或 --auth api-key，也可用 account add-sso 或 account add-api-key。Copilot 使用 --auth device-flow 登录，或用 --token-stdin 导入已有 GitHub token。\n\n示例：\n  crosslane account list --provider kiro\n  crosslane account list --provider copilot\n  crosslane account probe --provider copilot ACCOUNT_ID\n  crosslane account overage show\n\n操作说明：crosslane guide kiro、crosslane guide copilot、crosslane guide account"
     )]
     Account {
         #[command(subcommand)]
