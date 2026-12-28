@@ -1,21 +1,30 @@
 //! Chromium automation used only by the full SSO build.
 
 use anyhow::{Context, Result};
+use chromiumoxide::cdp::browser_protocol::page::{EventLoadEventFired, GetFrameTreeParams};
+use chromiumoxide::error::{CdpError, ChannelError};
 use chromiumoxide::{Browser, BrowserConfig, Page};
 use futures::StreamExt;
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use tokio::task::{AbortHandle, JoinSet};
+use tokio::time::{timeout, timeout_at, Instant};
+
+// The SSO callback timer only starts after the page is ready. Bound the
+// entire setup separately, including the DevTools connection and navigation.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(40);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Owns Chromium and the two background drivers needed during login.
 pub struct BrowserSession {
+    // Dropping the set aborts both drivers, even when setup is cancelled.
+    drivers: JoinSet<()>,
     browser: Browser,
     page: Page,
-    handler: JoinHandle<()>,
-    injector: Option<JoinHandle<()>>,
+    injector: Option<AbortHandle>,
     kiro_failure: Option<oneshot::Receiver<LoginFailure>>,
-    cancel: CancellationToken,
     profile_dir: Option<TempDir>,
 }
 
@@ -30,10 +39,10 @@ impl BrowserSession {
         let (failure, receiver) = oneshot::channel();
         session.kiro_failure = Some(receiver);
         session.injector = Some(spawn_kiro_injector(
+            &mut session.drivers,
             session.page.clone(),
             email,
             password,
-            session.cancel.clone(),
             headful,
             failure,
         )?);
@@ -49,7 +58,7 @@ impl BrowserSession {
         let mut builder = BrowserConfig::builder()
             .user_data_dir(profile_dir.path())
             .window_size(1100, 800)
-            .launch_timeout(std::time::Duration::from_secs(20));
+            .launch_timeout(Duration::from_secs(20));
         if std::env::var("CROSSLANE_CHROMIUM_NO_SANDBOX").as_deref() == Ok("1") {
             builder = builder.no_sandbox();
         }
@@ -59,10 +68,13 @@ impl BrowserSession {
         let config = builder
             .build()
             .map_err(|error| anyhow::anyhow!("invalid Chromium configuration: {error}"))?;
-        let (mut browser, mut events) = Browser::launch(config)
+        let deadline = Instant::now() + SETUP_TIMEOUT;
+        let (mut browser, mut events) = timeout_at(deadline, Browser::launch(config))
             .await
+            .context("Chromium launch timed out")?
             .context("unable to launch Chromium; install Chrome/Chromium or use a full image")?;
-        let handler = tokio::spawn(async move {
+        let mut drivers = JoinSet::new();
+        drivers.spawn(async move {
             while let Some(event) = events.next().await {
                 if let Err(error) = event {
                     tracing::warn!(%error, "Chromium event stream stopped");
@@ -71,31 +83,14 @@ impl BrowserSession {
             }
             tracing::debug!("Chromium event stream closed");
         });
-        // Do not set BrowserConfig::incognito(): chromiumoxide treats that as
-        // already isolated and makes start_incognito_context() a no-op. Creating
-        // a CDP browser context here gives every login an actual ephemeral
-        // cookie/cache partition.
-        let page_result = match browser.start_incognito_context().await {
-            Ok(browser) => browser.new_page(authorize_url).await,
-            Err(error) => Err(error),
-        };
-        let page = match page_result {
-            Ok(page) => page,
-            Err(error) => {
-                handler.abort();
-                let _ = browser.kill().await;
-                return Err(error).context("unable to create an incognito Chromium page");
-            }
-        };
+        let page = open_authorization_page(&mut browser, authorize_url, deadline).await?;
         tracing::info!(headful, "isolated Chromium authorization browser launched");
-        let cancel = CancellationToken::new();
         Ok(Self {
+            drivers,
             browser,
             page,
-            handler,
             injector: None,
             kiro_failure: None,
-            cancel,
             profile_dir: Some(profile_dir),
         })
     }
@@ -109,38 +104,31 @@ impl BrowserSession {
     }
 
     pub async fn close(&mut self) {
-        self.cancel.cancel();
         if let Some(injector) = self.injector.take() {
             injector.abort();
         }
-        if let Err(error) = self.browser.quit_incognito_context().await {
-            tracing::warn!(%error, "unable to dispose Chromium incognito context");
-        }
-        if let Err(error) = self.browser.close().await {
-            tracing::warn!(%error, "unable to close Chromium cleanly; killing it");
-            if let Some(Err(error)) = self.browser.kill().await {
-                tracing::warn!(%error, "unable to kill Chromium after close failure");
+        // The DevTools handler must stay live for graceful shutdown, but
+        // a stuck dispose or close must not prevent process-level cleanup.
+        let close = async {
+            if let Err(error) = self.browser.quit_incognito_context().await {
+                tracing::warn!(%error, "unable to dispose Chromium incognito context");
             }
-        } else {
-            match tokio::time::timeout(std::time::Duration::from_secs(10), self.browser.wait())
-                .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "unable to wait for Chromium; killing it");
-                    if let Some(Err(error)) = self.browser.kill().await {
-                        tracing::warn!(%error, "unable to kill Chromium after wait failure");
-                    }
-                }
-                Err(_) => {
-                    tracing::warn!("Chromium did not exit within 10 seconds; killing it");
-                    if let Some(Err(error)) = self.browser.kill().await {
-                        tracing::warn!(%error, "unable to kill Chromium after exit timeout");
-                    }
-                }
+            self.browser.close().await?;
+            self.browser.wait().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        match timeout(CLOSE_TIMEOUT, close).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "unable to close Chromium cleanly");
+                kill_browser(&mut self.browser).await;
+            }
+            Err(_) => {
+                tracing::warn!("Chromium shutdown timed out");
+                kill_browser(&mut self.browser).await;
             }
         }
-        self.handler.abort();
+        self.drivers.abort_all();
         if let Some(profile_dir) = self.profile_dir.take() {
             if let Err(error) = profile_dir.close() {
                 tracing::warn!(%error, "unable to remove isolated Chromium profile");
@@ -149,21 +137,85 @@ impl BrowserSession {
     }
 }
 
+async fn open_authorization_page(
+    browser: &mut Browser,
+    authorize_url: &str,
+    deadline: Instant,
+) -> Result<Page> {
+    let setup = async {
+        // A real incognito context isolates cookies and cache. Setting the
+        // builder's incognito flag would skip creation of this context.
+        browser
+            .start_incognito_context()
+            .await
+            .context("unable to create Chromium incognito context")?;
+        // Attach the driver and install the load observer before any redirects.
+        let page = browser
+            .new_page("about:blank")
+            .await
+            .context("unable to create an incognito Chromium page")?;
+        if authorize_url != "about:blank" {
+            navigate_to_authorization(&page, authorize_url).await?;
+        }
+        Ok(page)
+    };
+    let error = match timeout_at(deadline, setup).await {
+        Ok(Ok(page)) => return Ok(page),
+        Ok(Err(error)) => error,
+        Err(_) => anyhow::anyhow!("Chromium authorization page initialization timed out"),
+    };
+    kill_browser(browser).await;
+    Err(error)
+}
+
+async fn navigate_to_authorization(page: &Page, url: &str) -> Result<()> {
+    // A hash change can clear chromiumoxide's cached load state before goto
+    // observes it, especially when the handler processes a backlog. Also
+    // listen for the actual main-document load, excluding blank/error pages.
+    // CDP errors can contain the OAuth URL, so keep them out of diagnostics.
+    let failed = || anyhow::anyhow!("unable to open the Chromium authorization page");
+    let mut loaded = page
+        .event_listener::<EventLoadEventFired>()
+        .await
+        .map_err(|_| failed())?;
+    let main_document = async {
+        while loaded.next().await.is_some() {
+            let tree = page
+                .execute(GetFrameTreeParams::default())
+                .await
+                .map_err(|_| failed())?;
+            let frame = tree.result.frame_tree.frame;
+            if frame.unreachable_url.is_some() {
+                return Err(failed());
+            }
+            if frame.url.starts_with("https://") || frame.url.starts_with("http://") {
+                return Ok(());
+            }
+        }
+        Err(failed())
+    };
+    tokio::select! {
+        biased;
+        result = page.goto(url) => result.map(|_| ()).map_err(|_| failed()),
+        result = main_document => result,
+    }
+}
+
+async fn kill_browser(browser: &mut Browser) {
+    // Browser::kill sends the signal and waits for the child, independently
+    // of the DevTools connection. Chromiumoxide also enables kill_on_drop.
+    match timeout(KILL_TIMEOUT, browser.kill()).await {
+        Ok(Some(Err(error))) => tracing::warn!(%error, "unable to kill Chromium"),
+        Err(_) => tracing::warn!("timed out waiting for killed Chromium"),
+        Ok(_) => {}
+    }
+}
+
 fn isolated_profile_dir() -> Result<TempDir> {
     tempfile::Builder::new()
         .prefix("crosslane-sso-")
         .tempdir()
         .context("unable to create an isolated Chromium profile")
-}
-
-impl Drop for BrowserSession {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        if let Some(injector) = self.injector.take() {
-            injector.abort();
-        }
-        self.handler.abort();
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,62 +245,61 @@ impl LoginFailure {
 }
 
 fn spawn_kiro_injector(
+    drivers: &mut JoinSet<()>,
     page: Page,
     email: &str,
     password: &str,
-    cancel: CancellationToken,
     headful: bool,
     failure: oneshot::Sender<LoginFailure>,
-) -> Result<JoinHandle<()>> {
+) -> Result<AbortHandle> {
     let email = serde_json::to_string(email)?;
     let password = serde_json::to_string(password)?;
     let script = automation_script(&email, &password);
-    Ok(tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(600));
+    Ok(drivers.spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(600));
         let mut last_action: Option<String> = None;
         let mut evaluate_error_logged = false;
         let mut navigation_error_logged = false;
         loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = interval.tick() => {
-                    match page.evaluate(script.clone()).await {
-                        Ok(result) => {
-                            evaluate_error_logged = false;
-                            navigation_error_logged = false;
-                            if let Ok(action) = result.into_value::<String>() {
-                                if let Some(reason) = LoginFailure::from_action(&action) {
-                                    if !headful {
-                                        tracing::info!(reason = %action, "Kiro SSO requires operator action");
-                                        let _ = failure.send(reason);
-                                        return;
-                                    }
-                                }
-                                if last_action.as_deref() != Some(action.as_str()) {
-                                    if let Some(stage) = action.strip_prefix("waiting:") {
-                                        tracing::info!(%stage, "SSO browser automation waiting");
-                                    } else {
-                                        tracing::info!(%action, "SSO browser automation advanced");
-                                    }
-                                    last_action = Some(action);
-                                }
+            interval.tick().await;
+            match page.evaluate(script.clone()).await {
+                Ok(result) => {
+                    evaluate_error_logged = false;
+                    navigation_error_logged = false;
+                    if let Ok(action) = result.into_value::<String>() {
+                        if let Some(reason) = LoginFailure::from_action(&action) {
+                            if !headful {
+                                tracing::info!(reason = %action, "Kiro SSO requires operator action");
+                                let _ = failure.send(reason);
+                                return;
                             }
                         }
-                        Err(error) if is_navigation_context_error(&error.to_string()) => {
-                            // A navigation can briefly invalidate the execution context. Log the
-                            // first failure and keep polling so the next page can continue login.
-                            if !navigation_error_logged {
-                                tracing::debug!(%error, "SSO browser navigation replaced the execution context; retrying");
-                                navigation_error_logged = true;
+                        if last_action.as_deref() != Some(action.as_str()) {
+                            if let Some(stage) = action.strip_prefix("waiting:") {
+                                tracing::info!(%stage, "SSO browser automation waiting");
+                            } else {
+                                tracing::info!(%action, "SSO browser automation advanced");
                             }
+                            last_action = Some(action);
                         }
-                        Err(error) if !evaluate_error_logged => {
-                            tracing::warn!(%error, "SSO browser automation step failed");
-                            evaluate_error_logged = true;
-                        }
-                        Err(_) => {}
                     }
                 }
+                // A disconnected target cannot accept another command. Drop
+                // the failure sender to wake the OAuth callback waiter.
+                Err(CdpError::ChannelSendError(ChannelError::Send(_))) => return,
+                Err(error) if is_navigation_context_error(&error.to_string()) => {
+                    // A navigation can briefly invalidate the execution context. Log the
+                    // first failure and keep polling so the next page can continue login.
+                    if !navigation_error_logged {
+                        tracing::debug!(%error, "SSO browser navigation replaced the execution context; retrying");
+                        navigation_error_logged = true;
+                    }
+                }
+                Err(error) if !evaluate_error_logged => {
+                    tracing::warn!(%error, "SSO browser automation step failed");
+                    evaluate_error_logged = true;
+                }
+                Err(_) => {}
             }
         }
     }))
@@ -267,6 +318,7 @@ fn automation_script(email: &str, password: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::task::JoinHandle;
 
     async fn fixture_page(html: &'static str) -> (String, JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -277,6 +329,147 @@ mod tests {
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (format!("http://{address}/"), server)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires a local Chromium executable"]
+    async fn kiro_observes_a_login_form_after_delayed_in_page_navigation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8192];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            let html = r#"<!doctype html><body><script>
+            window.addEventListener('hashchange', () => {
+                document.body.innerHTML = '<form><input name="loginfmt"><button type="submit">Next</button></form>';
+                document.forms[0].onsubmit = event => {
+                    event.preventDefault();
+                    window.submitted = document.querySelector('input').value;
+                };
+            });
+            window.addEventListener('load', () => setTimeout(() => location.hash = 'sign-in', 20));
+            </script>"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                html.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            drop(stream);
+            // Deliberately starve the single-threaded CDP handler while the
+            // external browser loads the document and changes its fragment.
+            std::thread::sleep(Duration::from_millis(400));
+        });
+        let mut session = timeout(
+            Duration::from_secs(10),
+            BrowserSession::launch_kiro(&url, "test@example.invalid", "fixture", false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let submitted = timeout(Duration::from_secs(5), async {
+            loop {
+                if session
+                    .page()
+                    .evaluate("window.submitted === 'test@example.invalid'")
+                    .await
+                    .unwrap()
+                    .into_value::<bool>()
+                    .unwrap()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        let profile = session.profile_dir.as_ref().unwrap().path().to_owned();
+        session.close().await;
+        server.await.unwrap();
+        assert!(submitted.is_ok());
+        assert!(session.browser.try_wait().unwrap().is_some());
+        assert!(!profile.exists());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local Chromium executable"]
+    async fn unreachable_authorization_page_is_not_a_successful_load() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/?state=private-fixture",
+            listener.local_addr().unwrap()
+        );
+        drop(listener);
+        let result = timeout(
+            Duration::from_secs(10),
+            BrowserSession::launch_page(&url, false),
+        )
+        .await
+        .unwrap();
+        let error = result.err().expect("a Chromium error page must fail setup");
+        assert!(error.to_string().contains("unable to open"));
+        assert!(!format!("{error:#}").contains("private-fixture"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local Chromium executable"]
+    async fn exiting_chromium_stops_the_kiro_login_observer() {
+        let mut session =
+            BrowserSession::launch_kiro("about:blank", "test@example.invalid", "fixture", false)
+                .await
+                .unwrap();
+        let failure = session.take_kiro_failure().unwrap();
+        session.browser.close().await.unwrap();
+        session.browser.wait().await.unwrap();
+        timeout(Duration::from_secs(3), failure)
+            .await
+            .expect("the observer should stop before the login timeout")
+            .expect_err("browser exit must not be reported as a credentials error");
+        session.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local Chromium executable"]
+    async fn stalled_authorization_page_times_out_and_reaps_chromium() {
+        // Accept TCP but never return the authorization document.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/?state=private-fixture",
+            listener.local_addr().unwrap()
+        );
+        let mut session = BrowserSession::launch_page("about:blank", false)
+            .await
+            .unwrap();
+        let profile = session.profile_dir.as_ref().unwrap().path().to_owned();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = timeout(
+            Duration::from_secs(8),
+            open_authorization_page(&mut session.browser, &url, deadline),
+        )
+        .await
+        .unwrap();
+        let error = result.expect_err("authorization must time out");
+        assert!(error.to_string().contains("initialization timed out"));
+        assert!(!format!("{error:#}").contains("private-fixture"));
+        assert!(session.browser.try_wait().unwrap().is_some());
+        drop(session);
+        assert!(!profile.exists());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local Chromium executable"]
+    async fn shutdown_reaps_chromium_even_after_losing_the_driver() {
+        let mut session = BrowserSession::launch_page("about:blank", false)
+            .await
+            .unwrap();
+        session.drivers.shutdown().await;
+        assert!(session.browser.try_wait().unwrap().is_none());
+        timeout(CLOSE_TIMEOUT + KILL_TIMEOUT, session.close())
+            .await
+            .unwrap();
+        assert!(session.browser.try_wait().unwrap().is_some());
     }
 
     #[tokio::test]
@@ -295,7 +488,7 @@ mod tests {
                 .await
                 .unwrap();
         let reason = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            Duration::from_secs(10),
             browser.take_kiro_failure().unwrap(),
         )
         .await
@@ -328,7 +521,7 @@ mod tests {
             BrowserSession::launch_kiro(&url, "test@example.invalid", password, false)
                 .await
                 .unwrap();
-        let received = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let received = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let result = browser
                     .page()
@@ -338,7 +531,7 @@ mod tests {
                 if let Ok(value) = result.into_value::<String>() {
                     break value;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         })
         .await;
@@ -434,7 +627,7 @@ mod tests {
                 .await
                 .unwrap();
         let reason = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            Duration::from_secs(10),
             browser.take_kiro_failure().unwrap(),
         )
         .await;

@@ -143,9 +143,13 @@ start_url = "https://example.awsapps.com/start"
 login_timeout_secs = 120
 ```
 
-`login_timeout_secs` sets how long to wait for the browser's authorization
-callback. It takes a positive integer in seconds and defaults to 120. Saving in
-the CLI editor reloads the setting for subsequent login attempts.
+Chromium startup and the first navigation to the authorization page share a
+40-second timeout. Crosslane accepts authorization callbacks during setup.
+If setup fails or times out, Crosslane terminates that login's browser.
+If the page opens before the callback arrives, `login_timeout_secs` controls
+how much longer to wait. It takes a positive integer in seconds and
+defaults to 120. Saving in the CLI editor reloads the setting for subsequent
+login attempts.
 
 ```bash
 crosslane config show sso --effective

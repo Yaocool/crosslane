@@ -222,8 +222,10 @@ and a `credentials` object:
 `auth_method` is `idc` or `social`; refresh support depends on valid, complete credentials.
 This imports credentials rather than starting an interactive OAuth flow. Builds with `sso`
 also accept `auth: "sso"`, `email`, `password`, HTTPS `start_url`, optional `region` and `tags`.
-Omitted `start_url` uses `[sso]` defaults. The request waits for login, including up to
-`[sso].login_timeout_secs` (120 seconds by default) for the browser's authorization callback.
+Omitted `start_url` uses `[sso]` defaults. The request waits for login. Browser setup
+and the first navigation share a 40-second timeout. Crosslane accepts callbacks
+during setup. If the page opens first, Crosslane waits up to
+`[sso].login_timeout_secs` more for the callback (120 seconds by default).
 Builds without `sso` return `501`. Account creation/deletion updates existing durable storage
 and the running account pool.
 

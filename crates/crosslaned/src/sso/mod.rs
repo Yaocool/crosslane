@@ -108,20 +108,7 @@ async fn login_full(request: SsoLoginRequest) -> Result<Credentials> {
         .append_pair("state", &state)
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256");
-    let mut session = browser::BrowserSession::launch_kiro(
-        authorize.as_str(),
-        &request.email,
-        &request.password,
-        request.headful,
-    )
-    .await?;
-    let failure = session
-        .take_kiro_failure()
-        .context("Kiro SSO browser did not initialize its login observer")?;
-    let callback_result =
-        wait_for_login_outcome(listener, &state, failure, request.login_timeout_secs).await;
-    session.close().await;
-    let callback = callback_result?;
+    let callback = browser_login(listener, &state, authorize.as_str(), &request).await?;
     tracing::info!(region = %request.region, "SSO authorization callback received");
     let tokens = exchange_code(
         &client,
@@ -145,15 +132,54 @@ async fn login_full(request: SsoLoginRequest) -> Result<Credentials> {
 }
 
 #[cfg(feature = "sso")]
-async fn wait_for_login_outcome(
+async fn browser_login(
     listener: TcpListener,
     state: &str,
+    authorize_url: &str,
+    request: &SsoLoginRequest,
+) -> Result<String> {
+    // The provider can redirect straight to loopback, including on rejection.
+    // Serve that request while Chromium is still waiting for the first load.
+    let callback = wait_for_callback(listener, state);
+    let launch = browser::BrowserSession::launch_kiro(
+        authorize_url,
+        &request.email,
+        &request.password,
+        request.headful,
+    );
+    tokio::pin!(callback, launch);
+    let mut session = tokio::select! {
+        result = &mut launch => result?,
+        result = &mut callback => {
+            // The response unblocks navigation. Finish the bounded setup so
+            // we can close and reap Chromium before returning the outcome.
+            if let Ok(mut session) = launch.await {
+                session.close().await;
+            }
+            return result;
+        }
+    };
+    let result = match session.take_kiro_failure() {
+        Some(failure) => {
+            wait_for_login_outcome(callback, failure, request.login_timeout_secs).await
+        }
+        None => Err(anyhow!(
+            "Kiro SSO browser did not initialize its login observer"
+        )),
+    };
+    session.close().await;
+    result
+}
+
+#[cfg(feature = "sso")]
+async fn wait_for_login_outcome(
+    callback: impl std::future::Future<Output = Result<String>>,
     failure: tokio::sync::oneshot::Receiver<browser::LoginFailure>,
     timeout_secs: u64,
 ) -> Result<String> {
     tokio::time::timeout(Duration::from_secs(timeout_secs), async {
         tokio::select! {
-            callback = wait_for_callback(listener, state) => callback,
+            result = callback => result,
             failure = failure => match failure {
                 Ok(reason) => Err(anyhow!(reason.message())),
                 Err(_) => Err(anyhow!("Kiro SSO browser automation stopped before sign-in completed")),
@@ -356,19 +382,58 @@ fn now_secs() -> i64 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn login_request_debug_does_not_expose_the_password() {
-        let request = SsoLoginRequest {
+    fn fixture_request() -> SsoLoginRequest {
+        SsoLoginRequest {
             email: "fixture@example.com".into(),
             password: "fixture-private-login-password".into(),
             start_url: "https://example.awsapps.com/start".into(),
             region: "us-east-1".into(),
             headful: false,
             login_timeout_secs: 120,
-        };
+        }
+    }
+
+    #[test]
+    fn login_request_debug_does_not_expose_the_password() {
+        let request = fixture_request();
         let debug = format!("{request:?}");
         assert!(!debug.contains(&request.password));
         assert!(debug.contains("<redacted>"));
+    }
+
+    #[cfg(feature = "sso")]
+    #[tokio::test]
+    #[ignore = "requires a local Chromium executable"]
+    async fn kiro_handles_an_immediate_redirect_during_browser_setup() {
+        for outcome in ["code=fixture-code", "error=access_denied"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/authorize", provider.local_addr().unwrap());
+            let redirect = axum::response::Redirect::temporary(&format!(
+                "http://{}/oauth/callback?state=fixture-state&{outcome}",
+                listener.local_addr().unwrap()
+            ));
+            let app = axum::Router::new().route(
+                "/authorize",
+                axum::routing::get(move || async move { redirect }),
+            );
+            let server = tokio::spawn(async move { axum::serve(provider, app).await.unwrap() });
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                browser_login(listener, "fixture-state", &url, &fixture_request()),
+            )
+            .await;
+            server.abort();
+            let result = result.expect("initial navigation must not wait on its own callback");
+            if outcome.starts_with("code=") {
+                assert_eq!(result.unwrap(), "fixture-code");
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "SSO provider rejected login: access_denied"
+                );
+            }
+        }
     }
 
     #[cfg(feature = "sso")]
@@ -378,7 +443,7 @@ mod tests {
         let (_sender, receiver) = tokio::sync::oneshot::channel();
         let error = tokio::time::timeout(
             Duration::from_secs(5),
-            wait_for_login_outcome(listener, "state", receiver, 1),
+            wait_for_login_outcome(wait_for_callback(listener, "state"), receiver, 1),
         )
         .await
         .expect("configured callback timeout must expire")
@@ -396,7 +461,7 @@ mod tests {
             .unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            wait_for_login_outcome(listener, "state", receiver, 120),
+            wait_for_login_outcome(wait_for_callback(listener, "state"), receiver, 120),
         )
         .await
         .expect("terminal login errors must not wait for an OAuth callback");
@@ -413,8 +478,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let (_sender, receiver) = tokio::sync::oneshot::channel();
         let outcome = tokio::spawn(wait_for_login_outcome(
-            listener,
-            "fixture-state",
+            wait_for_callback(listener, "fixture-state"),
             receiver,
             120,
         ));

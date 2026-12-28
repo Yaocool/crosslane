@@ -129,7 +129,9 @@ start_url = "https://example.awsapps.com/start"
 login_timeout_secs = 120
 ```
 
-`login_timeout_secs` 控制等待浏览器授权回调的时间，单位为秒，须为正整数，默认 120。
+Chromium 启动和首次打开授权页共用 40 秒的超时时间，期间也能接收授权回调。
+初始化失败或超时后，Crosslane 会终止本次登录的浏览器。如果授权页打开时仍未收到
+回调，`login_timeout_secs` 控制继续等待的时间，单位为秒，须为正整数，默认 120。
 通过 CLI 编辑器保存后会热重载，对后续登录生效。
 
 ```bash
