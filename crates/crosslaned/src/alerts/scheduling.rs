@@ -1,9 +1,12 @@
 //! Operational Kiro scheduling alerts. Persistent destination suppression
 //! lives in the same notifier as quota alerts. Polling never holds a pool
 //! decision lock while it touches a webhook or its on-disk incident state.
-use super::{AppState, WebhookEvent, WebhookEventKind};
+use super::{markdown_code, AppState, WebhookEvent, WebhookEventKind};
 use crosslane_notify::Notifier;
-use crosslane_pool::{catalog::ProofStatus, ScheduleHealth};
+use crosslane_pool::{
+    catalog::{is_claude, is_claude_or_auto, ProofStatus},
+    ScheduleHealth,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -218,12 +221,27 @@ impl Monitor {
         }
         for i in &r.incidents {
             if i.continuous || i.overload {
+                // A rotation can lose access to all of an account's seats
+                // while a catalog change is pending. This is not evidence
+                // that the upstream removed a sibling GPT model.
+                let (label, subject) = if is_claude(&i.model) {
+                    ("Claude 连续失效或过载", "型号")
+                } else if is_claude_or_auto(&i.model) {
+                    ("Kiro 自动选模入口受限", "自动选模入口")
+                } else if i.overload {
+                    ("轮换账号上的模型过载", "型号")
+                } else {
+                    ("轮换账号的模型可用名额波动", "型号")
+                };
                 add(
                     format!("loss/{}", i.model),
-                    "Claude 连续失效或过载",
+                    label,
                     format!(
-                        "型号 `{}`，原有 {} 个名额，已验证 {} 个，正在恢复 {} 个。",
-                        i.model, i.baseline, i.stable, i.recovering
+                        "{subject} `{}`，原有 {} 个名额，已验证 {} 个，正在恢复 {} 个。",
+                        markdown_code(&i.model),
+                        i.baseline,
+                        i.stable,
+                        i.recovering
                     ),
                     true,
                 );
@@ -231,22 +249,37 @@ impl Monitor {
         }
         for (model, ids) in &h.denied {
             let subset = ids.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
+            let (label, subject) = if model.eq_ignore_ascii_case("auto") {
+                ("Kiro 自动选模请求被上游拒绝", "自动选模入口")
+            } else {
+                ("模型访问被上游拒绝", "型号")
+            };
             add(
                 format!("access/{model}"),
-                "模型访问被上游拒绝",
+                label,
                 format!(
-                    "型号 `{model}`，涉及 {} 个账号。账号 ID（最多 12 个） `{subset}`。",
-                    ids.len()
+                    "{subject} `{}`，涉及 {} 个账号。账号 ID（最多 12 个） `{}`。",
+                    markdown_code(model),
+                    ids.len(),
+                    markdown_code(&subset)
                 ),
                 true,
             );
         }
         for (what, items) in [("区域", &h.regions), ("模型", &h.models)] {
             for name in items {
+                let subject = if what == "模型" && name.eq_ignore_ascii_case("auto") {
+                    "Kiro 自动选模入口"
+                } else {
+                    what
+                };
                 add(
                     format!("shared/{what}/{name}"),
                     "上游共享资源暂停",
-                    format!("{what} `{name}` 证实有共享限制，暂停该范围内的新派单。"),
+                    format!(
+                        "{subject} `{}` 证实有共享限制，暂停该范围内的新派单。",
+                        markdown_code(name)
+                    ),
                     true,
                 );
             }

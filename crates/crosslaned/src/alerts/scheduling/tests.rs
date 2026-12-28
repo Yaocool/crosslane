@@ -23,6 +23,83 @@ fn health() -> ScheduleHealth {
 }
 
 #[test]
+fn rotation_alerts_distinguish_auto_claude_and_paused_gpt_capacity() {
+    use crosslane_core::config::{UntaggedConfig, UntaggedMode};
+    use crosslane_pool::rotation::{Member, Pressure, Rotation};
+
+    let cfg = UntaggedConfig {
+        mode: UntaggedMode::Enforce,
+        ..Default::default()
+    };
+    let mut rotation = Rotation::default();
+    let mut members: Vec<_> = (0..4)
+        .map(|i| Member {
+            id: format!("acc{i}"),
+            models: vec![
+                "claude-sonnet-5".into(),
+                "claude-opus-5".into(),
+                "auto".into(),
+                "gpt-5.6-sol".into(),
+            ],
+            ..Default::default()
+        })
+        .collect();
+    rotation.reconcile(0, &cfg, 50, &members, Pressure::default());
+    for member in &mut members {
+        member
+            .models
+            .retain(|id| id != "claude-opus-5" && id != "auto");
+    }
+    rotation.reconcile(1, &cfg, 50, &members, Pressure::default());
+    let mut snapshot = health();
+    snapshot.rotation.incidents = rotation.report().incidents;
+    let mut monitor = Monitor::default();
+    let risks = monitor.assess(Some(&snapshot));
+    let claude = risks.iter().find(|r| r.id == "loss/claude-opus-5").unwrap();
+    assert!(claude.immediate && claude.label.contains("Claude"));
+    let auto = risks.iter().find(|r| r.id == "loss/auto").unwrap();
+    assert!(auto.immediate && auto.label.contains("自动选模入口"));
+    assert!(!auto.label.contains("Claude") && !auto.message.contains("型号"));
+    assert!(risks.iter().all(|r| !r.id.contains("gpt-")));
+
+    // Old checkpoints may contain a rotation incident for a GPT model
+    // that's still advertised but paused during group reconfirmation.
+    let mut other = snapshot
+        .rotation
+        .incidents
+        .iter()
+        .find(|i| i.model == "claude-opus-5")
+        .unwrap()
+        .clone();
+    other.model = "gpt-5.6-sol".into();
+    snapshot.rotation.incidents = vec![other];
+    snapshot.models.push("auto".into());
+    snapshot.denied.insert("auto".into(), vec!["acc1".into()]);
+    snapshot
+        .denied
+        .insert("gpt-5.6-sol".into(), vec!["acc2".into()]);
+    let risks = monitor.assess(Some(&snapshot));
+    assert!(risks.iter().all(|r| !r.label.contains("Claude")));
+    assert!(risks
+        .iter()
+        .any(|r| r.id == "access/auto" && r.label.contains("自动选模")));
+    assert!(risks
+        .iter()
+        .any(|r| r.id == "shared/模型/auto" && r.message.contains("自动选模入口")));
+    assert!(risks
+        .iter()
+        .any(|r| r.id == "access/gpt-5.6-sol" && r.label.contains("拒绝")));
+    assert!(risks
+        .iter()
+        .any(|r| r.id == "loss/gpt-5.6-sol" && r.label.contains("名额")));
+    snapshot.rotation.incidents[0].overload = true;
+    assert!(monitor
+        .assess(Some(&snapshot))
+        .iter()
+        .any(|r| r.id == "loss/gpt-5.6-sol" && r.label.contains("过载")));
+}
+
+#[test]
 fn outage_and_imminent_handoff_are_immediate_but_pressure_does_not_claim_model_loss() {
     let mut monitor = Monitor::default();
     let mut snapshot = health();

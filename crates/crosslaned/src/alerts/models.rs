@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crosslane_notify::{Notifier, TrackedDelivery, WebhookEvent, WebhookEventKind};
+use crosslane_pool::catalog::{is_claude, is_claude_or_auto};
 use crosslane_provider::ProviderResponseBody;
 use crosslane_store::{atomic::write_json_atomically, config_loader::ConfigHandle};
 use futures::{stream::FuturesUnordered, StreamExt};
@@ -73,14 +74,23 @@ impl PendingAlert {
         if !self.recovered.is_empty() {
             message.push_str(&format!(
                 "\n- **此后已恢复：** {}",
-                model_list(&self.recovered)
+                model_list(&self.recovered, self.account.starts_with("kiro/"))
             ));
         }
-        let title = if !self.recovered.is_empty() && self.recovered == self.affected {
-            "Crosslane 账号模型不可用（已恢复）"
+        let mut title = if self.account.starts_with("kiro/")
+            && self.affected.len() == 1
+            && self
+                .affected
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case("auto"))
+        {
+            "Crosslane Kiro 自动选模入口不可用".to_owned()
         } else {
-            "Crosslane 账号模型不可用"
+            "Crosslane 账号模型不可用".to_owned()
         };
+        if !self.recovered.is_empty() && self.recovered == self.affected {
+            title.push_str("（已恢复）");
+        }
         let mut event =
             WebhookEvent::new(WebhookEventKind::AccountModelUnavailable, title, message);
         if let Some(at) = self.observed_at {
@@ -91,9 +101,15 @@ impl PendingAlert {
     }
 }
 
-fn model_list(ids: &BTreeSet<String>) -> String {
+fn model_list(ids: &BTreeSet<String>, kiro: bool) -> String {
     ids.iter()
-        .map(|id| format!("`{}`", markdown_code(id)))
+        .map(|id| {
+            if kiro && id.eq_ignore_ascii_case("auto") {
+                format!("`{id}`（Kiro 自动选模入口）")
+            } else {
+                format!("`{}`", markdown_code(id))
+            }
+        })
         .collect::<Vec<_>>()
         .join("、")
 }
@@ -297,23 +313,28 @@ impl ModelAlerts {
             }
             if let Some(previous) = state.catalogs.get(&key) {
                 let config = self.config.current();
-                let lost = previous
+                let mut lost = previous
                     .difference(&models)
                     .filter(|id| !config.is_model_disabled(id))
-                    .filter(|id| {
-                        !state
-                            .failures
-                            .get(&key)
-                            .is_some_and(|failed| failed.contains(*id))
-                    })
                     .cloned()
                     .collect::<BTreeSet<_>>();
+                let joint_loss = provider == "kiro"
+                    && lost.iter().any(|id| id.eq_ignore_ascii_case("auto"))
+                    && lost.iter().any(|id| is_claude(id));
+                if let Some(failed) = state.failures.get(&key) {
+                    // A request can fail before the catalog changes. Keep the
+                    // whole observed auto + Claude delta together when at least
+                    // one of them is new, but never re-alert an old loss alone.
+                    let joint_update =
+                        joint_loss && lost.difference(failed).any(|id| is_claude_or_auto(id));
+                    lost.retain(|id| !failed.contains(id) || joint_update && is_claude_or_auto(id));
+                }
                 if !lost.is_empty() {
                     let detail = format!(
                         "- **模型数量：** {} → {}\n- **从上游目录消失：** {}",
                         previous.len(),
                         models.len(),
-                        model_list(&lost)
+                        model_list(&lost, provider == "kiro")
                     );
                     self.enqueue(&mut state, &key, name, &detail, &lost);
                 }
@@ -380,10 +401,14 @@ impl ModelAlerts {
         {
             return;
         }
-        let detail = format!(
-            "- **请求时上游报告模型不可用：** `{}`",
-            markdown_code(model)
-        );
+        let detail = if provider == "kiro" && model.eq_ignore_ascii_case("auto") {
+            format!("- 上游报告 Kiro 自动选模入口 `{model}` 不可用。")
+        } else {
+            format!(
+                "- **请求时上游报告模型不可用：** `{}`",
+                markdown_code(model)
+            )
+        };
         if self.enqueue(
             &mut state,
             &key,
@@ -618,6 +643,94 @@ mod tests {
         matchers::{method, path},
         Mock, MockServer, ResponseTemplate,
     };
+
+    #[tokio::test]
+    async fn kiro_catalog_retains_joint_auto_and_claude_loss_even_after_a_request_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.models.disabled.push("claude-haiku-4.5".into());
+        config.webhook.push(
+            serde_json::from_value(json!({
+                "name":"ops", "kind":"custom", "url":"http://127.0.0.1:9/hook",
+                "events":["account-model-unavailable"]
+            }))
+            .unwrap(),
+        );
+        let alerts = ModelAlerts::new(
+            Arc::new(RwLock::new(Notifier::new(
+                config.webhook.clone(),
+                config.notify.clone(),
+                16,
+            ))),
+            ConfigHandle::new(config),
+            directory.path().join("model-alerts.json"),
+        );
+        let original = BTreeSet::from([
+            "auto".to_owned(),
+            "claude-opus-5".into(),
+            "claude-sonnet-5".into(),
+            "claude-haiku-4.5".into(),
+            "gpt-5.6-sol".into(),
+        ]);
+        let reduced = BTreeSet::from(["gpt-5.6-sol".to_owned()]);
+        for failed in [None, Some("auto"), Some("claude-opus-5")] {
+            alerts.catalog("kiro", "acc", "fixture", original.clone());
+            if let Some(id) = failed {
+                alerts.unavailable("kiro", "acc", id);
+            }
+            for _ in 0..2 {
+                alerts.catalog("kiro", "acc", "fixture", reduced.clone());
+            }
+            let state = alerts.lock();
+            assert_eq!(state.pending.len(), 1 + usize::from(failed.is_some()));
+            let delta = state
+                .pending
+                .values()
+                .find(|item| item.detail.contains("从上游目录消失"))
+                .unwrap();
+            assert_eq!(
+                delta.affected,
+                BTreeSet::from([
+                    "auto".into(),
+                    "claude-opus-5".into(),
+                    "claude-sonnet-5".into()
+                ])
+            );
+            let message = delta.event().message;
+            assert!(message.contains("5 → 1") && message.contains("Kiro 自动选模入口"));
+            for id in &delta.affected {
+                assert_eq!(message.matches(&format!("`{id}`")).count(), 1);
+            }
+            assert!(!message.contains("gpt-5.6-sol") && !message.contains("claude-haiku-4.5"));
+            drop(state);
+            alerts.forget("kiro", "acc");
+        }
+
+        // Neither model implies the other, even for the same Kiro account.
+        let mut without_auto = original.clone();
+        without_auto.remove("auto");
+        alerts.catalog("kiro", "acc", "fixture", original.clone());
+        alerts.catalog("kiro", "acc", "fixture", without_auto);
+        let event = alerts.lock().pending.values().next().unwrap().event();
+        assert!(event.title.contains("自动选模入口") && !event.message.contains("claude"));
+        alerts.catalog("kiro", "acc", "fixture", original);
+        assert!(alerts
+            .lock()
+            .pending
+            .values()
+            .next()
+            .unwrap()
+            .event()
+            .title
+            .contains("已恢复"));
+        alerts.forget("kiro", "acc");
+        let pair = BTreeSet::from(["auto".into(), "claude-opus-5".into()]);
+        alerts.catalog("kiro", "acc", "fixture", pair);
+        alerts.unavailable("kiro", "acc", "auto");
+        alerts.unavailable("kiro", "acc", "claude-opus-5");
+        alerts.catalog("kiro", "acc", "fixture", BTreeSet::new());
+        assert_eq!(alerts.lock().pending.len(), 2, "no new loss to announce");
+    }
 
     #[tokio::test]
     async fn restart_retries_only_unconfirmed_targets_and_checks_unsigned_feishu_codes() {
