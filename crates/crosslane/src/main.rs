@@ -1883,7 +1883,11 @@ async fn show_provider_models(
                 let default_model = config
                     .effective_providers()
                     .into_iter()
-                    .find(|provider| provider.id == model.provider_id.as_str())
+                    // The Kiro catalog lists concrete upstream IDs, including
+                    // auto. Only a matching rule can rewrite a listed ID.
+                    .find(|provider| {
+                        provider.id == model.provider_id.as_str() && provider.kind != "kiro"
+                    })
                     .map(|provider| provider.routing.default_model_id)
                     .unwrap_or_default();
                 crosslane_translate::model::map_model_with_groups(

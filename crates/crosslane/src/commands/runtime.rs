@@ -3725,7 +3725,9 @@ pub async fn show_models(client: &mut AdminClient, mapped: bool, json: bool) -> 
                     provider_id: "kiro",
                     ..Default::default()
                 },
-                &config.features.default_model_id,
+                // This model is already listed. A configured default is a
+                // fallback on absence, not a mapping for a live auto ID.
+                "",
                 config
                     .pool
                     .untagged

@@ -12,6 +12,35 @@ fn policy() -> Value {
     json!({"path":"", "raw":"", "effective_json":c})
 }
 
+#[tokio::test]
+async fn a_listed_auto_is_not_a_mapping_to_the_kiro_default() {
+    let mut config = Config::default();
+    config.features.default_model_id = "gpt-5.6-sol".into();
+    config.provider = config.effective_providers();
+    config.provider[0].routing.default_model_id = "gpt-5.6-sol".into();
+    let show = json!({"path":"","raw":"","effective_json":config});
+    for provider in ["kiro", "all"] {
+        let catalog = if provider == "kiro" {
+            json!([{"modelId":"auto","modelName":"Auto"}])
+        } else {
+            json!({"schema_version":2,"scope":{"provider":"all"},"complete":true,
+               "models":[{"provider_id":"kiro","id":"auto","display_name":"Auto"}]})
+        };
+        let (output, _) = run(
+            &["models", "list", "--provider", provider, "--mapped"],
+            vec![catalog, show.clone()],
+        )
+        .await;
+        assert_success(&output);
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if provider == "kiro" {
+            assert_eq!(result[0]["mapped"], "auto");
+        } else {
+            assert_eq!(result["models"][0]["mapped_model"], "auto");
+        }
+    }
+}
+
 fn reload_results(file: &Path) -> Vec<Value> {
     vec![
         config_path(file),
