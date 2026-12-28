@@ -26,6 +26,7 @@ pub enum WebhookEventKind {
     ServiceQuotaExhausted,
     TokenRefreshFailed,
     AccountModelUnavailable,
+    PoolScheduling,
     Test,
 }
 
@@ -37,6 +38,7 @@ impl WebhookEventKind {
             Self::ServiceQuotaExhausted => "service-quota-exhausted",
             Self::TokenRefreshFailed => "token-refresh-failed",
             Self::AccountModelUnavailable => "account-model-unavailable",
+            Self::PoolScheduling => "pool-scheduling",
             Self::Test => "test",
         }
     }
@@ -54,7 +56,7 @@ impl WebhookEventKind {
                 Self::TokenRefreshFailed => {
                     matches!(configured, "token-expired" | "account-banned")
                 }
-                Self::AccountModelUnavailable | Self::Test => false,
+                Self::AccountModelUnavailable | Self::PoolScheduling | Self::Test => false,
             }
     }
 }
@@ -121,6 +123,7 @@ struct Delivery {
     event: WebhookEvent,
     receipts: Vec<oneshot::Sender<bool>>,
     marks: Vec<SuppressionMark>,
+    recovery: Option<SuppressionMark>,
 }
 
 /// The caller retains a durable copy until the destination acknowledges it.
@@ -162,6 +165,7 @@ struct SuppressionMark {
 #[derive(Default)]
 struct IncidentState {
     active: Mutex<HashMap<String, i64>>,
+    resolving: Mutex<HashMap<String, i64>>,
     file: Option<PathBuf>,
 }
 
@@ -225,6 +229,7 @@ impl Notifier {
             queue_size,
             Arc::new(IncidentState {
                 active: Mutex::new(incidents),
+                resolving: Mutex::default(),
                 file: Some(incident_file),
             }),
             Arc::new(Mutex::new(VecDeque::new())),
@@ -312,6 +317,7 @@ impl Notifier {
                     event,
                     receipts: vec![receipt],
                     marks: Vec::new(),
+                    recovery: None,
                 })
                 .is_ok()
             {
@@ -367,6 +373,7 @@ impl Notifier {
                 target: target.clone(),
                 event: event.clone(),
                 receipts: Vec::new(),
+                recovery: None,
                 marks,
             }) {
                 Ok(()) => queued += 1,
@@ -386,6 +393,21 @@ impl Notifier {
             target_incident_identity(target),
             event.kind.as_str()
         );
+        if event.kind == WebhookEventKind::PoolScheduling {
+            // One scheduler owns the checkpoint directory. Do not take a
+            // filesystem lock on every healthy debounce tick of the same alarm.
+            let old = lock(&self.incidents.resolving).remove(&key);
+            if let Some(timestamp) = old {
+                // Recurrence during recovery. Re-arm this destination with a
+                // separate generation immune to late webhook acknowledgments.
+                self.incidents.rollback(&[SuppressionMark {
+                    key: key.clone(),
+                    timestamp,
+                }]);
+            } else if lock(&self.incidents.active).contains_key(&key) {
+                return None;
+            }
+        }
         // The persisted value also identifies this specific delivery.
         // A recovery and recurrence can occur in the same millisecond.
         static LAST_MARK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
@@ -463,6 +485,63 @@ impl Notifier {
         lock(&self.incidents.active)
             .keys()
             .any(|key| key.ends_with(&suffix))
+    }
+
+    /// Scheduling incidents are scoped by model or service, not by a mailbox.
+    pub fn scheduling_incidents(&self) -> std::collections::BTreeSet<String> {
+        let separator = format!(":{}:", WebhookEventKind::PoolScheduling.as_str());
+        lock(&self.incidents.active)
+            .keys()
+            .filter_map(|k| k.split_once(&separator).map(|(_, id)| id.to_owned()))
+            .collect()
+    }
+
+    /// Keep the original incident active until the matching destination
+    /// acknowledges its recovery. Queue pressure and delivery failure are
+    /// retried at the next poll without duplicating successful destinations.
+    pub fn resolve_schedule_event(&self, id: &str, event: WebhookEvent) -> bool {
+        if event.kind != WebhookEventKind::PoolScheduling {
+            return false;
+        }
+        let mut complete = true;
+        let suffix = format!(":{}:{id}", event.kind.as_str());
+        for target in self.subscribers(event.kind) {
+            let key = format!("{}{suffix}", target_incident_identity(target));
+            let Some(timestamp) = lock(&self.incidents.active).get(&key).copied() else {
+                continue;
+            };
+            complete = false;
+            let mut pending = lock(&self.incidents.resolving);
+            if pending.get(&key) == Some(&timestamp) {
+                continue;
+            }
+            let Some(sender) = self.senders.get(&target.name) else {
+                continue;
+            };
+            if sender
+                .try_send(Delivery {
+                    target: target.clone(),
+                    event: event.clone(),
+                    receipts: vec![],
+                    marks: vec![],
+                    recovery: Some(SuppressionMark {
+                        key: key.clone(),
+                        timestamp,
+                    }),
+                })
+                .is_ok()
+            {
+                pending.insert(key, timestamp);
+            }
+        }
+        if complete && self.incident_active(event.kind, Some(id)) {
+            self.resolve_incident(event.kind, Some(id));
+        }
+        complete
+    }
+
+    pub fn listens_for(&self, kind: WebhookEventKind) -> bool {
+        self.subscribers(kind).next().is_some()
     }
 
     pub fn logs(&self, tail: usize) -> Vec<DeliveryLog> {
@@ -677,7 +756,24 @@ async fn worker(
             break;
         };
         let delivery = collect_account_event_batch(&mut receiver, &mut pending, delivery).await;
-        let success = deliver(&client, &history, &delivery, &incidents).await;
+        let deliverable = delivery
+            .recovery
+            .as_ref()
+            .is_none_or(|r| lock(&incidents.active).get(&r.key) == Some(&r.timestamp));
+        let success = deliverable && deliver(&client, &history, &delivery, &incidents).await;
+        if let Some(mark) = delivery.recovery {
+            let state = Arc::clone(&incidents);
+            let _ = tokio::task::spawn_blocking(move || {
+                if success {
+                    state.rollback(std::slice::from_ref(&mark));
+                }
+                let mut pending = lock(&state.resolving);
+                if pending.get(&mark.key) == Some(&mark.timestamp) {
+                    pending.remove(&mark.key);
+                }
+            })
+            .await;
+        }
         for receipt in delivery.receipts {
             let _ = receipt.send(success);
         }
@@ -689,7 +785,7 @@ async fn collect_account_event_batch(
     pending: &mut VecDeque<Delivery>,
     first: Delivery,
 ) -> Delivery {
-    if first.event.account_id.is_none() {
+    if first.event.account_id.is_none() || first.event.kind == WebhookEventKind::PoolScheduling {
         return first;
     }
     let kind = first.event.kind;
@@ -1120,6 +1216,7 @@ mod tests {
                 event,
                 receipts: Vec::new(),
                 marks: Vec::new(),
+                recovery: None,
             }
         };
 
@@ -1150,6 +1247,7 @@ mod tests {
                 event,
                 receipts: Vec::new(),
                 marks: Vec::new(),
+                recovery: None,
             }
         };
         let (sender, mut receiver) = mpsc::channel(4);
@@ -1167,6 +1265,7 @@ mod tests {
                 event: exhausted,
                 receipts: Vec::new(),
                 marks: Vec::new(),
+                recovery: None,
             })
             .await
             .expect("different event kind");
