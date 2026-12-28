@@ -246,6 +246,16 @@ fn validate_scope(cli: &Cli, require_provider: bool) -> Result<(), String> {
     else {
         return Ok(());
     };
+    if matches!(
+        &cli.command,
+        Some(Command::Pool {
+            command: Some(_),
+            ..
+        })
+    ) && provider != "all"
+    {
+        return Err(format!("调度命令仅适用于 Kiro，不能选择提供源 {provider}"));
+    }
     let kiro_only = matches!(
         &cli.command,
         Some(Command::Diagnose { .. })

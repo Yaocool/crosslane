@@ -15,13 +15,14 @@ use rand::RngCore;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::Write as IoWrite;
 use std::path::{Path, PathBuf};
 use toml_edit::DocumentMut;
 
 use crate::client::AdminClient;
 use crate::output::{format_timestamp, print_json, print_json_line, render_table};
 use crate::ModelMapCommand;
+
+pub(crate) mod scheduling;
 
 #[derive(Debug, Subcommand)]
 pub enum ServiceCommand {
@@ -389,6 +390,8 @@ pub enum AlertEvent {
     TokenRefreshFailed,
     /// Kiro/Copilot 账号的模型从目录消失或上游明确返回模型不可用。
     AccountModelUnavailable,
+    /// Kiro 账号轮换和条件分流的状态变化。
+    PoolScheduling,
 }
 
 impl AlertEvent {
@@ -399,6 +402,7 @@ impl AlertEvent {
             Self::ServiceQuotaExhausted => "service-quota-exhausted",
             Self::TokenRefreshFailed => "token-refresh-failed",
             Self::AccountModelUnavailable => "account-model-unavailable",
+            Self::PoolScheduling => "pool-scheduling",
         }
     }
 }
@@ -693,6 +697,8 @@ struct PoolOutput {
     accounts: Vec<PoolAccountOutput>,
     #[serde(default)]
     scoring: Option<PoolScoringOutput>,
+    #[serde(default)]
+    schedule: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -726,11 +732,21 @@ pub async fn show_pool(
     client: &mut AdminClient,
     provider: &str,
     model: &str,
+    (service, api_key): (Option<&str>, Option<&str>),
     explain: bool,
     json: bool,
     watch: bool,
 ) -> Result<()> {
+    let scoped = service.is_some() || api_key.is_some();
+    let provider = if provider == "all" && (explain || scoped) {
+        "kiro"
+    } else {
+        provider
+    };
     if provider != "kiro" {
+        if scoped {
+            anyhow::bail!("--service 和 --api-key 仅适用于 Kiro 账号池");
+        }
         let value: serde_json::Value = client
             .call(
                 method::V2_ACCOUNT_LIST,
@@ -831,14 +847,23 @@ pub async fn show_pool(
         model
     };
     let value: serde_json::Value = client
-        .call(method::POOL, serde_json::json!({"model":model}))
+        .call(
+            method::POOL,
+            serde_json::json!({"model":model, "service_id":service, "api_key_id":api_key}),
+        )
         .await?;
+    if scoped && !value["api_key_id"].is_string() {
+        anyhow::bail!("当前 daemon 不支持按服务或 Key 范围预览，请升级 crosslaned");
+    }
     if json {
         return if watch {
             print_json_line(&value)
         } else {
             print_json(&value)
         };
+    }
+    if explain && value["preview"].is_object() {
+        print!("{}", scheduling::render_route_scope(&value));
     }
     let output =
         serde_json::from_value::<PoolOutput>(value).context("daemon 返回的账号池评分无效")?;
@@ -847,10 +872,13 @@ pub async fn show_pool(
 }
 
 fn render_pool_output(pool: &PoolOutput, explain: bool) -> String {
+    // A full account can still serve the route later. Keep that distinction
+    // in the JSON API while showing only immediately usable choices here.
+    let ready = |account: &PoolAccountOutput| account.eligible && account.reason != "at_capacity";
     let eligible = pool
         .accounts
         .iter()
-        .filter(|account| account.eligible)
+        .filter(|account| ready(account))
         .count();
     let unavailable = pool.accounts.len().saturating_sub(eligible);
     let mut output = format!(
@@ -860,9 +888,12 @@ fn render_pool_output(pool: &PoolOutput, explain: bool) -> String {
         eligible,
         pool.accounts.len()
     );
+    if let Some(schedule) = &pool.schedule {
+        output.push_str(&scheduling::render_summary(schedule));
+    }
 
     let mut unavailable_by_reason = BTreeMap::<&str, usize>::new();
-    for account in pool.accounts.iter().filter(|account| !account.eligible) {
+    for account in pool.accounts.iter().filter(|account| !ready(account)) {
         *unavailable_by_reason
             .entry(account.reason.as_str())
             .or_default() += 1;
@@ -891,7 +922,7 @@ fn render_pool_output(pool: &PoolOutput, explain: bool) -> String {
             .enumerate()
             .map(|(index, account)| {
                 let mut row = vec![
-                    if account.eligible {
+                    if ready(account) {
                         (index + 1).to_string()
                     } else {
                         "-".into()
@@ -902,7 +933,7 @@ fn render_pool_output(pool: &PoolOutput, explain: bool) -> String {
                     row.push(short_pool_name(&account.account_name));
                 }
                 row.extend([
-                    if account.eligible {
+                    if ready(account) {
                         "可调度".into()
                     } else {
                         pool_reason_label(&account.reason).into()
@@ -925,7 +956,7 @@ fn render_pool_output(pool: &PoolOutput, explain: bool) -> String {
         let rows = pool
             .accounts
             .iter()
-            .filter(|account| account.eligible)
+            .filter(|account| ready(account))
             .enumerate()
             .map(|(index, account)| {
                 let mut row = vec![(index + 1).to_string(), account.account_id.clone()];
@@ -950,6 +981,15 @@ fn render_pool_output(pool: &PoolOutput, explain: bool) -> String {
             output.push_str(&format!(
                 "提示：已折叠 {unavailable} 个不可调度账号；使用 --explain 查看详情。\n"
             ));
+        }
+    }
+    if let Some(schedule) = &pool.schedule {
+        if explain {
+            output.push_str(&scheduling::render_accounts(schedule));
+        }
+        if schedule["mode"] != "observe" {
+            output.push_str("调度范围内的账号按实际授权、轮换和负载选取。旧评分只作参考。\n");
+            return output;
         }
     }
     output.push_str(&render_pool_score_help(pool.scoring.as_ref(), explain));
@@ -1016,7 +1056,7 @@ fn format_pool_factor(factor: f64, eligible: bool) -> String {
     }
 }
 
-fn pool_reason_label(reason: &str) -> &'static str {
+fn pool_reason_label(reason: &str) -> &str {
     match reason {
         "disabled" => "已停用",
         "exhausted" => "额度耗尽",
@@ -1025,8 +1065,27 @@ fn pool_reason_label(reason: &str) -> &'static str {
         "banned" => "已封禁",
         "refreshing" => "刷新中",
         "model_unavailable" => "模型不支持",
+        "model_disabled" => "模型已禁用",
+        "at_capacity" => "当前满载",
+        "resting" => "轮休中",
+        "draining" => "排空中",
+        "standby" => "待命",
+        "shift_expired" => "当班已到期",
+        "awaiting_verification" => "等待恢复验证",
+        "paused" => "暂不可用",
+        "removed" | "not_in_rotation" => "未参与轮换",
+        "excluded" | "not_authorized" => "不在授权范围",
+        "model_unauthorized" | "model_access_denied" => "无模型权限",
+        "account_group_mismatch" => "能力组不匹配",
+        "tagged" => "已有标签",
+        "prior_rotation" => "原轮休约束",
+        "route_locked" => "路由已锁定",
+        "duplicate_identity" => "重复身份",
+        "catalog_unverified" => "目录待核验",
+        "updating" => "更新中",
+        "schedule_state_unavailable" => "调度状态不可用",
         "available" | "" => "不可调度",
-        _ => "其他",
+        _ => reason,
     }
 }
 
@@ -2227,7 +2286,7 @@ async fn mutate_config_with(
     let config: crosslane_core::config::Config =
         toml::from_str(&output).context("修改后的配置无法解析")?;
     config.validate().context("修改后的配置校验失败")?;
-    ensure_mapping_exclusions_supported(client, &config).await?;
+    scheduling::ensure_supported(client, &config, &output).await?;
     crosslane_store::atomic::write_bytes_atomically(&path, output.as_bytes(), Some(0o600)).await?;
     reload_edited_config(client, &path, raw.as_bytes(), force).await?;
     Ok(())
@@ -2426,7 +2485,7 @@ const CONFIG_MODULES: &[ConfigModule] = &[
         key: "pool",
         category: "来源参数",
         scope: "kiro",
-        description: "Kiro 账号池并发、排队、额度保护与选号",
+        description: "Kiro 账号池并发、排队、额度保护、轮换与分流",
         preferred_command: "-",
         aliases: &[],
         is_array: false,
@@ -2785,6 +2844,37 @@ fn render_config_module_editor(
         }
         body = document.to_string();
     }
+    if module.key == "pool"
+        && !body.contains("[pool.untagged")
+        && !body.contains("[pool.scheduling")
+        && {
+            let doc = body.parse::<DocumentMut>()?;
+            doc["pool"].get("untagged").is_none() && doc["pool"].get("scheduling").is_none()
+        }
+    {
+        body.push_str(
+            "\n# 可选 Kiro 调度。可选下列简写或完整配置，二者只保留一组。\n\
+             # [pool.scheduling]\n\
+             # mode = \"observe\"\n\
+             # scope = \"untagged\"  # all 或 selected，选择 selected 时同时填写 tags\n\
+             # pool_size = 0\n\
+             # active_minutes = 60\n\
+             # rest_minutes = 30\n\
+             # target_concurrency = 2\n\
+             # max_concurrency = 3\n\
+             # 完整配置兼容旧版格式。\n\
+             # [pool.untagged]\n\
+             # strategy = \"rotating\"\n\
+             # mode = \"observe\"\n\
+             # [pool.untagged.rotation]\n\
+             # active_minutes = 180\n\
+             # rest_minutes = 150\n\
+             # [pool.untagged.claude]\n\
+             # size_mode = \"auto\"\n\
+             # baseline_concurrency = 50\n\
+             # target_concurrency = 2\n",
+        );
+    }
     let scope = if editor_keys.len() > 1 {
         "# 可同时编辑 admin 和 status_http；其他顶层模块不允许修改。\n\
          # 开启 admin.rest.enabled 前，须开启 status_http.enabled 并先用 admin token create 创建令牌。\n\
@@ -2885,7 +2975,12 @@ pub async fn reload_config(client: &mut AdminClient, force: bool) -> Result<Conf
         .await
         .with_context(|| format!("锁定配置文件 {} 失败", path.display()))?;
     let configured = crosslane_store::config_loader::load_config(&path).await?;
-    ensure_mapping_exclusions_supported(client, &configured).await?;
+    scheduling::ensure_supported(
+        client,
+        &configured,
+        &tokio::fs::read_to_string(&path).await?,
+    )
+    .await?;
     reload_forced_while_locked(client, force).await
 }
 
@@ -2913,14 +3008,22 @@ pub async fn validate_config(file: Option<&str>, json: bool) -> Result<()> {
     let path = file
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| Paths::from_env().config_file);
-    validate_config_path(&path, file.is_some()).await?;
+    let configured = validate_config_path(&path, file.is_some()).await?;
+    let preview = scheduling::preview_config(&configured);
     if json {
-        print_json(&serde_json::json!({
+        let mut result = serde_json::json!({
             "valid": true,
             "config_file": path
-        }))
+        });
+        if let Some(preview) = preview {
+            result["schedule"] = preview;
+        }
+        print_json(&result)
     } else {
         println!("配置有效：{}", path.display());
+        if let Some(preview) = preview {
+            print!("{}", scheduling::render_preview_config(&preview));
+        }
         Ok(())
     }
 }
@@ -2969,22 +3072,18 @@ async fn edit_full_config(client: &mut AdminClient, json: bool, force: bool) -> 
     let original = tokio::fs::read(&path)
         .await
         .with_context(|| format!("读取 {} 失败", path.display()))?;
-    if let Err(error) = run_editor(&path, json).await {
-        crosslane_store::atomic::write_bytes_atomically(&path, &original, Some(0o600))
-            .await
-            .with_context(|| format!("编辑器失败且原配置回滚失败：{error}"))?;
-        return Err(error.context("编辑器失败，磁盘文件已回滚"));
+    let edited = edit_config_copy(&original, json).await?;
+    let config: crosslane_core::config::Config =
+        toml::from_str(&edited).context("修改后的配置无法解析，未写入磁盘")?;
+    config
+        .validate()
+        .context("修改后的配置校验失败，未写入磁盘")?;
+    scheduling::ensure_supported(client, &config, &edited).await?;
+    let changed = edited.as_bytes() != original;
+    if changed {
+        crosslane_store::atomic::write_bytes_atomically(&path, edited.as_bytes(), Some(0o600))
+            .await?;
     }
-    let validation = async {
-        let config = validate_config_path(&path, true).await?;
-        ensure_mapping_exclusions_supported(client, &config).await
-    }
-    .await;
-    if let Err(error) = validation {
-        crosslane_store::atomic::write_bytes_atomically(&path, &original, Some(0o600)).await?;
-        return Err(error.context("配置无效，磁盘文件已回滚"));
-    }
-    let changed = tokio::fs::read(&path).await? != original;
     let result = reload_edited_config(client, &path, &original, force).await?;
     if json {
         print_json(&serde_json::json!({
@@ -3018,19 +3117,7 @@ async fn edit_config_module(
         .with_context(|| format!("读取 {} 失败", path.display()))?;
     let editor_content =
         render_config_module_editor(&original, module, daemon_default_admin_socket(&paths))?;
-    let mut temporary = tempfile::Builder::new()
-        .prefix(&format!("crosslane-config-{}-", module.name))
-        .suffix(".toml")
-        .tempfile()
-        .context("创建配置模块临时文件失败")?;
-    temporary
-        .write_all(editor_content.as_bytes())
-        .context("写入配置模块临时文件失败")?;
-    temporary.flush().context("刷新配置模块临时文件失败")?;
-    run_editor(temporary.path(), json).await?;
-    let edited = tokio::fs::read_to_string(temporary.path())
-        .await
-        .context("读取编辑后的配置模块失败")?;
+    let edited = edit_config_copy(editor_content.as_bytes(), json).await?;
     // The editor adds discoverable defaults to legacy files. Closing it without
     // changing a setting must not materialize those defaults on disk.
     let original_editor: toml::Value = editor_content.parse().context("配置模块模板 TOML 无效")?;
@@ -3057,7 +3144,7 @@ async fn edit_config_module(
         return Ok(());
     }
 
-    ensure_mapping_exclusions_supported(client, &toml::from_str(&output)?).await?;
+    scheduling::check_document(client, &output).await?;
     crosslane_store::atomic::write_bytes_atomically(&path, output.as_bytes(), Some(0o600)).await?;
     let result = reload_edited_config(client, &path, original.as_bytes(), force).await?;
     if json {
@@ -3117,6 +3204,25 @@ async fn unchanged_config_restart_required(
         }
     }
     Ok(fields.into_iter().map(String::from).collect())
+}
+
+/// Keep editor saves and backup files private and away from the live config
+/// watcher until the entire document and daemon capability are checked.
+async fn edit_config_copy(content: &[u8], json: bool) -> Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::Builder::new()
+        .prefix("crosslane-config-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .context("创建配置编辑目录失败")?;
+    let path = dir.path().join("config.toml");
+    crosslane_store::atomic::write_bytes_atomically(&path, content, Some(0o600)).await?;
+    run_editor(&path, json)
+        .await
+        .context("编辑器失败，已回滚临时修改，原配置未变")?;
+    tokio::fs::read_to_string(&path)
+        .await
+        .context("读取编辑后的配置失败")
 }
 
 async fn run_editor(path: &Path, json: bool) -> Result<()> {
@@ -3263,7 +3369,7 @@ pub async fn reset_config(
         )?,
     };
 
-    ensure_mapping_exclusions_supported(client, &toml::from_str(&reset)?).await?;
+    scheduling::check_document(client, &reset).await?;
     let backup_file = write_config_backup(&path, &original).await?;
     crosslane_store::atomic::write_bytes_atomically(&path, reset.as_bytes(), Some(0o600)).await?;
     let result: ConfigReloadResult = match reload_config_while_locked(client).await {
@@ -3634,22 +3740,36 @@ pub async fn show_models(client: &mut AdminClient, mapped: bool, json: bool) -> 
     let routes = models
         .iter()
         .map(|model| {
-            let route = crosslane_translate::model::map_model(
+            let route = crosslane_translate::model::map_model_with_groups(
                 &model.model_id,
                 &config.model_mapping,
-                None,
-                None,
+                crosslane_translate::model::ModelMappingContext {
+                    provider_id: "kiro",
+                    ..Default::default()
+                },
                 &config.features.default_model_id,
+                config
+                    .pool
+                    .untagged
+                    .as_ref()
+                    .is_some_and(|policy| policy.executing()),
             );
-            let token_limits =
+            let grouped = route
+                .rule_index
+                .is_some_and(|i| config.model_mapping[i].target_account_group.is_some());
+            let resolved = if grouped {
+                crosslane_translate::model::resolve_model_alias(&route.mapped, &available_models)
+            } else {
                 crosslane_translate::model::resolve_dynamic_model(&route.mapped, &available_models)
-                    .and_then(|resolved| {
-                        models
-                            .iter()
-                            .find(|candidate| candidate.model_id.eq_ignore_ascii_case(&resolved))
-                    })
-                    .map(model_token_limits)
-                    .unwrap_or_default();
+            };
+            let token_limits = resolved
+                .and_then(|resolved| {
+                    models
+                        .iter()
+                        .find(|candidate| candidate.model_id.eq_ignore_ascii_case(&resolved))
+                })
+                .map(model_token_limits)
+                .unwrap_or_default();
             ModelListRoute {
                 disabled: config.models.is_disabled(&model.model_id)
                     || config.models.is_disabled(&route.mapped),
@@ -3798,18 +3918,25 @@ fn format_scaled_token_count(tokens: u32, scale: u32, suffix: &str) -> String {
 pub async fn show_model_resolution(
     client: &mut AdminClient,
     model: &str,
-    api_key: Option<&str>,
+    (service, api_key): (Option<&str>, Option<&str>),
     json: bool,
 ) -> Result<()> {
-    let result: ModelResolutionResult = client
+    let value: serde_json::Value = client
         .call(
             method::MODEL_RESOLVE,
-            serde_json::json!({"model":model,"api_key":api_key}),
+            serde_json::json!({"model":model,"service_id":service,"api_key":api_key}),
         )
         .await?;
-    if json {
-        return print_json(&result);
+    if service.is_some() && !value["service_id"].is_string() {
+        anyhow::bail!("当前 daemon 不支持按服务范围预览，请升级 crosslaned");
     }
+    if json {
+        return print_json(&value);
+    }
+    if value["preview"].is_object() {
+        print!("{}", scheduling::render_route_scope(&value));
+    }
+    let result: ModelResolutionResult = serde_json::from_value(value)?;
 
     println!("输入模型  {}", result.input_model);
     println!("显式映射  {}", result.mapped_model);
@@ -3833,7 +3960,11 @@ pub async fn show_model_resolution(
         .iter()
         .map(|account| {
             vec![
-                format!("{} ({})", account.account_name, account.account_id),
+                if account.account_name.is_empty() {
+                    account.account_id.clone()
+                } else {
+                    format!("{} ({})", account.account_name, account.account_id)
+                },
                 account.health.clone(),
                 account.mapped_model.clone(),
                 account
@@ -3993,7 +4124,7 @@ pub async fn run_model_map(
                         .map(|schedule| schedule.mode.as_str())
                         .unwrap_or("全天");
                     println!(
-                        "[{:>3}] {:<24} {:<11} {} -> {}  provider={} service={}{}  {}  {}{}",
+                        "[{:>3}] {:<24} {:<11} {} -> {}  provider={} service={}{}{}  {}  {}{}",
                         rule.priority,
                         rule.name,
                         rule.kind,
@@ -4017,6 +4148,9 @@ pub async fn run_model_map(
                                 service_names(&rule.excluded_service_ids).join(",")
                             )
                         },
+                        rule.target_account_group
+                            .map(|group| format!(" group={}", group.as_str()))
+                            .unwrap_or_default(),
                         credits,
                         schedule,
                         if rule.enabled { "" } else { " [已停用]" }
@@ -4030,6 +4164,7 @@ pub async fn run_model_map(
             kind,
             source_models,
             target_models,
+            target_account_group,
             priority,
             weights,
             below_credits_percent,
@@ -4053,6 +4188,11 @@ pub async fn run_model_map(
                 table.insert("type".into(), toml::Value::String(kind.clone()));
                 table.insert("source_models".into(), string_array_value(&source_models));
                 table.insert("target_models".into(), string_array_value(&target_models));
+                insert_optional_string(
+                    &mut table,
+                    "target_account_group",
+                    target_account_group.as_deref(),
+                );
                 table.insert("priority".into(), toml::Value::Integer(i64::from(priority)));
                 if !weights.is_empty() {
                     table.insert("weights".into(), integer_array_value(&weights));
@@ -4098,6 +4238,8 @@ pub async fn run_model_map(
             kind,
             source_models,
             target_models,
+            target_account_group,
+            clear_target_account_group,
             priority,
             weights,
             clear_weights,
@@ -4118,6 +4260,8 @@ pub async fn run_model_map(
                 && kind.is_none()
                 && source_models.is_empty()
                 && target_models.is_empty()
+                && target_account_group.is_none()
+                && !clear_target_account_group
                 && priority.is_none()
                 && weights.is_empty()
                 && !clear_weights
@@ -4144,6 +4288,12 @@ pub async fn run_model_map(
                 let table = find_named_table_mut(array, &name, "model mapping")?;
                 replace_optional_string(table, "name", rename.as_deref());
                 replace_optional_string(table, "type", kind.as_deref());
+                replace_or_clear_optional_string(
+                    table,
+                    "target_account_group",
+                    target_account_group.as_deref(),
+                    clear_target_account_group,
+                );
                 if !source_models.is_empty() {
                     table.insert("source_models".into(), string_array_value(&source_models));
                 }
@@ -4244,28 +4394,25 @@ pub async fn run_model_map(
             service,
         } => {
             let config = effective_config(client).await?;
-            let service = service
-                .as_deref()
-                .map(|selector| mapping_service(&config, selector))
-                .transpose()?;
-            if let Some(service) = service {
-                if !service.enabled
-                    || !config
-                        .allowed_providers_for_service(service)
-                        .contains(&provider.as_str())
-                {
-                    anyhow::bail!("代理服务已停用或不允许该提供源");
-                }
-            }
-            let route = crosslane_translate::model::map_model_for_provider(
-                &model,
-                &config.model_mapping,
-                crosslane_translate::model::ModelMappingContext {
-                    provider_id: &provider,
-                    service_id: service.map(|s| s.id.as_str()),
-                    api_key_id: api_key.as_deref(),
-                    remaining_percent: remaining_credits_percent,
-                },
+            let context = scheduling::inspection_context(
+                &config,
+                &provider,
+                service.as_deref(),
+                api_key.as_deref(),
+                remaining_credits_percent,
+            )?;
+            let service_name = context.service_id.and_then(|id| {
+                config
+                    .proxy_service
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| &s.name)
+            });
+            let local = scheduling::local_model(&config, &provider, &model)?;
+            let mut route = scheduling::inspection_route(
+                &config,
+                local,
+                context,
                 config
                     .effective_providers()
                     .iter()
@@ -4273,21 +4420,90 @@ pub async fn run_model_map(
                     .map(|item| item.routing.default_model_id.as_str())
                     .filter(|model| !model.is_empty())
                     .unwrap_or(&config.features.default_model_id),
+                true,
+            );
+            let failover = if provider == "kiro" && route.rule_index.is_none() {
+                scheduling::conditional(&config, &model, context.service_id, context.api_key_id)
+                    .map(|(rule, canonical)| {
+                        route.mapped = canonical;
+                        route.original.clone_from(&model);
+                        rule
+                    })
+            } else {
+                None
+            };
+            let rule = route.rule_index.map(|i| &config.model_mapping[i]);
+            let group = rule.and_then(|r| r.target_account_group);
+            let active = config
+                .pool
+                .untagged
+                .as_ref()
+                .is_some_and(|cfg| cfg.executing());
+            let providers = config.effective_providers();
+            let (destination, mapped) =
+                crate::mapped_provider_target(&providers, &provider, &route.mapped);
+            let ordinary = active
+                && provider == "kiro"
+                && destination == "kiro"
+                && remaining_credits_percent.is_none();
+            let preview =
+                scheduling::preview_route(client, &route, context, rule, failover, ordinary)
+                    .await?;
+            let result = preview.as_ref().map_or_else(
+                || {
+                    (!config.is_model_disabled(local)
+                        && scheduling::authorized(&config, context, destination, mapped))
+                    .then_some(route.mapped.as_str())
+                },
+                |p| {
+                    p["model"]
+                        .as_str()
+                        .filter(|v| !v.is_empty() && scheduling::ready(p))
+                },
             );
             if json {
-                print_json(&serde_json::json!({
-                    "provider":provider,"service":service.map(|s| &s.id),
-                    "service_name":service.map(|s| &s.name),
-                    "input":route.original,"matched_rule":route.rule,"result":route.mapped
-                }))
+                let mut output = serde_json::json!({
+                    "provider":provider,"service":context.service_id,"service_name":service_name,
+                    "api_key_id":context.api_key_id,
+                    "input":model,"matched_rule":route.rule,"result":result
+                });
+                if let Some(preview) = preview {
+                    output["target_account_group"] = preview
+                        .get("group")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!(group));
+                    output["simulated"] = (!active).into();
+                    output["failover"] = serde_json::json!(failover.map(|rule| &rule.name));
+                    output["mode"] =
+                        serde_json::json!(config.pool.untagged.as_ref().map(|p| p.mode));
+                    output["preview"] = preview;
+                }
+                print_json(&output)
             } else {
                 println!("提供源    {provider}");
-                if let Some(service) = service {
-                    println!("代理服务  {} ({})", service.name, service.id);
+                if let (Some(id), Some(name)) = (context.service_id, service_name) {
+                    println!("代理服务  {name} ({id})");
                 }
-                println!("输入      {}", route.original);
+                println!("输入      {model}");
                 println!("命中      {}", route.rule.as_deref().unwrap_or("(无规则)"));
-                println!("结果      {}", route.mapped);
+                println!("结果      {}", result.unwrap_or("无可用目标"));
+                if let Some(group) = group {
+                    println!("目标组    {}", group.as_str());
+                }
+                if let Some(f) = failover {
+                    println!("条件规则  {}", f.name);
+                }
+                if let Some(preview) = preview {
+                    if config
+                        .pool
+                        .untagged
+                        .as_ref()
+                        .is_some_and(|cfg| !cfg.executing())
+                    {
+                        println!("调度模式  观察（不改变实际派单）");
+                    }
+                    print!("{}", scheduling::render_preview_route(&preview));
+                }
                 Ok(())
             }
         }

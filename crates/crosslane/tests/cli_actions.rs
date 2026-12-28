@@ -1552,6 +1552,17 @@ async fn run_in_workspace_scoped(
     json_output: bool,
     provider: Option<&str>,
 ) -> (std::process::Output, Vec<Request>) {
+    run_configured_cli(workspace, args, results, json_output, provider, None).await
+}
+
+async fn run_configured_cli(
+    workspace: &Path,
+    args: &[&str],
+    results: Vec<Value>,
+    json_output: bool,
+    provider: Option<&str>,
+    editor: Option<&str>,
+) -> (std::process::Output, Vec<Request>) {
     let socket = workspace.join("admin.sock");
     let listener = UnixListener::bind(&socket).expect("bind mock admin socket");
     let server = tokio::spawn(async move {
@@ -1595,6 +1606,9 @@ async fn run_in_workspace_scoped(
         .env_remove("CROSSLANE_PROVIDER");
     if let Some(provider) = provider {
         command.env("CROSSLANE_PROVIDER", provider);
+    }
+    if let Some(editor) = editor {
+        command.env("VISUAL", editor);
     }
     let output = tokio::time::timeout(Duration::from_secs(5), command.output())
         .await
@@ -2585,9 +2599,9 @@ async fn account_list_counts_filtered_accounts_by_instance_plan_and_auth() {
         "provider_kinds":{"kiro":"kiro","team-a":"copilot","team-b":"copilot","unused":"copilot"},
         "accounts":[
             {"provider_id":"kiro","provider_kind":"kiro","id":"a","display_name":"a","enabled":true,"health":"available","auth_state":"ready",
-                "details":{"subscription":"Power","auth_method":"idc"}},
+                "details":{"subscription":"Power","auth_method":"idc","claude_status":"claude"}},
             {"provider_id":"kiro","provider_kind":"kiro","id":"b","display_name":"b","enabled":true,"health":"available","auth_state":"ready",
-                "details":{"subscription":"Free","auth_method":"social"}},
+                "details":{"subscription":"Free","auth_method":"social","claude_status":"pending"}},
             {"provider_id":"kiro","provider_kind":"kiro","id":"c","display_name":"c","enabled":true,"health":"available","auth_state":"ready",
                 "details":{"auth_method":"api_key"}},
             {"provider_id":"team-a","provider_kind":"copilot","id":"d","display_name":"d","enabled":true,"health":"available","auth_state":"ready",
@@ -2617,6 +2631,11 @@ async fn account_list_counts_filtered_accounts_by_instance_plan_and_auth() {
         counts["kiro"]["by_auth_method"],
         json!({"idc":1,"social":1,"api_key":1})
     );
+    assert_eq!(
+        counts["kiro"]["by_claude_status"],
+        json!({"claude":1,"pending":1,"unknown":1})
+    );
+    assert!(counts["team-a"].get("by_claude_status").is_none());
     assert_eq!(counts["team-a"]["by_plan"], json!({"business":1}));
     assert_eq!(counts["team-b"]["by_plan"], json!({"pro":1}));
     let (output, _) = run_human(&args, vec![listing]).await;
@@ -2624,6 +2643,7 @@ async fn account_list_counts_filtered_accounts_by_instance_plan_and_auth() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(
         text.contains("账号统计（共 5 个）")
+            && text.contains("Claude  有 1、待确认 1、未知 1")
             && text.contains("Power 1")
             && text.contains("api_key 1"),
         "{text}"
@@ -2725,3 +2745,6 @@ async fn model_list_accounts_groups_exact_sets_and_distinguishes_unknown_from_em
         "{text}"
     );
 }
+
+#[path = "cli_actions/scheduling.rs"]
+mod scheduling;

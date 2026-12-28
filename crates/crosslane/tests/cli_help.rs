@@ -539,6 +539,9 @@ fn provider_guidance_and_config_catalog_show_actual_scopes_offline() {
             && event["provider_scope"] == "kiro,copilot"));
     assert!(alerts
         .iter()
+        .any(|event| event["event"] == "pool-scheduling" && event["provider_scope"] == "kiro"));
+    assert!(alerts
+        .iter()
         .filter(|event| event["event"] != "account-model-unavailable")
         .all(|event| event["provider_scope"] == "kiro"));
 }

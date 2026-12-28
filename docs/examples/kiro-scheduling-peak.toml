@@ -1,0 +1,31 @@
+# 同一型号至少 112 个 Claude 身份，预热到可承接 100 路同时在途。
+# 100 表示预热名额。持续流量还需按在途、延迟和拒绝率留出余量。
+# 合并到已有配置，先在观察模式核实目录、覆盖和调度范围。
+[models]
+dynamic_discovery = true
+
+[pool.untagged]
+strategy = "rotating"
+mode = "observe"
+
+[pool.untagged.rotation]
+active_minutes = 60
+rest_minutes = 30
+handoff = "staggered"
+batch_interval_minutes = 10
+prepare_minutes = 5
+near_handoff_minutes = 5
+drain_budget_minutes = 15
+reserve_ratio = 0.10
+
+[pool.untagged.claude]
+size_mode = "auto"
+baseline_concurrency = 50
+prewarm_concurrency = 100
+target_concurrency = 2
+
+[pool.untagged.claude.adaptive]
+mode = "auto"
+target_utilization = 0.80
+initial_limit = 2
+max_limit = 3

@@ -1,0 +1,31 @@
+# 约 50 路在途，至少 72 个可互换的同型号 Claude 身份。
+# 初始 32 人当班，64 个普通名额。先观察交接覆盖再切换到执行模式。
+# 已启用调度且只想缩短班次时，仅合并 rotation 段，保留原有授权和分流策略。
+[models]
+dynamic_discovery = true
+
+[pool.untagged]
+strategy = "rotating"
+mode = "observe"
+
+[pool.untagged.rotation]
+active_minutes = 60
+rest_minutes = 30
+handoff = "staggered"
+batch_interval_minutes = 10
+prepare_minutes = 5
+near_handoff_minutes = 5
+drain_budget_minutes = 15
+reserve_ratio = 0.10
+
+[pool.untagged.claude]
+size_mode = "auto"
+baseline_concurrency = 50
+prewarm_concurrency = 0
+target_concurrency = 2
+
+[pool.untagged.claude.adaptive]
+mode = "auto"
+target_utilization = 0.80
+initial_limit = 2
+max_limit = 3

@@ -167,6 +167,7 @@ fn pool_output_fixture() -> PoolOutput {
     PoolOutput {
         model: "claude-opus-5".into(),
         queued: 2,
+        schedule: None,
         scoring: Some(PoolScoringOutput {
             weight_active: 0.5,
             weight_credit: 0.4,
@@ -1309,4 +1310,126 @@ fn switching_service_provider_scope_keeps_the_default_valid() {
         Some("personal-cp"),
     );
     assert_eq!(table["default_provider"].as_str(), Some("personal-cp"));
+}
+
+#[test]
+fn scheduling_editor_preserves_multiple_nested_rules_and_target_budgets() {
+    let original = include_str!("../../../tests/fixtures/scheduling.toml");
+    let module = resolve_config_module("pool").unwrap();
+    let editor = render_config_module_editor(original, module).unwrap();
+    assert!(!editor.contains("sk-test"));
+    assert!(!editor.contains("[[model_mapping]]"));
+    let edited = editor
+        .replace("max_share = 0.25", "max_share = 0.5")
+        .replace("max_inflight = 20", "max_inflight = 30");
+    let raw = merge_edited_config_module(original, module, &edited).unwrap();
+    assert!(raw.contains("# Preserve this deployment setting."));
+    let c: crosslane_core::config::Config = toml::from_str(&raw).unwrap();
+    c.validate().unwrap();
+    let p = c.pool.untagged.unwrap();
+    assert_eq!(p.claude.failover.len(), 2);
+    assert_eq!(p.claude.failover[0].partial.max_share, 0.5);
+    assert!(p.claude.failover[0].approved_quality().is_none());
+    assert_eq!(p.claude.failover[1].partial.max_share, 0.75);
+    assert!(p.claude.failover[1].approved_quality().is_some());
+    assert_eq!(p.transfer_target[0].max_inflight, 30);
+    assert_eq!(p.transfer_target[1].max_inflight, 10);
+    assert_eq!(c.server.port, 6200);
+    assert_eq!(c.model_mapping[0].name, "to-sol");
+    assert!(merge_edited_config_module(
+        original,
+        module,
+        &edited.replace("max_share = 0.5", "max_share = 1.9")
+    )
+    .is_err());
+}
+
+#[test]
+fn scheduling_editor_does_not_enable_observation_on_legacy_pool_edits() {
+    let module = resolve_config_module("pool").unwrap();
+    let legacy = "[pool]\nmax_concurrent_per_account = 50\n";
+    let editor = render_config_module_editor(legacy, module).unwrap();
+    assert!(editor.contains("# [pool.untagged]"));
+    let raw =
+        merge_edited_config_module(legacy, module, &editor.replace(" = 50\n", " = 7\n")).unwrap();
+    let c: crosslane_core::config::Config = toml::from_str(&raw).unwrap();
+    assert!(c.pool.untagged.is_none());
+    assert_eq!(c.pool.max_concurrent_per_account, 7);
+}
+
+#[test]
+fn scheduling_preview_explains_inactive_rules_and_hold_without_showing_secrets() {
+    let mut config: crosslane_core::config::Config =
+        toml::from_str(include_str!("../../../tests/fixtures/scheduling.toml")).unwrap();
+    let preview = scheduling::preview_config(&config).unwrap();
+    assert_eq!(
+        preview["failover"][0]["state"],
+        "missing_quality_or_cost_approval"
+    );
+    assert_eq!(preview["failover"][1]["state"], "requires_runtime_checks");
+    let text = scheduling::render_preview_config(&preview);
+    assert!(text.contains("缺少质量验收或费用批准"));
+    assert!(text.contains("需运行时核实"));
+    assert!(!text.contains("sk-test"));
+    assert!(!preview.to_string().contains("sk-test"));
+    config.pool.untagged.as_mut().unwrap().mode = crosslane_core::config::UntaggedMode::Hold;
+    assert_eq!(
+        scheduling::preview_config(&config).unwrap()["failover"][1]["state"],
+        "observe"
+    );
+    config.pool.untagged.as_mut().unwrap().claude.failover[1]
+        .partial
+        .safe_on_hold = true;
+    assert_eq!(
+        scheduling::preview_config(&config).unwrap()["failover"][1]["state"],
+        "requires_runtime_checks"
+    );
+    config
+        .pool
+        .untagged
+        .as_mut()
+        .unwrap()
+        .transfer_target
+        .clear();
+    assert_eq!(
+        scheduling::preview_config(&config).unwrap()["failover"][1]["state"],
+        "missing_target_budget"
+    );
+}
+
+#[test]
+fn scheduling_pool_explains_dynamic_load_and_shows_cooling_only_on_request() {
+    let mut pool = pool_output_fixture();
+    pool.schedule = Some(serde_json::json!({
+        "mode":"enforce", "claude_accounts":1, "non_claude_accounts":1,
+        "unknown_accounts":1, "on_duty":1, "resting":1, "draining":0,
+        "ordinary_slots":2, "active":1, "queued":0, "transfers":0,
+        "storage_error":"read-only fixture",
+        "metrics":{"overall":{
+            "counts":{"arrivals":20,"denied_on_arrival":1,"sent":19,"retries":1,"upstream_429":1},
+            "admission_wait":{"p95_ms":32,"p99_ms":50},
+            "queued_wait":{"p95_ms":40,"p99_ms":63,"truncated":true},
+            "ttft":{"p95_ms":1800,"p99_ms":2500}
+        }},
+        "accounts":[{"account_id":"acc_resting","group":"claude","phase":"resting",
+                     "active":0,"sent":0,"ordinary":0,"hot":false,
+                     "deadline_ms":0,"rest_until_ms":1798226012000_i64,"reason":"rest"}]
+    }));
+    let compact = render_pool_output(&pool, false);
+    assert!(compact.contains("无标签调度 执行"));
+    assert!(compact.contains("在岗 1  轮休 1"));
+    assert!(compact.contains("持久化异常"));
+    assert!(compact.contains("上游 429 1"));
+    assert!(compact.contains("仅排队 40/63（样本截断）"));
+    assert!(compact.contains("发送到首字 1800/2500"));
+    assert!(!compact.contains("acc_resting"));
+    let verbose = render_pool_output(&pool, true);
+    assert!(verbose.contains("acc_resting"));
+    assert!(verbose.contains("轮休截止"));
+    assert!(verbose.contains("2026-"));
+    assert!(!verbose.contains("评分 = 并发"));
+    pool.schedule.as_mut().unwrap()["mode"] = "observe".into();
+    let observing = render_pool_output(&pool, true);
+    assert!(observing.contains("观察（模拟）"));
+    assert!(observing.contains("评分 = 并发"));
 }

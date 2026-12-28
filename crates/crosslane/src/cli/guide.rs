@@ -240,18 +240,21 @@ Copilot API 地址优先使用账号 token 返回的 endpoint；仅当缺失且�
         }
         "version" => "`crosslane version` 显示 CLI 版本、Rust MSRV 和默认 Kiro 上游端点；Copilot API 地址由各账号的 token 响应决定。",
         "account" => {
-            "`account list` 按筛选结果统计各实例和驱动类型的账号数，按套餐分类，Kiro 还会统计认证方式。统一用 `account add --provider <ID>` 添加账号：Kiro 的 --auth sso 搭配 --email/--password-stdin，--token-stdin 搭配 --email 导入 API key；Copilot 默认 Device Flow，--token-stdin 导入 GitHub token。旧 add-sso/add-api-key/import 保留。`list/show/rm/enable/disable/tag/export/refresh/probe/reset-health` 覆盖两者，可用 `--provider` 消歧；`account rm <账号...> --force` 自动从所有 service 解绑再删除，跳过确认仍需 --yes；省略 --force 保留绑定保护。`refresh/probe/reset-health --all` 省略来源时覆盖全部来源。Kiro 的 `probe` 做真实推理，Copilot 的 `probe` 刷新凭证与模型目录；两种来源均支持标签筛选与 account services；`overage`、`regen-machine-id` 仅适用于 Kiro。详情见 `crosslane guide kiro` 和 `crosslane guide copilot`。"
+            "`account list` 按筛选结果统计各实例和驱动类型的账号数，按套餐分类，Kiro 还会统计认证方式和 Claude 能力，待确认账号单列。统一用 `account add --provider <ID>` 添加账号：Kiro 的 --auth sso 搭配 --email/--password-stdin，--token-stdin 搭配 --email 导入 API key；Copilot 默认 Device Flow，--token-stdin 导入 GitHub token。旧 add-sso/add-api-key/import 保留。`list/show/rm/enable/disable/tag/export/refresh/probe/reset-health` 覆盖两者，可用 `--provider` 消歧；`account rm <账号...> --force` 自动从所有 service 解绑再删除，跳过确认仍需 --yes；省略 --force 保留绑定保护。`refresh/probe/reset-health --all` 省略来源时覆盖全部来源。Kiro 的 `probe` 做真实推理，Copilot 的 `probe` 刷新凭证与模型目录；两种来源均支持标签筛选与 account services；`overage`、`regen-machine-id` 仅适用于 Kiro。详情见 `crosslane guide kiro` 和 `crosslane guide copilot`。"
         }
         "balance" => {
             "本评分仅用于 Kiro 账号池：score = active_ratio×weight_active + used_credit_ratio×weight_credit + recent_idle_penalty×weight_idle。\n分数越低越优先；随后加入小幅随机抖动。用 `crosslane pool --provider kiro --watch --explain` 查看实时评分。Copilot 的 `pool` 只显示账号认证与模型支持，不提供这组三因子评分。"
         }
         "pool" => {
-            "`crosslane pool --provider kiro --model <模型> --explain` 展示 Kiro 账号可调度性、排队和三因子评分；省略 --provider 聚合全部来源。`--provider copilot` 展示 Copilot 账号认证状态及已发现模型，可用 --model 检查某个模型；--explain 不提供 Kiro 式评分。两者均可 --watch；Kiro 评分原理见 `crosslane guide balance`。"
+            "`crosslane pool --provider kiro --model <模型> --explain` 展示 Kiro 账号可调度性、排队和评分，省略 --provider 聚合全部来源。\n\
+             使用 `crosslane pool scheduling observe --tag prod` 观察指定标签，`pool scheduling status` 核对容量，`pool scheduling enable` 开始执行。hold 冻结自动调整，disable 退回观察并保留已有轮休。使用 `pool list --group pending` 查看待确认账号。[pool.scheduling] 兼容 [pool.untagged]，二者只配置一组。默认仅调度无标签账号，scope = \"all\" 也覆盖标签账号，服务授权保持不变。\n\
+             `--provider copilot` 展示 Copilot 账号认证状态及已发现模型，可用 --model 检查某个模型。--explain 不提供 Kiro 式评分。两者均可 --watch。Kiro 评分原理见 `crosslane guide balance`。"
         }
         "model-map" => {
             "模型映射按 priority 从小到大匹配。Kiro/Copilot 都可用 `--provider <ID>` 指定规则范围。add 省略来源时为 Kiro-only，edit 省略时保留原有范围。source_models 支持 `*`。replace/alias 选首个目标，loadbalance 按 weights 随机。`--below-credits-percent` 仅适用于 Kiro，不能与 Copilot 规则或跨来源目标组合。用 `model-map list/test --provider copilot` 核对 Copilot 映射。跨来源映射另需显式开启 provider 的 allow_cross_provider_fallback。\n\
              服务可以用名称或 ID 指定。用 `crosslane model-map list --service team-api` 查看服务范围内的规则，用 `crosslane model-map list --exclude-service team-api` 查看明确排除它的规则。列表显示当前服务名称，--json 同时保留 ID。\n\
-             add/edit 的 --service 限定生效范围，--exclude-service 让指定服务跳过本规则，继续匹配后续规则。排除优先。用 `crosslane model-map edit fast --exclude-service team-api,dev` 替换排除名单，--clear-excluded-services 清空排除名单。--clear-services 只清空白名单。"
+             add/edit 的 --service 限定生效范围，--exclude-service 让指定服务跳过本规则，继续匹配后续规则。排除优先。用 `crosslane model-map edit fast --exclude-service team-api,dev` 替换排除名单，--clear-excluded-services 清空排除名单。--clear-services 只清空白名单。\n\
+             Kiro 启用 [pool.untagged] 后，可用 `crosslane model-map add --name fast --kind alias --source fast --target gpt-5.6-sol --target-account-group non_claude` 限定目标组。另一个可选组是 claude。用 `crosslane model-map test fast --service <服务ID> --api-key <Key ID>` 预览候选。观察模式不影响实际派单。用 `model-map edit fast --clear-target-account-group` 移除限制。"
         }
         "sso" => {
             r#"本主题仅适用于 Kiro 的 IAM Identity Center SSO；GitHub Copilot（即使组织登录经过 Azure SSO）请使用 `crosslane guide copilot` 和 Device Flow，不使用 `account add-sso`。先在配置中设置 `[sso] start_url = "https://..."`。单账号：`printf '%s\n' "$PASSWORD" | crosslane account add-sso --email user@example.com --password-stdin`。
@@ -292,7 +295,7 @@ Copilot API 地址优先使用账号 token 返回的 endpoint；仅当缺失且�
             "`crosslane logs show` 和 `crosslane logs follow` 查看近期 Service 请求。--provider 精确匹配实例 ID，--account 精确匹配日志中的 account_id。查看全部来源时省略 --provider 并取消设置 CROSSLANE_PROVIDER。--level 按 HTTP 状态筛选，--json 每条请求输出一行 JSON。\n`crosslane logs trace TRACE_ID` 从已保留的 Service/daemon 文件查链路，TRACE_ID 来自 x-trace-id 响应头。\n`crosslane logs admin show --request-id ADMIN_ID` 查询独立的 Admin 日志，ADMIN_ID 来自 HTTP Admin 的 x-request-id 响应头。也可直接运行 `crosslane logs admin`。Admin 的 --level 按文件级别筛选，HTTP 审计事件记录在 info 文件中。`logs files` 和 `logs path` 加 --admin 可定位 Admin 文件。"
         }
         "alert" => {
-            "`crosslane alert events` 列出可订阅事件。Kiro 和 Copilot 都支持 `account-model-unavailable`，检测账号目录中消失的模型 ID 和上游明确返回的模型不可用错误。运行 `crosslane config edit webhook` 向目标的 events 数组追加事件。使用 `alert edit --event` 时请列出全部需要保留的事件。目录检查周期见 notify.model_check_interval_ms，默认 5 分钟。额度保护、额度耗尽、服务额度耗尽和 Token 刷新失败事件来自 Kiro 账号池，不能作为 Copilot Enterprise 席位、授权或额度监控。通知目标通过名称定位，CROSSLANE_PROVIDER 不影响告警操作。"
+            "`crosslane alert events` 列出可订阅事件。Kiro 和 Copilot 都支持 `account-model-unavailable`，检测账号目录中消失的模型 ID 和上游明确返回的模型不可用错误。运行 `crosslane config edit webhook` 向目标的 events 数组追加事件。使用 `alert edit --event` 时请列出全部需要保留的事件。目录检查周期见 notify.model_check_interval_ms，默认 5 分钟。Kiro 账号轮换与条件分流的状态变化可订阅 `pool-scheduling`，可与目录告警一同配置。额度保护、额度耗尽、服务额度耗尽和 Token 刷新失败事件来自 Kiro 账号池，不能作为 Copilot Enterprise 席位、授权或额度监控。通知目标通过名称定位，CROSSLANE_PROVIDER 不影响告警操作。"
         }
         "models" => {
             "`crosslane model list accounts` 按账号列出模型，相同的 ID 集合只展示一次。可加 `--provider <ID>` 或 `--provider-kind copilot` 筛选，`--refresh` 刷新所选来源的模型目录。`crosslane models list` 默认聚合全部来源；`--provider kiro --refresh` 和 `--provider copilot --refresh` 分别刷新并查看 Kiro、Copilot 的模型、输入上下文和输出上限，`-` 表示上游未返回对应元数据。`--mapped` 同时显示显式映射结果。`crosslane models resolve <MODEL_ID> --provider <ID>` 显示指定来源中的映射与最终模型；还可配合 `--api-key` 和 `--refresh`。`model` 与 `models` 等价。`model disable/enable <MODEL_ID...>` 全局禁用/启用模型（跨全部 provider，使用不带来源前缀的 ID；若有 CROSSLANE_PROVIDER 请覆盖 --provider all）。禁用规则保存在 models.disabled，热更新生效，配置重置保留。CLI 列表标记不可用，公共列表隐藏；直接请求、映射、默认模型、回退、重试和内部探测均在发送前拦截。已发送请求无法撤回。"

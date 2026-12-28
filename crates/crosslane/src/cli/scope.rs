@@ -40,6 +40,7 @@ pub(super) fn for_path(path: &[&str]) -> Scope {
         | ["alert", "config" | "events" | "platforms" | "list" | "logs"]
         | ["models", "disable" | "enable"] => Scope::Global,
         ["diagnose", ..]
+        | ["pool", "scheduling" | "list", ..]
         | ["account", "overage" | "add-sso" | "add-api-key" | "import" | "regen-machine-id", ..] => {
             Scope::Kiro
         }

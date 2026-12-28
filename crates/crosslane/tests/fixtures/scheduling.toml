@@ -1,0 +1,66 @@
+# Preserve this deployment setting.
+[server]
+port = 6200
+
+[pool.untagged]
+mode = "enforce"
+
+[[pool.untagged.transfer_target]]
+model = "gpt-5.6-sol"
+max_inflight = 20
+
+[[pool.untagged.transfer_target]]
+model = "gpt-5.6-terra"
+max_inflight = 10
+
+[[pool.untagged.claude.failover]]
+name = "transfer-opus"
+enabled = true
+service_ids = ["svc"]
+api_key_ids = ["ak"]
+source_models = ["claude-opus-5"]
+when = "claude_group_empty"
+target_mapping = "to-sol"
+[pool.untagged.claude.failover.partial]
+mode = "adaptive"
+triggers = ["member_loss", "sustained_load"]
+max_share = 0.25
+
+[[pool.untagged.claude.failover]]
+name = "transfer-sonnet"
+enabled = true
+service_ids = ["svc"]
+api_key_ids = ["ak"]
+source_models = ["claude-sonnet-5"]
+when = "never"
+target_mapping = "to-sol"
+[pool.untagged.claude.failover.partial]
+mode = "overflow"
+triggers = ["member_loss"]
+max_share = 0.75
+[pool.untagged.claude.failover.quality]
+accepted = true
+max_ttft_ms = 3000
+max_idle_ms = 10000
+max_duration_ms = 120000
+min_success_rate = 0.995
+cost_ratio = 1.0
+
+[[model_mapping]]
+name = "to-sol"
+type = "alias"
+source_models = ["fast"]
+target_models = ["gpt-5.6-sol"]
+target_account_group = "non_claude"
+
+[[api_key]]
+id = "ak"
+name = "test"
+key = "sk-test"
+
+[[proxy_service]]
+id = "svc"
+name = "test"
+host = "127.0.0.1"
+port = 6201
+api_key_ids = ["ak"]

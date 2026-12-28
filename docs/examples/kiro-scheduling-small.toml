@@ -1,0 +1,31 @@
+# 12 个支持同一型号的 Claude 身份，实测在途约 8 路。
+# 合并到已有配置，先在观察模式核实目录、覆盖和调度范围。
+[models]
+dynamic_discovery = true
+
+[pool.untagged]
+strategy = "rotating"
+mode = "observe"
+
+[pool.untagged.rotation]
+active_minutes = 30
+rest_minutes = 10
+handoff = "staggered"
+batch_interval_minutes = 5
+prepare_minutes = 2
+near_handoff_minutes = 2
+drain_budget_minutes = 5
+reserve_ratio = 0.10
+
+[pool.untagged.claude]
+size_mode = "auto"
+min_size = 1
+baseline_concurrency = 8
+target_concurrency = 2
+prewarm_concurrency = 0
+
+[pool.untagged.claude.adaptive]
+mode = "auto"
+target_utilization = 0.80
+initial_limit = 2
+max_limit = 3

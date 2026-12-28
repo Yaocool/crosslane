@@ -43,7 +43,7 @@ struct Cli {
         value_delimiter = ','
     )]
     provider: Vec<String>,
-    /// 管理面 Unix socket。省略时使用环境变量、[admin].socket 或内置默认路径。
+    /// 管理面 Unix socket。省略时使用环境变量、配置项 admin.socket 或内置默认路径。
     #[arg(
         long,
         global = true,
@@ -172,15 +172,23 @@ enum Command {
     },
     /// Kiro 查看调度评分；Copilot 查看账号及模型支持。
     #[command(
-        after_help = "Kiro 显示排队、额度与选号评分；Copilot 显示账号认证和模型支持，--explain 的评分明细不适用于 Copilot。省略来源显示全部账号，省略模型展示已发现模型；按单个模型检查时使用 --model。--json 与 --watch 同时使用时，每次刷新输出一行 JSON（NDJSON）。\n\n示例：\n  crosslane pool --provider kiro --model claude-sonnet-4 --explain\n  crosslane pool --provider copilot --model MODEL_ID --watch"
+        after_help = "Kiro 显示排队、额度与选号评分；Copilot 显示账号认证和模型支持，--explain 的评分明细不适用于 Copilot。省略来源显示全部账号，省略模型展示已发现模型；按单个模型检查时使用 --model。--json 与 --watch 同时使用时，每次刷新输出一行 JSON（NDJSON）。\n\n示例：\n  crosslane pool scheduling status\n  crosslane pool list --group claude\n  crosslane pool --provider kiro --model claude-sonnet-4 --explain\n  crosslane pool --provider copilot --model MODEL_ID --watch"
     )]
     Pool {
+        #[command(subcommand)]
+        command: Option<crate::commands::runtime::scheduling::PoolCommand>,
         /// 查看指定提供源的账号池；默认全部来源。
         #[arg(long, default_value = "all")]
         provider: String,
         /// 按该模型检查账号是否可调度。
-        #[arg(long, default_value = "")]
+        #[arg(long, global = true, default_value = "")]
         model: String,
+        /// 按 Kiro 代理服务的账号范围和映射规则预览。
+        #[arg(long, global = true, alias = "service-id", value_name = "ID_OR_NAME")]
+        service: Option<String>,
+        /// API Key 的 ID 或名称，请勿传入密钥。
+        #[arg(long, global = true, alias = "api-key-id", value_name = "ID_OR_NAME")]
+        api_key: Option<String>,
         /// 每 2 秒刷新；交互终端中原地更新。
         #[arg(long)]
         watch: bool,
@@ -519,8 +527,11 @@ enum ModelsCommand {
     Resolve {
         /// 客户端传入的 model ID。
         model: String,
-        /// 按指定 API key ID 或名称应用条件映射规则。
-        #[arg(long, value_name = "ID_OR_NAME")]
+        /// 按 代理服务的账号范围和映射规则预览。
+        #[arg(long, alias = "service-id", value_name = "ID_OR_NAME")]
+        service: Option<String>,
+        /// API Key 的 ID 或名称，请勿传入密钥。
+        #[arg(long, alias = "api-key-id", value_name = "ID_OR_NAME")]
         api_key: Option<String>,
         /// 查询前先刷新账号模型缓存。
         #[arg(long)]
@@ -710,6 +721,9 @@ enum ModelMapCommand {
         /// 目标模型 ID；可重复或逗号分隔，可用 provider/model 指定来源。
         #[arg(long = "target", value_delimiter = ',', required = true)]
         target_models: Vec<String>,
+        /// 限定目标账号组。仅适用于已配置 pool.untagged 的 Kiro 规则。
+        #[arg(long, value_parser = ["claude", "non_claude"])]
+        target_account_group: Option<String>,
         /// 匹配优先级，数值越小越先匹配。
         #[arg(long, default_value_t = 0)]
         priority: i32,
@@ -758,6 +772,12 @@ enum ModelMapCommand {
         /// 整体替换目标模型列表。
         #[arg(long = "target", value_delimiter = ',')]
         target_models: Vec<String>,
+        /// 修改 Kiro 目标账号组。省略时保留原设置。
+        #[arg(long, value_parser = ["claude", "non_claude"], conflicts_with = "clear_target_account_group")]
+        target_account_group: Option<String>,
+        /// 删除目标账号组限制，恢复普通模型映射。
+        #[arg(long)]
+        clear_target_account_group: bool,
         /// 修改匹配优先级，数值越小越先匹配。
         #[arg(long)]
         priority: Option<i32>,
@@ -845,8 +865,8 @@ enum ModelMapCommand {
         /// 模拟 Kiro 剩余额度百分比（0..=100）。
         #[arg(long, value_parser = parse_percent)]
         remaining_credits_percent: Option<f64>,
-        /// 客户端 Key 的稳定 ID，用于匹配规则的 Key 范围条件。
-        #[arg(long)]
+        /// API Key 的 ID 或名称，请勿传入密钥。
+        #[arg(long, alias = "api-key-id", value_name = "ID_OR_NAME")]
         api_key: Option<String>,
         /// 按该提供源测试；默认保持旧版 Kiro 语义。
         #[arg(long, default_value = "kiro")]
@@ -1366,11 +1386,30 @@ async fn main() -> Result<()> {
             crate::commands::account::run(&mut client, command, cli.json).await?;
         }
         Command::Pool {
+            command,
             provider,
             model,
+            service,
+            api_key,
             watch,
             explain,
         } => {
+            if let Some(command) = command {
+                if !matches!(provider.as_str(), "all" | "kiro") || watch || explain {
+                    anyhow::bail!(
+                        "pool 子命令仅支持 Kiro，--watch 与 --explain 适用于原有的 crosslane pool"
+                    );
+                }
+                return crate::commands::runtime::scheduling::run(
+                    &mut client,
+                    command,
+                    &model,
+                    service.as_deref(),
+                    api_key.as_deref(),
+                    cli.json,
+                )
+                .await;
+            }
             let refresh_in_place = watch && !cli.json && std::io::stdout().is_terminal();
             loop {
                 if refresh_in_place {
@@ -1381,6 +1420,7 @@ async fn main() -> Result<()> {
                     &mut client,
                     &provider,
                     &model,
+                    (service.as_deref(), api_key.as_deref()),
                     explain,
                     cli.json,
                     watch,
@@ -1622,6 +1662,7 @@ async fn main() -> Result<()> {
             }
             Some(ModelsCommand::Resolve {
                 model,
+                service,
                 api_key,
                 refresh,
                 provider,
@@ -1631,7 +1672,7 @@ async fn main() -> Result<()> {
                         &mut client,
                         &provider,
                         &model,
-                        api_key.as_deref(),
+                        (service.as_deref(), api_key.as_deref()),
                         refresh,
                         cli.json,
                     )
@@ -1643,7 +1684,7 @@ async fn main() -> Result<()> {
                     crate::commands::runtime::show_model_resolution(
                         &mut client,
                         &model,
-                        api_key.as_deref(),
+                        (service.as_deref(), api_key.as_deref()),
                         cli.json,
                     )
                     .await?;
@@ -1831,7 +1872,7 @@ async fn show_provider_models(
                     .find(|provider| provider.id == model.provider_id.as_str())
                     .map(|provider| provider.routing.default_model_id)
                     .unwrap_or_default();
-                crosslane_translate::model::map_model_for_provider(
+                crosslane_translate::model::map_model_with_groups(
                     &model.id,
                     &config.model_mapping,
                     crosslane_translate::model::ModelMappingContext {
@@ -1841,6 +1882,11 @@ async fn show_provider_models(
                         remaining_percent: None,
                     },
                     &default_model,
+                    config
+                        .pool
+                        .untagged
+                        .as_ref()
+                        .is_some_and(|policy| policy.executing()),
                 )
             });
             serde_json::json!({
@@ -1951,7 +1997,7 @@ async fn show_provider_model_resolution(
     client: &mut AdminClient,
     provider: &str,
     model: &str,
-    api_key: Option<&str>,
+    (service, api_key): (Option<&str>, Option<&str>),
     refresh: bool,
     json: bool,
 ) -> Result<()> {
@@ -1960,39 +2006,39 @@ async fn show_provider_model_resolution(
         .await?;
     let config: crosslane_core::config::Config =
         serde_json::from_value(show.effective_json).context("daemon 返回的生效配置无效")?;
-    let api_key_id = api_key
-        .map(|selector| {
-            config
-                .api_key
-                .iter()
-                .find(|key| key.id.as_deref() == Some(selector) || key.name == selector)
-                .and_then(|key| key.id.clone())
-                .ok_or_else(|| anyhow::anyhow!("API key 不存在：{selector}"))
-        })
-        .transpose()?;
+    use commands::runtime::scheduling;
+    let context = scheduling::inspection_context(&config, provider, service, api_key, None)?;
     let providers = config.effective_providers();
     let provider_config = providers
         .iter()
         .find(|item| item.id == provider)
         .ok_or_else(|| anyhow::anyhow!("provider 不存在：{provider}"))?;
-    let source_model = model.strip_prefix(&format!("{provider}/")).unwrap_or(model);
-    let route = crosslane_translate::model::map_model_for_provider(
+    let source_model = scheduling::local_model(&config, provider, model)?;
+    let active = provider == "kiro" && config.pool.untagged.as_ref().is_some_and(|p| p.executing());
+    let mut route = scheduling::inspection_route(
+        &config,
         source_model,
-        &config.model_mapping,
-        crosslane_translate::model::ModelMappingContext {
-            provider_id: provider,
-            service_id: None,
-            api_key_id: api_key_id.as_deref(),
-            remaining_percent: None,
-        },
+        context,
         &provider_config.routing.default_model_id,
+        active,
     );
+    let failover = if active && route.rule_index.is_none() {
+        scheduling::conditional(&config, model, context.service_id, context.api_key_id).map(
+            |(rule, canonical)| {
+                route.mapped = canonical;
+                route.original = model.into();
+                rule
+            },
+        )
+    } else {
+        None
+    };
     let (resolved_provider, target) = mapped_provider_target(&providers, provider, &route.mapped);
     let resolved_provider_config = providers
         .iter()
         .find(|item| item.id == resolved_provider)
         .ok_or_else(|| anyhow::anyhow!("映射目标 provider 不存在：{resolved_provider}"))?;
-    let catalog: crosslane_ipc::protocol::ProviderModelListResult = client
+    let mut catalog: crosslane_ipc::protocol::ProviderModelListResult = client
         .call(
             method::V2_MODELS,
             serde_json::json!({"provider":resolved_provider,"refresh":refresh}),
@@ -2003,7 +2049,29 @@ async fn show_provider_model_resolution(
         .iter()
         .map(|candidate| candidate.id.clone())
         .collect::<Vec<_>>();
+    let rule = route.rule_index.map(|i| &config.model_mapping[i]);
+    let preview = scheduling::preview_route(
+        client,
+        &route,
+        context,
+        rule,
+        failover,
+        active && resolved_provider == "kiro",
+    )
+    .await?;
+    for error in catalog.errors.values_mut() {
+        *error = "catalog_unavailable".into();
+    }
+    let target = preview
+        .as_ref()
+        .map_or(target, |p| p["model"].as_str().unwrap_or_default());
+    let mapped = preview
+        .as_ref()
+        .map_or(Some(route.mapped.as_str()), |p| p["model"].as_str());
     let resolved_model = match resolved_provider_config.kind.as_str() {
+        // The daemon made the decision against the selected accounts. A
+        // global discovery cache can be older, or contain other services.
+        "kiro" if preview.is_some() => mapped.map(str::to_owned),
         "kiro" => crosslane_translate::model::resolve_dynamic_model(target, &available_models),
         "copilot" => crosslane_translate::model::resolve_model_with_family_fallback(
             target,
@@ -2016,25 +2084,28 @@ async fn show_provider_model_resolution(
             .find(|candidate| candidate.id == target)
             .map(|candidate| candidate.id.clone()),
     };
-    let disabled = [
-        Some(model),
-        Some(route.mapped.as_str()),
-        resolved_model.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|model| config.is_model_disabled(model));
+    let disabled = [Some(model), mapped, resolved_model.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|model| config.is_model_disabled(model));
     let available = !disabled
         && provider_config.enabled
         && resolved_provider_config.enabled
+        && preview.as_ref().is_none_or(scheduling::ready)
+        && scheduling::authorized(
+            &config,
+            context,
+            resolved_provider,
+            resolved_model.as_deref().unwrap_or(target),
+        )
         && resolved_model.is_some();
     let used_family_fallback = available
         && resolved_provider_config.kind == "copilot"
         && crosslane_translate::model::resolve_model_alias(target, &available_models).is_none();
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "provider_id":provider,
         "input_model":model,
-        "mapped_model":route.mapped,
+        "mapped_model":mapped,
         "mapping_rule":route.rule,
         "resolved_provider_id":resolved_provider,
         "resolved_model":available.then_some(resolved_model).flatten(),
@@ -2047,6 +2118,21 @@ async fn show_provider_model_resolution(
         "catalog_complete":catalog.complete,
         "errors":catalog.errors,
     });
+    if context.service_id.is_some() || context.api_key_id.is_some() {
+        value["service_id"] = serde_json::json!(context.service_id);
+        value["api_key_id"] = serde_json::json!(context.api_key_id);
+    }
+    if let Some(preview) = preview {
+        value["target_account_group"] = preview
+            .get("group")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!(rule.and_then(|r| r.target_account_group)));
+        value["failover"] = serde_json::json!(failover.map(|rule| &rule.name));
+        if preview["transferred"] == true {
+            value["mapping_rule"] = value["failover"].clone();
+        }
+        value["preview"] = preview;
+    }
     if json {
         print_json(&value)
     } else {
@@ -2068,6 +2154,9 @@ async fn show_provider_model_resolution(
             "实际模型  {}",
             value["resolved_model"].as_str().unwrap_or("不可用")
         );
+        if value["preview"].is_object() {
+            print!("{}", scheduling::render_route_scope(&value));
+        }
         Ok(())
     }
 }

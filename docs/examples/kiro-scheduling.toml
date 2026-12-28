@@ -1,0 +1,230 @@
+# 可单独执行 crosslane config validate docs/examples/kiro-scheduling.toml。
+# 首次只使用观察模式。示例 Key、服务、机器人及自动分流均关闭。
+# 在现有实例上合并相关字段，保留原有服务、凭据、账号与全局限制。
+[models]
+dynamic_discovery = true
+
+[pool.untagged]
+strategy = "rotating"
+mode = "observe"
+
+[pool.untagged.rotation]
+active_minutes = 180
+rest_minutes = 150
+handoff = "staggered"
+batch_interval_minutes = 30
+prepare_minutes = 5
+near_handoff_minutes = 5
+drain_budget_minutes = 15
+reserve_ratio = 0.10
+selection = "fair_random"
+shortage_policy = "strict"
+# 调度协议版本 3 起可将上项改为 "adaptive"，再按需调整以下默认值。
+# emergency_active_ratio = 0.80
+# emergency_rest_minutes = 15
+# 协议版本 4 起可在 adaptive 下分别启用连续服务和有限延期。
+# prefer_continuity = true
+# min_emergency_rest_minutes = 5
+# allow_shift_extension = true
+# max_shift_extension_minutes = 30
+check_interval_seconds = 30
+pause_recheck_seconds = 15
+
+[pool.untagged.claude]
+size_mode = "auto"
+min_size = 4
+max_size = 60
+baseline_concurrency = 50
+prewarm_concurrency = 0
+target_concurrency = 2
+max_concurrent = 4
+pressure_window_seconds = 300
+grow_after_seconds = 10
+shrink_after_minutes = 15
+inventory_stable_seconds = 120
+
+[pool.untagged.claude.adaptive]
+mode = "auto"
+manual_limit = 2
+min_limit = 2
+initial_limit = 2
+max_limit = 3
+target_utilization = 0.80
+sample_interval_ms = 1000
+fast_window_seconds = 5
+slow_window_seconds = 60
+scale_up_interval_seconds = 5
+scale_step_ratio = 0.125
+scale_down_after_seconds = 120
+
+[pool.untagged.claude.sustained_load]
+mode = "soft"
+short_seconds = 60
+long_seconds = 300
+watch_mean_ratio = 0.90
+watch_continuous_seconds = 45
+hot_full_ratio = 0.80
+hot_continuous_seconds = 120
+over_target_seconds = 30
+recover_mean_ratio = 0.70
+recover_full_ratio = 0.50
+recover_seconds = 120
+max_swaps_per_batch = 1
+
+[pool.untagged.claude.burst]
+enabled = true
+max_extra_slots = 16
+target_total = 80
+max_per_account = 3
+grant_window_ms = 5000
+max_busy_seconds = 30
+rearm_seconds = 60
+
+[pool.untagged.claude.queue]
+# capacity = 0 阻止新请求排队，wait_ms = 0 也会让已有等待到期。
+capacity = 10
+wait_ms = 2000
+review_after_ms = 200
+protected_per_other_scope = 1
+
+[pool.untagged.shared]
+claude_weight = 1
+non_claude_weight = 1
+reserved_claude_streams = 0
+reserved_claude_requests = 0
+
+[pool.untagged.non_claude]
+max_concurrent = 0
+rotation_enabled = false
+
+[pool.untagged.catalog]
+absence_confirmations = 2
+confirmation_interval_seconds = 300
+refresh_seconds = 300
+# 目录和整组缺失证明的有效期均不能超过 900 秒。
+max_stale_seconds = 900
+
+[pool.untagged.claude.incident]
+loss_window_seconds = 10
+loss_identities = 2
+relief_recheck_seconds = 60
+quiet_seconds = 120
+optional_rearm_seconds = 60
+retry_freeze_seconds = 10
+retry_spacing_ms = 200
+
+[pool.untagged.claude.recovery]
+first_slots = 1
+max_step = 4
+min_step_seconds = 5
+min_success_per_step = 1
+step_success_ratio = 0.50
+backoff_initial_seconds = 15
+backoff_max_seconds = 120
+recovery_reset_seconds = 120
+
+# 下方为可选的分组路由与分流示例。只做轮换时可省略其余全部内容。
+# 限制只作用于自动转入的流量，原生 GPT 仍共用实例的连接与请求资源。
+[[pool.untagged.transfer_target]]
+provider = "kiro"
+model = "gpt-5.6-sol"
+max_inflight = 50
+starts_per_second = 5
+start_burst = 50
+fast_window_seconds = 10
+fast_failure_count = 3
+fast_failure_identities = 2
+slow_count = 3
+slow_fraction = 0.25
+slow_windows = 2
+healthy_windows = 3
+
+[[pool.untagged.claude.failover]]
+name = "opus-to-sol"
+enabled = false
+untagged_only = true
+service_ids = ["svc_example"]
+api_key_ids = ["ak_example"]
+source_models = ["claude-opus-5"]
+when = "never"
+target_mapping = "sol-non-claude"
+absence_recheck_seconds = 5
+max_round_seconds = 60
+recovery_stable_seconds = 120
+recovery_grace_seconds = 300
+allow_empty_start = false
+allow_recovery_probe = false
+
+# 时限、成功率、费用比均为演示值，需按实际业务验收后另行核准。
+[pool.untagged.claude.failover.quality]
+accepted = false
+max_ttft_ms = 5000
+max_idle_ms = 30000
+max_duration_ms = 120000
+min_success_rate = 0.99
+cost_ratio = 1.0
+
+[pool.untagged.claude.failover.partial]
+mode = "observe"
+# 已核准的规则可在 triggers 中追加 "capacity_shortage" 并切换至 "overflow"。
+# 零普通名额时仍需 allow_zero_on_duty = true，转入量受规则和共享预算限制。
+triggers = ["member_loss", "sustained_load"]
+request_classes = ["stateless_text"]
+max_share = 0.50
+max_inflight = 25
+allow_zero_on_duty = false
+resume_after_full = false
+safe_on_hold = false
+target_utilization = 0.80
+hold_seconds = 15
+increase_every_seconds = 5
+increase_by = 2
+recover_seconds = 60
+decrease_every_seconds = 5
+decrease_by = 2
+max_extra_ttft_ms = 200
+max_extra_cost_ratio = 0.0
+min_quality_samples = 100
+quality_window_seconds = 300
+retry_ratio = 0.05
+retry_window_seconds = 60
+max_retries_per_request = 1
+
+# 直接请求 kiro-fast 时，只能选非 Claude 组中有 gpt-5.6-sol 的账号。
+[[model_mapping]]
+name = "sol-non-claude"
+enabled = true
+type = "alias"
+providers = ["kiro"]
+service_ids = ["svc_example"]
+api_key_ids = ["ak_example"]
+source_models = ["kiro-fast"]
+target_models = ["gpt-5.6-sol"]
+target_account_group = "non_claude"
+
+# 仅用于本地验证引用关系。实际部署引用已有服务及 Key ID，省略这两个块。
+[[api_key]]
+id = "ak_example"
+name = "Disabled example key"
+key = "disabled-example-do-not-use"
+enabled = false
+allowed_providers = ["kiro"]
+allowed_models = ["claude-opus-5", "kiro-fast", "gpt-5.6-sol"]
+
+[[proxy_service]]
+id = "svc_example"
+name = "Disabled example service"
+enabled = false
+host = "127.0.0.1"
+port = 6201
+api_key_ids = ["ak_example"]
+allowed_providers = ["kiro"]
+
+# 飞书启用签名验证时才填写 feishu_sign。
+[[webhook]]
+name = "kiro-ops"
+enabled = false
+kind = "feishu"
+url = "https://example.invalid/replace-with-your-webhook"
+events = ["account-model-unavailable", "pool-scheduling"]
+# feishu_sign = "replace-with-your-signing-secret"

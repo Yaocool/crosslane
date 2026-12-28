@@ -200,7 +200,7 @@ struct AlertEventInfo {
     condition: &'static str,
 }
 
-fn alert_event_catalog() -> [AlertEventInfo; 5] {
+fn alert_event_catalog() -> [AlertEventInfo; 6] {
     [
         AlertEventInfo {
             event: AlertEvent::AccountCreditProtected.as_str(),
@@ -229,6 +229,11 @@ fn alert_event_catalog() -> [AlertEventInfo; 5] {
             event: AlertEvent::AccountModelUnavailable.as_str(),
             provider_scope: "kiro,copilot",
             condition: "账号的上游模型目录缺少之前的 ID，或请求时上游明确报告模型不可用。按实例、账号和模型去重，恢复后可再次告警。",
+        },
+        AlertEventInfo {
+            event: AlertEvent::PoolScheduling.as_str(),
+            provider_scope: "kiro",
+            condition: "Kiro 账号轮换或条件分流状态变化，包括容量不足、备用目标异常和恢复。",
         },
     ]
 }

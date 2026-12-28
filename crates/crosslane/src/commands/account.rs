@@ -447,6 +447,8 @@ struct ProviderCounts<'a> {
     by_plan: BTreeMap<&'a str, usize>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     by_auth_method: BTreeMap<&'a str, usize>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    by_claude_status: BTreeMap<&'a str, usize>,
 }
 
 fn account_plan(account: &ProviderAccountSummary) -> Option<&str> {
@@ -489,9 +491,22 @@ fn provider_counts(list: &ProviderAccountListResult) -> BTreeMap<&str, ProviderC
         if account.provider_kind == "kiro" {
             let method = account.details["auth_method"].as_str().unwrap_or("unknown");
             *counts.by_auth_method.entry(method).or_default() += 1;
+            let status = account.details["claude_status"]
+                .as_str()
+                .unwrap_or("unknown");
+            *counts.by_claude_status.entry(status).or_default() += 1;
         }
     }
     providers
+}
+
+fn claude_label(status: &str) -> &'static str {
+    match status {
+        "claude" => "有",
+        "non_claude" => "无",
+        "pending" => "待确认",
+        _ => "未知",
+    }
 }
 
 fn count_label(name: &str) -> &str {
@@ -601,6 +616,16 @@ fn build_provider_list_rows(accounts: &[ProviderAccountSummary]) -> Vec<Vec<Stri
                 },
                 if account.provider_kind == "copilot" {
                     copilot_upstream_usage_display(&account.details["info"])
+                } else {
+                    "-".into()
+                },
+                if account.provider_kind == "kiro" {
+                    claude_label(
+                        account.details["claude_status"]
+                            .as_str()
+                            .unwrap_or("unknown"),
+                    )
+                    .into()
                 } else {
                     "-".into()
                 },
@@ -1433,6 +1458,7 @@ pub async fn run(client: &mut AdminClient, command: AccountCommand, json: bool) 
                             "AIU(本机累计)",
                             "额度重置",
                             "上游月用量(credits_used)",
+                            "Claude",
                         ],
                         &build_provider_list_rows(&list.accounts),
                     )
@@ -1460,6 +1486,12 @@ pub async fn run(client: &mut AdminClient, command: AccountCommand, json: bool) 
                             count_label
                         };
                         print!("  套餐  {}", display_counts(&stats.by_plan, label));
+                    }
+                    if !stats.by_claude_status.is_empty() {
+                        print!(
+                            "  Claude  {}",
+                            display_counts(&stats.by_claude_status, claude_label)
+                        );
                     }
                     if !stats.by_auth_method.is_empty() {
                         print!(
@@ -2652,12 +2684,24 @@ mod tests {
                 "effective_overage_cap": 500.0
             }),
         };
-        let rows = build_provider_list_rows(&[account]);
+        let rows = build_provider_list_rows(std::slice::from_ref(&account));
         assert_eq!(rows[0][1], "Kiro (kiro)");
         assert_eq!(rows[0][4], "可用");
         assert_eq!(rows[0][5], "10000.01/10500.00/20000.00");
         assert_eq!(rows[0][6], "500.00/10000.00");
         assert_eq!(rows[0][7], "prod");
+        assert_eq!(rows[0].last().unwrap(), "未知");
+        let mut account = account;
+        for (status, label) in [
+            ("claude", "有"),
+            ("non_claude", "无"),
+            ("pending", "待确认"),
+            ("unknown", "未知"),
+        ] {
+            account.details["claude_status"] = serde_json::json!(status);
+            let rows = build_provider_list_rows(std::slice::from_ref(&account));
+            assert_eq!(rows[0].last().unwrap(), label);
+        }
     }
 
     #[test]
