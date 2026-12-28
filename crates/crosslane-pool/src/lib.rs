@@ -3,6 +3,7 @@
 pub mod catalog;
 mod pool;
 mod refresh;
+pub mod rotation;
 mod state;
 
 pub use pool::{
