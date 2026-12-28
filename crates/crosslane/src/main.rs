@@ -671,12 +671,23 @@ enum AdminLogsCommand {
 enum ModelMapCommand {
     /// 列出 Kiro/Copilot 模型映射规则。
     #[command(
-        after_help = "示例：\n  crosslane model-map list\n  crosslane model-map list --provider copilot\n  crosslane --json model-map list"
+        after_help = "示例：\n  crosslane model-map list\n  crosslane model-map list --service team-api\n  crosslane model-map list --exclude-service team-api\n  crosslane model-map list --provider copilot\n  crosslane --json model-map list"
     )]
     List {
         /// 仅显示会作用于该提供源的规则；未指定时显示全部。
         #[arg(long)]
         provider: Option<String>,
+        /// 按服务名称或 ID 查看适用范围内的规则，包含全局规则，跳过排除了该服务的规则。
+        #[arg(
+            long,
+            alias = "service-id",
+            value_name = "ID_OR_NAME",
+            conflicts_with = "exclude_service"
+        )]
+        service: Option<String>,
+        /// 按服务名称或 ID 查看明确排除了该服务的规则。
+        #[arg(long, value_name = "ID_OR_NAME")]
+        exclude_service: Option<String>,
     },
     /// 添加模型映射规则。
     #[command(
@@ -714,9 +725,16 @@ enum ModelMapCommand {
         /// 规则作用的提供源，可重复或逗号分隔；省略时保持旧版 Kiro 范围。
         #[arg(id = "provider", long = "provider", value_delimiter = ',')]
         providers: Vec<String>,
-        /// 规则作用的代理服务，可重复或逗号分隔。
-        #[arg(long = "service", value_delimiter = ',')]
-        service_ids: Vec<String>,
+        /// 规则作用的代理服务名称或 ID，可重复或逗号分隔。
+        #[arg(long = "service", value_name = "ID_OR_NAME", value_delimiter = ',')]
+        services: Vec<String>,
+        /// 跳过本规则的代理服务名称或 ID，可重复或逗号分隔。排除优先于 --service。
+        #[arg(
+            long = "exclude-service",
+            value_name = "ID_OR_NAME",
+            value_delimiter = ','
+        )]
+        excluded_services: Vec<String>,
         /// 创建规则但暂不启用。
         #[arg(long)]
         disabled: bool,
@@ -775,16 +793,28 @@ enum ModelMapCommand {
         /// 清除来源范围配置，恢复 Kiro-only。
         #[arg(long)]
         clear_providers: bool,
-        /// 整体替换适用的代理服务 ID 列表。
+        /// 整体替换服务白名单，接受名称或 ID，可重复或逗号分隔。
         #[arg(
             long = "service",
+            value_name = "ID_OR_NAME",
             value_delimiter = ',',
             conflicts_with = "clear_services"
         )]
-        service_ids: Vec<String>,
-        /// 清除服务范围限制，对全部服务生效。
+        services: Vec<String>,
+        /// 清除服务白名单，保留排除名单。
         #[arg(long)]
         clear_services: bool,
+        /// 整体替换服务排除名单，接受名称或 ID，可重复或逗号分隔。排除优先于 --service。
+        #[arg(
+            long = "exclude-service",
+            value_name = "ID_OR_NAME",
+            value_delimiter = ',',
+            conflicts_with = "clear_excluded_services"
+        )]
+        excluded_services: Vec<String>,
+        /// 清除服务排除名单，保留 --service 设置的范围。
+        #[arg(long)]
+        clear_excluded_services: bool,
         /// 启用该规则。
         #[arg(long, conflicts_with = "disable")]
         enable: bool,
@@ -821,8 +851,8 @@ enum ModelMapCommand {
         /// 按该提供源测试；默认保持旧版 Kiro 语义。
         #[arg(long, default_value = "kiro")]
         provider: String,
-        /// 按该代理服务测试服务范围规则。
-        #[arg(long)]
+        /// 按代理服务名称或 ID 测试规则。
+        #[arg(long, alias = "service-id", value_name = "ID_OR_NAME")]
         service: Option<String>,
     },
 }

@@ -1816,15 +1816,18 @@ async fn mutate_config_array(
     section: &str,
     mutate: impl FnOnce(&mut Vec<toml::Value>) -> Result<()>,
 ) -> Result<()> {
-    mutate_config(client, |table| {
-        let array = table
-            .entry(section)
-            .or_insert_with(|| toml::Value::Array(Vec::new()))
-            .as_array_mut()
-            .ok_or_else(|| anyhow!("{section} must be an array of tables"))?;
-        mutate(array)
-    })
-    .await
+    mutate_config(client, |table| mutate(config_array_mut(table, section)?)).await
+}
+
+fn config_array_mut<'a>(
+    table: &'a mut toml::map::Map<String, toml::Value>,
+    section: &str,
+) -> Result<&'a mut Vec<toml::Value>> {
+    table
+        .entry(section)
+        .or_insert_with(|| toml::Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("{section} must be an array of tables"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2163,6 +2166,32 @@ fn apply_pool_overage_update(
     Ok(())
 }
 
+/// Older daemons silently ignore service exclusions. Check before publishing
+/// configuration changes while holding the writer lock.
+async fn ensure_mapping_exclusions_supported(
+    client: &mut AdminClient,
+    config: &crosslane_core::config::Config,
+) -> Result<()> {
+    if config
+        .model_mapping
+        .iter()
+        .any(|m| !m.excluded_service_ids.is_empty())
+    {
+        let capabilities: serde_json::Value = client
+            .call(method::V2_CAPABILITIES, serde_json::json!({}))
+            .await
+            .context("无法核实 crosslaned 是否支持模型映射排除服务，已阻止发布")?;
+        if !capabilities["features"].as_array().is_some_and(|features| {
+            features.iter().any(|feature| {
+                feature == crosslane_ipc::protocol::MODEL_MAPPING_SERVICE_EXCLUSIONS_FEATURE
+            })
+        }) {
+            anyhow::bail!("当前 crosslaned 不支持模型映射排除服务。请先升级 crosslaned 再发布配置");
+        }
+    }
+    Ok(())
+}
+
 async fn mutate_config(
     client: &mut AdminClient,
     mutate: impl FnOnce(&mut toml::map::Map<String, toml::Value>) -> Result<()>,
@@ -2198,6 +2227,7 @@ async fn mutate_config_with(
     let config: crosslane_core::config::Config =
         toml::from_str(&output).context("修改后的配置无法解析")?;
     config.validate().context("修改后的配置校验失败")?;
+    ensure_mapping_exclusions_supported(client, &config).await?;
     crosslane_store::atomic::write_bytes_atomically(&path, output.as_bytes(), Some(0o600)).await?;
     reload_edited_config(client, &path, raw.as_bytes(), force).await?;
     Ok(())
@@ -2854,6 +2884,8 @@ pub async fn reload_config(client: &mut AdminClient, force: bool) -> Result<Conf
     let _config_lock = crosslane_store::atomic::lock_file_exclusive(&path)
         .await
         .with_context(|| format!("锁定配置文件 {} 失败", path.display()))?;
+    let configured = crosslane_store::config_loader::load_config(&path).await?;
+    ensure_mapping_exclusions_supported(client, &configured).await?;
     reload_forced_while_locked(client, force).await
 }
 
@@ -2893,7 +2925,10 @@ pub async fn validate_config(file: Option<&str>, json: bool) -> Result<()> {
     }
 }
 
-async fn validate_config_path(path: &Path, require_file: bool) -> Result<()> {
+async fn validate_config_path(
+    path: &Path,
+    require_file: bool,
+) -> Result<crosslane_core::config::Config> {
     if require_file {
         let metadata = tokio::fs::metadata(&path)
             .await
@@ -2908,7 +2943,7 @@ async fn validate_config_path(path: &Path, require_file: bool) -> Result<()> {
     config
         .validate()
         .with_context(|| format!("{} 配置校验失败", path.display()))?;
-    Ok(())
+    Ok(config)
 }
 
 pub async fn edit_config(
@@ -2940,7 +2975,12 @@ async fn edit_full_config(client: &mut AdminClient, json: bool, force: bool) -> 
             .with_context(|| format!("编辑器失败且原配置回滚失败：{error}"))?;
         return Err(error.context("编辑器失败，磁盘文件已回滚"));
     }
-    if let Err(error) = validate_config_path(&path, true).await {
+    let validation = async {
+        let config = validate_config_path(&path, true).await?;
+        ensure_mapping_exclusions_supported(client, &config).await
+    }
+    .await;
+    if let Err(error) = validation {
         crosslane_store::atomic::write_bytes_atomically(&path, &original, Some(0o600)).await?;
         return Err(error.context("配置无效，磁盘文件已回滚"));
     }
@@ -3017,6 +3057,7 @@ async fn edit_config_module(
         return Ok(());
     }
 
+    ensure_mapping_exclusions_supported(client, &toml::from_str(&output)?).await?;
     crosslane_store::atomic::write_bytes_atomically(&path, output.as_bytes(), Some(0o600)).await?;
     let result = reload_edited_config(client, &path, original.as_bytes(), force).await?;
     if json {
@@ -3222,6 +3263,7 @@ pub async fn reset_config(
         )?,
     };
 
+    ensure_mapping_exclusions_supported(client, &toml::from_str(&reset)?).await?;
     let backup_file = write_config_backup(&path, &original).await?;
     crosslane_store::atomic::write_bytes_atomically(&path, reset.as_bytes(), Some(0o600)).await?;
     let result: ConfigReloadResult = match reload_config_while_locked(client).await {
@@ -3825,27 +3867,120 @@ pub async fn show_model_resolution(
     Ok(())
 }
 
+fn mapping_service<'a>(
+    config: &'a crosslane_core::config::Config,
+    selector: &str,
+) -> Result<&'a crosslane_core::config::ProxyServiceConfig> {
+    index_by_id_or_name(&config.proxy_service, selector, |s| {
+        (Some(&s.id), Some(&s.name))
+    })
+    .map(|index| &config.proxy_service[index])
+    .context("找不到代理服务，请用 crosslane service list 核对名称或 ID")
+}
+
+// Resolve against the locked TOML snapshot so that a concurrent service
+// rename cannot cause us to save a stale name or bind the wrong service.
+fn mapping_service_ids(
+    config: &toml::map::Map<String, toml::Value>,
+    flag: &str,
+    selectors: &[String],
+) -> Result<Vec<String>> {
+    let services = config
+        .get("proxy_service")
+        .and_then(toml::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut ids = Vec::new();
+    for (position, selector) in selectors.iter().enumerate() {
+        let id = config_entry_index(services, selector)
+            .and_then(|index| services[index].get("id"))
+            .and_then(toml::Value::as_str)
+            .with_context(|| {
+                format!(
+                    "{flag} 第 {} 项找不到对应服务，请用 crosslane service list 核对名称或 ID",
+                    position + 1
+                )
+            })?;
+        if !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ids)
+}
+
 pub async fn run_model_map(
     client: &mut AdminClient,
     command: ModelMapCommand,
     json: bool,
 ) -> Result<()> {
     match command {
-        ModelMapCommand::List { provider } => {
+        ModelMapCommand::List {
+            provider,
+            service,
+            exclude_service,
+        } => {
             let config = effective_config(client).await?;
-            let mut rules = config.model_mapping;
-            if let Some(provider) = provider.as_deref().filter(|id| *id != "all") {
+            let provider = provider.as_deref().filter(|id| *id != "all");
+            let matches_provider = |rule: &crosslane_core::config::ModelMappingRule, id: &str| {
+                if rule.providers.is_empty() {
+                    id == "kiro"
+                } else {
+                    rule.providers.iter().any(|item| item == id)
+                }
+            };
+            let mut rules = config.model_mapping.iter().collect::<Vec<_>>();
+            if let Some(provider) = provider {
+                rules.retain(|rule| matches_provider(rule, provider));
+            }
+            if let Some(selector) = service.as_deref().or(exclude_service.as_deref()) {
+                let selected = mapping_service(&config, selector)?;
+                if !json {
+                    println!("代理服务  {}", selected.name);
+                }
+                let allowed = config.allowed_providers_for_service(selected);
                 rules.retain(|rule| {
-                    if rule.providers.is_empty() {
-                        provider == "kiro"
-                    } else {
-                        rule.providers.iter().any(|item| item == provider)
+                    if exclude_service.is_some() {
+                        return rule.excluded_service_ids.contains(&selected.id);
                     }
+                    rule.matches_service(Some(&selected.id))
+                        && allowed.iter().any(|id| {
+                            provider.is_none_or(|p| p == *id) && matches_provider(rule, id)
+                        })
                 });
             }
             rules.sort_by_key(|rule| rule.priority);
+            let names = config
+                .proxy_service
+                .iter()
+                .map(|s| (s.id.as_str(), s.name.as_str()))
+                .collect::<BTreeMap<_, _>>();
+            let service_names = |ids: &[String]| {
+                ids.iter()
+                    .map(|id| {
+                        let name = names.get(id.as_str()).copied().unwrap_or(id);
+                        // Show the stable selector when the name alone is ambiguous.
+                        if !json
+                            && (name == "*"
+                                || name.contains(',')
+                                || (name != id && names.contains_key(name)))
+                        {
+                            format!("{name} ({id})")
+                        } else {
+                            name.to_owned()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
             if json {
-                print_json(&rules)
+                let mut output = Vec::with_capacity(rules.len());
+                for rule in rules {
+                    let mut item = serde_json::to_value(rule)?;
+                    item["service_names"] = serde_json::json!(service_names(&rule.service_ids));
+                    item["excluded_service_names"] =
+                        serde_json::json!(service_names(&rule.excluded_service_ids));
+                    output.push(item);
+                }
+                print_json(&output)
             } else {
                 for rule in rules {
                     let credits = rule
@@ -3858,7 +3993,7 @@ pub async fn run_model_map(
                         .map(|schedule| schedule.mode.as_str())
                         .unwrap_or("全天");
                     println!(
-                        "[{:>3}] {:<24} {:<11} {} -> {}  provider={} service={}  {}  {}{}",
+                        "[{:>3}] {:<24} {:<11} {} -> {}  provider={} service={}{}  {}  {}{}",
                         rule.priority,
                         rule.name,
                         rule.kind,
@@ -3872,7 +4007,15 @@ pub async fn run_model_map(
                         if rule.service_ids.is_empty() {
                             "*".into()
                         } else {
-                            rule.service_ids.join(",")
+                            service_names(&rule.service_ids).join(",")
+                        },
+                        if rule.excluded_service_ids.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " exclude-service={}",
+                                service_names(&rule.excluded_service_ids).join(",")
+                            )
                         },
                         credits,
                         schedule,
@@ -3892,10 +4035,15 @@ pub async fn run_model_map(
             below_credits_percent,
             api_key_ids,
             providers,
-            service_ids,
+            services,
+            excluded_services,
             disabled,
         } => {
-            mutate_config_array(client, "model_mapping", |array| {
+            mutate_config(client, |config| {
+                let service_ids = mapping_service_ids(config, "--service", &services)?;
+                let excluded_service_ids =
+                    mapping_service_ids(config, "--exclude-service", &excluded_services)?;
+                let array = config_array_mut(config, "model_mapping")?;
                 if array.iter().any(|value| named_value_matches(value, &name)) {
                     return Err(anyhow!("model mapping already exists: {name}"));
                 }
@@ -3923,6 +4071,12 @@ pub async fn run_model_map(
                 }
                 if !service_ids.is_empty() {
                     table.insert("service_ids".into(), string_array_value(&service_ids));
+                }
+                if !excluded_service_ids.is_empty() {
+                    table.insert(
+                        "excluded_service_ids".into(),
+                        string_array_value(&excluded_service_ids),
+                    );
                 }
                 // Missing schedule means always active. A credits threshold
                 // naturally stops matching after the upstream monthly quota
@@ -3953,8 +4107,10 @@ pub async fn run_model_map(
             clear_api_keys,
             providers,
             clear_providers,
-            service_ids,
+            services,
             clear_services,
+            excluded_services,
+            clear_excluded_services,
             enable,
             disable,
         } => {
@@ -3971,14 +4127,20 @@ pub async fn run_model_map(
                 && !clear_api_keys
                 && providers.is_empty()
                 && !clear_providers
-                && service_ids.is_empty()
+                && services.is_empty()
                 && !clear_services
+                && excluded_services.is_empty()
+                && !clear_excluded_services
                 && !enable
                 && !disable
             {
                 return Err(anyhow!("没有指定修改项；请至少提供一个 edit 选项"));
             }
-            mutate_config_array(client, "model_mapping", |array| {
+            mutate_config(client, |config| {
+                let service_ids = mapping_service_ids(config, "--service", &services)?;
+                let excluded_service_ids =
+                    mapping_service_ids(config, "--exclude-service", &excluded_services)?;
+                let array = config_array_mut(config, "model_mapping")?;
                 let table = find_named_table_mut(array, &name, "model mapping")?;
                 replace_optional_string(table, "name", rename.as_deref());
                 replace_optional_string(table, "type", kind.as_deref());
@@ -4018,6 +4180,14 @@ pub async fn run_model_map(
                     table.remove("service_ids");
                 } else if !service_ids.is_empty() {
                     table.insert("service_ids".into(), string_array_value(&service_ids));
+                }
+                if clear_excluded_services {
+                    table.remove("excluded_service_ids");
+                } else if !excluded_service_ids.is_empty() {
+                    table.insert(
+                        "excluded_service_ids".into(),
+                        string_array_value(&excluded_service_ids),
+                    );
                 }
                 if enable || disable {
                     table.insert("enabled".into(), toml::Value::Boolean(enable));
@@ -4074,12 +4244,25 @@ pub async fn run_model_map(
             service,
         } => {
             let config = effective_config(client).await?;
+            let service = service
+                .as_deref()
+                .map(|selector| mapping_service(&config, selector))
+                .transpose()?;
+            if let Some(service) = service {
+                if !service.enabled
+                    || !config
+                        .allowed_providers_for_service(service)
+                        .contains(&provider.as_str())
+                {
+                    anyhow::bail!("代理服务已停用或不允许该提供源");
+                }
+            }
             let route = crosslane_translate::model::map_model_for_provider(
                 &model,
                 &config.model_mapping,
                 crosslane_translate::model::ModelMappingContext {
                     provider_id: &provider,
-                    service_id: service.as_deref(),
+                    service_id: service.map(|s| s.id.as_str()),
                     api_key_id: api_key.as_deref(),
                     remaining_percent: remaining_credits_percent,
                 },
@@ -4093,13 +4276,14 @@ pub async fn run_model_map(
             );
             if json {
                 print_json(&serde_json::json!({
-                    "provider":provider,"service":service,
+                    "provider":provider,"service":service.map(|s| &s.id),
+                    "service_name":service.map(|s| &s.name),
                     "input":route.original,"matched_rule":route.rule,"result":route.mapped
                 }))
             } else {
                 println!("提供源    {provider}");
                 if let Some(service) = service {
-                    println!("代理服务  {service}");
+                    println!("代理服务  {} ({})", service.name, service.id);
                 }
                 println!("输入      {}", route.original);
                 println!("命中      {}", route.rule.as_deref().unwrap_or("(无规则)"));

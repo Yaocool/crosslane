@@ -249,7 +249,9 @@ Copilot API 地址优先使用账号 token 返回的 endpoint；仅当缺失且�
             "`crosslane pool --provider kiro --model <模型> --explain` 展示 Kiro 账号可调度性、排队和三因子评分；省略 --provider 聚合全部来源。`--provider copilot` 展示 Copilot 账号认证状态及已发现模型，可用 --model 检查某个模型；--explain 不提供 Kiro 式评分。两者均可 --watch；Kiro 评分原理见 `crosslane guide balance`。"
         }
         "model-map" => {
-            "模型映射按 priority 从小到大匹配；Kiro/Copilot 都可用 `--provider <ID>` 指定规则范围。add 省略来源时为 Kiro-only，edit 省略时保留原有范围。source_models 支持 `*`；replace/alias 选首个目标，loadbalance 按 weights 随机。`--below-credits-percent` 仅适用于 Kiro，不能与 Copilot 规则或跨来源目标组合。用 `model-map list/test --provider copilot` 核对 Copilot 映射；跨来源映射另需显式开启 provider 的 allow_cross_provider_fallback。"
+            "模型映射按 priority 从小到大匹配。Kiro/Copilot 都可用 `--provider <ID>` 指定规则范围。add 省略来源时为 Kiro-only，edit 省略时保留原有范围。source_models 支持 `*`。replace/alias 选首个目标，loadbalance 按 weights 随机。`--below-credits-percent` 仅适用于 Kiro，不能与 Copilot 规则或跨来源目标组合。用 `model-map list/test --provider copilot` 核对 Copilot 映射。跨来源映射另需显式开启 provider 的 allow_cross_provider_fallback。\n\
+             服务可以用名称或 ID 指定。用 `crosslane model-map list --service team-api` 查看服务范围内的规则，用 `crosslane model-map list --exclude-service team-api` 查看明确排除它的规则。列表显示当前服务名称，--json 同时保留 ID。\n\
+             add/edit 的 --service 限定生效范围，--exclude-service 让指定服务跳过本规则，继续匹配后续规则。排除优先。用 `crosslane model-map edit fast --exclude-service team-api,dev` 替换排除名单，--clear-excluded-services 清空排除名单。--clear-services 只清空白名单。"
         }
         "sso" => {
             r#"本主题仅适用于 Kiro 的 IAM Identity Center SSO；GitHub Copilot（即使组织登录经过 Azure SSO）请使用 `crosslane guide copilot` 和 Device Flow，不使用 `account add-sso`。先在配置中设置 `[sso] start_url = "https://..."`。单账号：`printf '%s\n' "$PASSWORD" | crosslane account add-sso --email user@example.com --password-stdin`。

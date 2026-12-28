@@ -337,6 +337,14 @@ fn invalid_edits_and_scheduler_only_tasks_fail_before_runtime_setup() {
         &["model-map", "edit", "rule"][..],
         &[
             "model-map",
+            "list",
+            "--service",
+            "team",
+            "--exclude-service",
+            "team",
+        ][..],
+        &[
+            "model-map",
             "edit",
             "rule",
             "--weight",
@@ -358,6 +366,14 @@ fn invalid_edits_and_scheduler_only_tasks_fail_before_runtime_setup() {
             "--service",
             "svc_test",
             "--clear-services",
+        ][..],
+        &[
+            "model-map",
+            "edit",
+            "rule",
+            "--exclude-service",
+            "svc_test",
+            "--clear-excluded-services",
         ][..],
         &[
             "model-map",

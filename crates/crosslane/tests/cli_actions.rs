@@ -911,6 +911,209 @@ async fn model_mapping_all_scope_preserves_every_rule() {
 }
 
 #[tokio::test]
+async fn model_map_manages_service_exclusions_independently_of_the_allowlist() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("config.toml");
+    let mut initial = "[[api_key]]\nid='ak'\nname='test'\nkey='sk-test'\n".to_owned();
+    for (id, name, port) in [
+        ("svc_c", "svc_a", 6203),
+        ("svc_a", "研发组", 6201),
+        ("svc_b", "team B", 6202),
+    ] {
+        initial.push_str(&format!(
+            "[[proxy_service]]\nid='{id}'\nname='{name}'\nhost='127.0.0.1'\nport={port}\napi_key_ids=['ak']\n"
+        ));
+    }
+    fs::write(&file, &initial).unwrap();
+    let path = json!({"config_file":file,"accounts_file":"","daily_file":"","stats_file":"","admin_socket":""});
+    let supported =
+        json!({"features":[crosslane_ipc::protocol::MODEL_MAPPING_SERVICE_EXCLUSIONS_FEATURE]});
+    let reload = json!({"applied":true,"needs_restart":[]});
+    let add = [
+        "model-map",
+        "add",
+        "--name",
+        "fast",
+        "--source",
+        "*",
+        "--target",
+        "target",
+        "--service",
+        "研发组,svc_b,team B",
+        "--exclude-service",
+        "svc_a,team B",
+        "--exclude-service",
+        "svc_c",
+    ];
+    let (output, requests) = run(&add, vec![path.clone(), json!({"features":[]})]).await;
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("升级 crosslaned"));
+    assert_eq!(requests[1].method, method::V2_CAPABILITIES);
+    assert_eq!(fs::read_to_string(&file).unwrap(), initial);
+
+    for (args, allowed, excluded) in [
+        (
+            &add[..],
+            &["svc_a", "svc_b"][..],
+            &["svc_a", "svc_b", "svc_c"][..],
+        ),
+        (
+            &["model-map", "edit", "fast", "--exclude-service", "研发组"],
+            &["svc_a", "svc_b"],
+            &["svc_a"],
+        ),
+        (
+            &["model-map", "edit", "fast", "--clear-services"],
+            &[],
+            &["svc_a"],
+        ),
+        (
+            &["model-map", "edit", "fast", "--service", "team B"],
+            &["svc_b"],
+            &["svc_a"],
+        ),
+        (
+            &["model-map", "edit", "fast", "--clear-excluded-services"],
+            &["svc_b"],
+            &[],
+        ),
+    ] {
+        let mut replies = vec![path.clone()];
+        if !excluded.is_empty() {
+            replies.push(supported.clone());
+        }
+        replies.push(reload.clone());
+        let (output, requests) = run(args, replies).await;
+        assert_success(&output);
+        assert_eq!(requests.last().unwrap().method, method::CONFIG_RELOAD);
+        let config: crosslane_core::config::Config =
+            toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(config.model_mapping[0].service_ids, allowed);
+        assert_eq!(config.model_mapping[0].excluded_service_ids, excluded);
+        if args == add {
+            let (output, requests) = run(
+                &["config", "reload"],
+                vec![path.clone(), json!({"features":[]})],
+            )
+            .await;
+            assert!(!output.status.success());
+            assert!(stderr(&output).contains("升级 crosslaned"));
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1].method, method::V2_CAPABILITIES);
+        }
+    }
+    let before = fs::read_to_string(&file).unwrap();
+    for flag in ["--service", "--exclude-service"] {
+        let (output, requests) = run(
+            &["model-map", "edit", "fast", flag, "研发组,unknown-input"],
+            vec![path.clone()],
+        )
+        .await;
+        assert!(!output.status.success());
+        assert!(stderr(&output).contains(flag));
+        assert!(!stderr(&output).contains("unknown-input"));
+        assert_eq!(requests.len(), 1);
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn model_map_list_and_test_show_service_exclusions() {
+    let config = json!({"path":"", "raw":"", "effective_json":{
+        "api_key":[{"id":"ak","name":"test","key":"sk-test"}],
+        "proxy_service":[
+            {"id":"svc_a","name":"primary","host":"127.0.0.1","port":6201,"api_key_ids":["ak"]},
+            {"id":"svc_b","name":"other","host":"127.0.0.1","port":6202,"api_key_ids":["ak"]}
+        ],
+        "model_mapping":[
+            {"name":"fast","type":"replace","source_models":["*"],"target_models":["target"],
+             "excluded_service_ids":["svc_a"]},
+            {"name":"team","type":"alias","source_models":["alias"],"target_models":["other"],
+             "service_ids":["svc_a"]},
+            {"name":"global","type":"alias","source_models":["general"],"target_models":["other"]},
+            {"name":"copilot-only","type":"alias","source_models":["other"],"target_models":["other"],
+             "providers":["copilot"]}
+        ]
+    }});
+    let (output, _) = run_human(&["model-map", "list"], vec![config.clone()]).await;
+    assert_success(&output);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("exclude-service=primary"));
+    assert!(text.contains("provider=kiro service=primary"));
+    assert!(!text.contains("svc_a"));
+    let (output, _) = run(&["model-map", "list"], vec![config.clone()]).await;
+    assert_success(&output);
+    let rules: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rules[0]["excluded_service_ids"], json!(["svc_a"]));
+    assert_eq!(rules[0]["excluded_service_names"], json!(["primary"]));
+    assert_eq!(rules[1]["service_ids"], json!(["svc_a"]));
+    assert_eq!(rules[1]["service_names"], json!(["primary"]));
+    for (args, expected) in [
+        (vec!["--service", "primary"], vec!["team", "global"]),
+        (vec!["--service", "svc_a"], vec!["team", "global"]),
+        (vec!["--service", "other"], vec!["fast", "global"]),
+        (vec!["--exclude-service", "primary"], vec!["fast"]),
+        (
+            vec!["--service", "primary", "--provider", "copilot"],
+            vec![],
+        ),
+    ] {
+        let mut command = vec!["model-map", "list"];
+        command.extend(args);
+        let (output, _) = run(&command, vec![config.clone()]).await;
+        assert_success(&output);
+        let rules: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            rules
+                .iter()
+                .map(|r| r["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected,
+            "{command:?}"
+        );
+    }
+    for args in [
+        &["model-map", "list", "--service", "unknown-input"][..],
+        &["model-map", "test", "source", "--service", "unknown-input"],
+        &[
+            "model-map",
+            "test",
+            "source",
+            "--service",
+            "primary",
+            "--provider",
+            "copilot",
+        ],
+    ] {
+        let (output, _) = run(args, vec![config.clone()]).await;
+        assert!(!output.status.success(), "{args:?}");
+        assert!(!stderr(&output).contains("unknown-input"));
+    }
+    let (output, _) = run_human(
+        &["model-map", "test", "source", "--service", "svc_a"],
+        vec![config.clone()],
+    )
+    .await;
+    assert_success(&output);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("primary (svc_a)"));
+    for (service, id, name, expected) in [
+        ("primary", "svc_a", "primary", None),
+        ("svc_b", "svc_b", "other", Some("fast")),
+    ] {
+        let (output, _) = run(
+            &["model-map", "test", "source", "--service", service],
+            vec![config.clone()],
+        )
+        .await;
+        assert_success(&output);
+        let route: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(route["matched_rule"], json!(expected));
+        assert_eq!(route["service"], id);
+        assert_eq!(route["service_name"], name);
+    }
+}
+
+#[tokio::test]
 async fn editing_resources_does_not_take_permission_changes_from_shell_defaults() {
     let initial = r#"
 [[provider]]

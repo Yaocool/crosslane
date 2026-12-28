@@ -295,6 +295,31 @@ Crosslane 在内存中按服务、API key 和来源保存原生 Copilot 响应�
 自动均衡使用服务与 Key 已允许的来源范围。用日志事件 `upstream.provider.selected` 和
 `upstream.provider.failover` 配合 `trace_id` 查看均衡与切换过程。
 
+### 按服务名称查看和修改模型映射
+
+用 `crosslane service list` 查看服务名称。以下示例让 `team-api` 和 `dev` 跳过已有规则
+`to-terra`，再分别查看 `team-api` 范围内的规则和明确排除它的规则。
+
+```bash
+crosslane model-map edit to-terra --exclude-service team-api,dev
+crosslane model-map list --service team-api
+crosslane model-map list --exclude-service team-api
+crosslane model-map test claude-sonnet-4.6 --service team-api
+```
+
+`add` 和 `edit` 的 `--service`、`--exclude-service` 都接受服务名称或 ID，可重复传入或用逗号分隔。
+同一参数可以混用两者。名称含空格时加引号，含逗号时请用 ID。名称与其他服务 ID 相同时，ID 优先。
+输入会解析为 `[[model_mapping]]` 中的 `service_ids` 和 `excluded_service_ids`，服务改名后规则仍然生效。
+编辑时只替换传入的名单，未指定的名单保持不变。
+
+`list` 显示当前服务名称，`--json` 保留 ID 并返回 `service_names` 和 `excluded_service_names`。
+`list --service` 按服务和允许的提供源筛选，包含适用的全局规则。实际命中情况用 `test` 检查。
+排除优先于 `--service` 白名单。被排除的服务继续按优先级匹配后续规则。
+省略白名单时，新增服务也适用该规则。测试绑定多个 Key 的服务时，另加 `--api-key KEY_ID`。
+
+用 `crosslane model-map edit to-terra --clear-excluded-services` 清空排除名单。
+`--clear-services` 只清空白名单。请先升级 `crosslaned`，旧版可能忽略排除名单。
+
 ### 客户端鉴权
 
 服务只接受已绑定的客户端 Key。生成接口还会检查客户端产品 User-Agent。接入其他客户端时，

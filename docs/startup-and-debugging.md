@@ -349,6 +349,37 @@ Explicit cross-provider mappings still require the source provider's
 allowed by the service and key. Correlate `upstream.provider.selected` and
 `upstream.provider.failover` log events with `trace_id` to inspect decisions.
 
+### View and edit model mappings by service name
+
+Find service names with `crosslane service list`. This example excludes `team-api`
+and `dev` from the existing `to-terra` rule, then lists rules in scope for
+`team-api` and rules that explicitly exclude it.
+
+```bash
+crosslane model-map edit to-terra --exclude-service team-api,dev
+crosslane model-map list --service team-api
+crosslane model-map list --exclude-service team-api
+crosslane model-map test claude-sonnet-4.6 --service team-api
+```
+
+For `add` and `edit`, both `--service` and `--exclude-service` accept a mix of names
+and IDs, repeated or comma-separated. Quote names containing spaces. Use the ID
+for names containing commas. An exact ID takes precedence over another service's
+name. The CLI stores `service_ids` and `excluded_service_ids` in `[[model_mapping]]`
+so renaming a service preserves its rules. Editing replaces only the lists supplied.
+
+`list` displays current names. With `--json`, it preserves IDs and adds
+`service_names` and `excluded_service_names`. `list --service` filters by service
+and allowed providers, including applicable global rules. Use `test` to check
+which rule matches a request. Exclusions take precedence over the
+`--service` allowlist. An excluded service continues to the next matching rule
+in priority order. With no allowlist, new services are included by default.
+Add `--api-key KEY_ID` when testing a service with multiple keys.
+
+Use `crosslane model-map edit to-terra --clear-excluded-services` to clear
+exclusions. `--clear-services` clears only the allowlist. Upgrade `crosslaned`
+first because older versions may silently ignore exclusions.
+
 ### Client authentication
 
 A service accepts only its bound client keys. Generation routes also enforce
