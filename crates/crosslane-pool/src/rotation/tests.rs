@@ -32,9 +32,25 @@ fn roster(count: usize) -> Vec<Member> {
         .collect()
 }
 
+// Explicit historical policy for scenarios which depend on the original
+// 180/150 strict calendar. Exercise the shipped defaults separately.
+pub(crate) fn strict_rotation() -> RotationConfig {
+    RotationConfig {
+        active_minutes: 180,
+        rest_minutes: 150,
+        batch_interval_minutes: 30,
+        shortage_policy: ShortagePolicy::Strict,
+        prefer_continuity: false,
+        allow_shift_extension: false,
+        max_shift_extension_minutes: 30,
+        ..Default::default()
+    }
+}
+
 fn automatic() -> UntaggedConfig {
     let mut config = UntaggedConfig {
         mode: UntaggedMode::Enforce,
+        rotation: strict_rotation(),
         ..Default::default()
     };
     config.claude.sustained_load.max_swaps_per_batch = 0;
@@ -98,6 +114,7 @@ fn trials(r: &mut Rotation, at: u64, data: &[Member], model: &str) -> Vec<Permit
 }
 
 mod continuity;
+mod defaults;
 mod handoffs;
 mod incidents;
 mod ownership;

@@ -1,10 +1,21 @@
 //! Expand the short form at the configuration boundary. Runtime, preview,
 //! persistence and reload all consume the same validated policy.
-use super::{PartialMode, UntaggedConfig};
+use super::{PartialMode, RotationConfig, UntaggedConfig};
 use serde::{de::Error, Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
 
 type Table = Map<String, Value>;
+
+/// Canonical paths already set by a scheduling table, including those derived
+/// from shorthand. For migrations only. This neither fills unrelated serde
+/// defaults nor replaces validation of the complete configuration.
+pub fn expanded_scheduling_fields(mut policy: Value) -> Result<Value, String> {
+    let fields = policy
+        .as_object_mut()
+        .ok_or("pool.scheduling must be a table")?;
+    expand(fields)?;
+    Ok(policy)
+}
 
 pub(in crate::config) fn read_policy<'de, D: Deserializer<'de>>(
     input: D,
@@ -46,6 +57,7 @@ fn expand(fields: &mut Table) -> Result<(), String> {
 
 fn expand_rotation(fields: &mut Table) -> Result<(), String> {
     for key in [
+        "active_minutes",
         "rest_minutes",
         "batch_interval_minutes",
         "shortage_policy",
@@ -53,21 +65,35 @@ fn expand_rotation(fields: &mut Table) -> Result<(), String> {
         "emergency_rest_minutes",
     ]
     .into_iter()
-    .chain(super::RotationConfig::CONTINUITY_FIELDS)
+    .chain(RotationConfig::CONTINUITY_FIELDS)
     {
         if let Some(value) = fields.remove(key) {
             set(child(fields, "rotation")?, key, value)?;
         }
     }
-    let Some(active) = fields.remove("active_minutes") else {
+    let Some(rotation) = fields.get_mut("rotation") else {
         return Ok(());
     };
-    let rotation = child(fields, "rotation")?;
+    let rotation = rotation
+        .as_object_mut()
+        .ok_or("pool.scheduling.rotation must be a table")?;
+    if rotation.get("shortage_policy").and_then(Value::as_str) == Some("strict") {
+        // Preserve the non-emergency behavior of explicit strict policies.
+        // Explicit switches remain available if the policy is later changed.
+        for key in ["prefer_continuity", "allow_shift_extension"] {
+            rotation.entry(key).or_insert(Value::Bool(false));
+        }
+    }
+    if !rotation.contains_key("active_minutes") {
+        preserve_legacy_shift(rotation);
+    }
+    let Some(active) = rotation.get("active_minutes") else {
+        return Ok(());
+    };
     let work = active
         .as_u64()
         .filter(|&n| n > 0)
         .ok_or("pool.scheduling.active_minutes must be a positive integer")?;
-    set(rotation, "active_minutes", active)?;
     // Keep the preparation and handoff windows inside a short shift.
     if work <= 5 {
         for k in ["prepare_minutes", "near_handoff_minutes"] {
@@ -83,6 +109,26 @@ fn expand_rotation(fields: &mut Table) -> Result<(), String> {
         json!(batch)
     });
     Ok(())
+}
+
+/// A previously valid interval or preparation window can cease to fit when
+/// the default shift gets shorter. Only retain the previous duration if it
+/// actually satisfies that constraint. Never rewrite an explicit duration.
+fn preserve_legacy_shift(rotation: &mut Table) {
+    const PREVIOUS: u64 = 180;
+    let current = RotationConfig::default().active_minutes;
+    let window_needs_previous = ["prepare_minutes", "near_handoff_minutes"]
+        .iter()
+        .filter_map(|key| rotation.get(*key).and_then(Value::as_u64))
+        .any(|minutes| (current..PREVIOUS).contains(&minutes));
+    let batch_needs_previous = rotation.get("handoff").and_then(Value::as_str) != Some("batch")
+        && rotation
+            .get("batch_interval_minutes")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n != 0 && !current.is_multiple_of(n) && PREVIOUS.is_multiple_of(n));
+    if window_needs_previous || batch_needs_previous {
+        rotation.insert("active_minutes".into(), json!(PREVIOUS));
+    }
 }
 
 fn expand_claude(fields: &mut Table) -> Result<(), String> {

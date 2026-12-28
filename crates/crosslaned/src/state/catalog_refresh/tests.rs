@@ -373,6 +373,68 @@ async fn a_manual_leader_and_queued_timer_member_share_one_real_observation() {
 }
 
 #[tokio::test]
+async fn rotation_reload_preserves_pending_catalog_throttle_and_scoped_cooldown() {
+    let server = MockServer::start().await;
+    let started = Arc::new(Notify::new());
+    let invoked = Arc::clone(&started);
+    Mock::given(method("POST"))
+        .and(path("/management"))
+        .respond_with(move |_: &wiremock::Request| {
+            invoked.notify_one();
+            ResponseTemplate::new(429).insert_header("Retry-After", "601")
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (_dir, state, account) = fixture(&server, UntaggedMode::Enforce).await;
+    let pool = state.pool();
+    let refresh = &state.catalog_refresh;
+    let revision = refresh.revision();
+    let sweep = refresh.wait();
+    tokio::pin!(sweep);
+    let now = scheduling_time_ms();
+    let ids = HashSet::from([account.id.clone()]);
+    assert_eq!(refresh.claim_scoped(&ids, now, 15_000).len(), 1);
+    let pending = state.discover_account_models(&pool, &account);
+    tokio::pin!(pending);
+    tokio::select! {
+        biased;
+        _ = started.notified() => {},
+        result = &mut pending => panic!("discovery finished early: {result:?}"),
+    }
+
+    let mut next = state.runtime_config_snapshot();
+    let rotation = &mut next.pool.untagged.as_mut().unwrap().rotation;
+    rotation.active_minutes += 60;
+    rotation.allow_shift_extension = false;
+    state.apply_config_transaction(&next).await.unwrap();
+    assert_eq!(
+        state.runtime_config_snapshot().pool.untagged,
+        next.pool.untagged
+    );
+    assert_eq!(refresh.revision(), revision);
+    assert!(futures::poll!(&mut sweep).is_pending());
+    assert!(refresh.claim_scoped(&ids, now + 1, 15_000).is_empty());
+    let error = pending.await.unwrap_err();
+    assert_eq!(error.status, Some(429));
+    assert_eq!(error.cooldown_ms(), Some(601_000));
+    assert!(!refresh.retry_ready(&account, now + 600_000));
+    assert!(state
+        .discover_account_models(&pool, &account)
+        .await
+        .is_err());
+
+    // A simultaneous catalog policy change must still fence old results.
+    let policy = next.pool.untagged.as_mut().unwrap();
+    policy.rotation.active_minutes -= 60;
+    policy.catalog.refresh_seconds += 1;
+    state.apply_config_transaction(&next).await.unwrap();
+    assert_ne!(refresh.revision(), revision);
+    assert!(futures::poll!(&mut sweep).is_ready());
+    assert!(!refresh.retry_ready(&account, now + 600_000));
+}
+
+#[tokio::test]
 async fn two_throttled_accounts_reduce_the_page_rate_without_marking_claude_absent() {
     let server = MockServer::start().await;
     let (_dir, state, first) = fixture(&server, UntaggedMode::Enforce).await;

@@ -41,6 +41,7 @@ fn fixed(size: usize, limit: usize) -> Config {
     let mut cfg = Config::default();
     let policy = cfg.pool.untagged.insert(UntaggedConfig {
         mode: UntaggedMode::Enforce,
+        rotation: crate::rotation::strict_rotation(),
         ..Default::default()
     });
     policy.rotation.reserve_ratio = 0.0;

@@ -330,7 +330,7 @@ impl Rotation {
                 w.load.record(now, w.sent, &self.policy);
             }
         }
-        self.dirty |= w.tick(now, self.policy.rest_ms(&self.calendar));
+        self.dirty |= w.tick(now, self.calendar.last_rest_ms);
         if w.generation == hold.generation
             && w.working()
             && w.handles(&hold.model)

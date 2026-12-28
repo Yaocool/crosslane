@@ -52,6 +52,24 @@ fn checksum(schema: u32, sequence: u64, state: &serde_json::Value) -> io::Result
     Ok(format!("{:x}", Sha256::digest(&bytes)))
 }
 
+// Schema 1 omitted these three values when they equalled the former
+// defaults. Hydrate only after the checkpoint checksum has been verified. Fresh configuration
+// has different defaults, and new snapshots always write all three values.
+fn decode_checkpoint(mut state: serde_json::Value) -> serde_json::Result<Durable> {
+    for path in ["/rotation/policy/rotation", "/last_enforced/rotation"] {
+        if let Some(rotation) = state.pointer_mut(path).and_then(|v| v.as_object_mut()) {
+            rotation.entry("prefer_continuity").or_insert(false.into());
+            rotation
+                .entry("allow_shift_extension")
+                .or_insert(false.into());
+            rotation
+                .entry("max_shift_extension_minutes")
+                .or_insert(30.into());
+        }
+    }
+    serde_json::from_value(state)
+}
+
 pub(super) struct Store {
     path: PathBuf,
     journal: PathBuf,
@@ -251,7 +269,7 @@ impl Store {
             if env.sequence < sequence.unwrap_or_default() {
                 continue;
             }
-            if let Ok(state) = serde_json::from_value::<Durable>(env.state) {
+            if let Ok(state) = decode_checkpoint(env.state) {
                 if best.as_ref().is_none_or(|(n, _)| env.sequence > *n) {
                     best = Some((env.sequence, state));
                 }
@@ -304,5 +322,34 @@ impl Store {
             self.initialized.store(true, Ordering::Release);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omitted_checkpoint_flags_keep_the_old_policy_without_changing_new_snapshots() {
+        let state = Durable {
+            last_enforced: Some(UntaggedConfig::default()),
+            ..Default::default()
+        };
+        let mut image = serde_json::to_value(&state).unwrap();
+        let restored = decode_checkpoint(image.clone()).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), image);
+        for path in ["/rotation/policy/rotation", "/last_enforced/rotation"] {
+            let rotation = image.pointer_mut(path).unwrap().as_object_mut().unwrap();
+            rotation.remove("prefer_continuity");
+            rotation.remove("allow_shift_extension");
+            rotation.remove("max_shift_extension_minutes");
+        }
+        let restored = serde_json::to_value(decode_checkpoint(image).unwrap()).unwrap();
+        for path in ["/rotation/policy/rotation", "/last_enforced/rotation"] {
+            let rotation = restored.pointer(path).unwrap();
+            assert_eq!(rotation["prefer_continuity"], false);
+            assert_eq!(rotation["allow_shift_extension"], false);
+            assert_eq!(rotation["max_shift_extension_minutes"], 30);
+        }
     }
 }

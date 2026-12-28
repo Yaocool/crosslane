@@ -214,10 +214,15 @@ target_models = ["auto"]
     let p = c.pool.untagged.unwrap();
     assert!(!p.executing());
     assert_eq!(p.mode, UntaggedMode::Observe);
+    let r = p.rotation;
     assert_eq!(
-        (p.rotation.active_minutes, p.rotation.rest_minutes),
-        (180, 150)
+        (r.active_minutes, r.rest_minutes, r.batch_interval_minutes),
+        (60, 30, 10)
     );
+    assert_eq!(r.shortage_policy, ShortagePolicy::Adaptive);
+    assert!(r.prefer_continuity && r.allow_shift_extension);
+    assert_eq!(r.max_shift_extension_minutes, 15);
+    assert_eq!(r.extension_minutes(), 15);
     assert_eq!(p.non_claude.max_concurrent, 0);
     assert!(!p.non_claude.rotation_enabled);
     assert!(p.transfer_target.is_empty() && p.claude.failover.is_empty());
@@ -818,12 +823,122 @@ fn partial_permissions_cannot_expand_into_a_different_trigger_or_class() {
 }
 
 #[test]
-fn continuity_options_round_trip_without_changing_old_documents_or_strict_policy() {
-    let old = RotationConfig::default();
-    let original = toml::to_string(&old).unwrap();
-    for key in RotationConfig::CONTINUITY_FIELDS {
-        assert!(!original.contains(key));
+fn scheduling_migration_expands_only_configured_and_derived_paths() {
+    use serde_json::json;
+    assert_eq!(expanded_scheduling_fields(json!({})).unwrap(), json!({}));
+    let input = json!({
+        "mode": "auto", "active_minutes": 3, "shortage_policy": "strict",
+        "pool_size": 2, "max_concurrency": 1, "fallback_model": "gpt-5.6-sol"
+    });
+    let expanded = expanded_scheduling_fields(input.clone()).unwrap();
+    assert_eq!(expanded["mode"], "enforce");
+    assert_eq!(expanded["rotation"]["batch_interval_minutes"], 1);
+    assert_eq!(expanded["rotation"]["near_handoff_minutes"], 1);
+    assert_eq!(expanded["rotation"]["allow_shift_extension"], false);
+    assert_eq!(expanded["claude"]["fixed_size"], 2);
+    assert_eq!(expanded["claude"]["adaptive"]["initial_limit"], 1);
+    assert_eq!(expanded["transfer_target"][0]["model"], "gpt-5.6-sol");
+    assert!(expanded["rotation"].get("rest_minutes").is_none());
+    assert!(expanded["claude"].get("failover").is_none());
+    assert_eq!(
+        expanded_scheduling_fields(expanded.clone()).unwrap(),
+        expanded
+    );
+    let original: Config = serde_json::from_value(json!({"pool":{"scheduling":input}})).unwrap();
+    let migrated: Config = serde_json::from_value(json!({"pool":{"untagged":expanded}})).unwrap();
+    assert_eq!(original.pool.untagged, migrated.pool.untagged);
+    assert!(expanded_scheduling_fields(
+        json!({"active_minutes": 15, "rotation":{"active_minutes": 30}})
+    )
+    .is_err());
+    assert!(expanded_scheduling_fields(json!([])).is_err());
+}
+
+#[test]
+fn explicit_legacy_rotation_and_independent_opt_outs_survive_toml_and_json() {
+    for table in [
+        "pool.scheduling",
+        "pool.untagged",
+        "pool.scheduling.rotation",
+        "pool.untagged.rotation",
+    ] {
+        for (settings, prefer, extend) in [
+            ("shortage_policy='strict'", false, false),
+            (
+                "shortage_policy='adaptive'\nprefer_continuity=false",
+                false,
+                true,
+            ),
+            ("allow_shift_extension=false", true, false),
+            (
+                "prefer_continuity=false\nallow_shift_extension=false",
+                false,
+                false,
+            ),
+        ] {
+            let raw = format!("[{table}]\nactive_minutes=180\nrest_minutes=150\nbatch_interval_minutes=30\nmax_shift_extension_minutes=30\n{settings}");
+            let c: Config = toml::from_str(&raw).unwrap();
+            c.validate().unwrap();
+            let p = c.pool.untagged.as_ref().unwrap();
+            let r = &p.rotation;
+            assert_eq!(
+                (r.active_minutes, r.rest_minutes, r.batch_interval_minutes),
+                (180, 150, 30)
+            );
+            assert_eq!(r.prefer_continuity, prefer);
+            assert_eq!(r.allow_shift_extension, extend);
+            assert_eq!(r.max_shift_extension_minutes, 30);
+            assert_eq!(r.extension_minutes(), if extend { 30 } else { 0 });
+            if settings.contains("strict") {
+                assert_eq!(r.shortage_policy, ShortagePolicy::Strict);
+            }
+            assert!(!p.executing() && p.claude.failover.is_empty());
+            let toml: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+            let json: Config = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+            assert_eq!(toml.pool.untagged, c.pool.untagged);
+            assert_eq!(json.pool.untagged, c.pool.untagged);
+        }
     }
+}
+
+#[test]
+fn omitted_shift_settings_fit_short_and_legacy_windows_without_rewriting_explicit_limits() {
+    for table in ["pool.scheduling", "pool.untagged.rotation"] {
+        for work in [1, 3, 5, 7, 60, 180] {
+            let c: Config = toml::from_str(&format!("[{table}]\nactive_minutes={work}")).unwrap();
+            c.validate().unwrap();
+            let r = c.pool.untagged.unwrap().rotation;
+            assert_eq!(r.active_minutes, work);
+            assert!(work.is_multiple_of(r.batch_interval_minutes));
+            assert!(r.prepare_minutes < work && r.near_handoff_minutes < work);
+            assert_eq!(r.extension_minutes(), work.min(15));
+        }
+    }
+    for (settings, expected) in [
+        ("batch_interval_minutes=45", 180),
+        ("batch_interval_minutes=30", 60),
+        ("batch_interval_minutes=45\nhandoff='batch'", 60),
+        ("prepare_minutes=60", 180),
+        ("near_handoff_minutes=179", 180),
+    ] {
+        let c: Config = toml::from_str(&format!("[pool.untagged.rotation]\n{settings}")).unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.pool.untagged.unwrap().rotation.active_minutes, expected);
+    }
+    for settings in [
+        "active_minutes=60\nbatch_interval_minutes=45",
+        "batch_interval_minutes=0",
+        "batch_interval_minutes=17",
+        "active_minutes=5\nprepare_minutes=5",
+        "near_handoff_minutes=180",
+    ] {
+        let c: Config = toml::from_str(&format!("[pool.untagged.rotation]\n{settings}")).unwrap();
+        invalid(&c, ".rotation.");
+    }
+}
+
+#[test]
+fn explicit_continuity_options_round_trip_and_strict_disables_extension() {
     for table in [
         "pool.scheduling",
         "pool.scheduling.rotation",
@@ -862,7 +977,7 @@ fn continuity_options_round_trip_without_changing_old_documents_or_strict_policy
 fn shortage_options_preserve_legacy_limits_and_never_authorize_a_transfer_alone() {
     let old = config();
     let old = old.pool.untagged.as_ref().unwrap();
-    assert_eq!(old.rotation.shortage_policy, ShortagePolicy::Strict);
+    assert_eq!(old.rotation.shortage_policy, ShortagePolicy::Adaptive);
     assert!(!old.claude.failover[0]
         .partial
         .triggers

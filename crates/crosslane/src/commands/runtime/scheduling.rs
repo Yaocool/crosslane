@@ -4,8 +4,7 @@ use anyhow::{bail, Context, Result};
 pub(crate) use commands::{run, PoolCommand};
 use crosslane_core::config::{
     AccountGroup, AdaptiveMode, ClaudeConfig, Config, FailoverConfig, FailoverWhen,
-    ModelMappingRule, PartialTrigger, RotationConfig, ShortagePolicy, SizeMode, UntaggedConfig,
-    UntaggedMode,
+    ModelMappingRule, PartialTrigger, RotationConfig, SizeMode, UntaggedConfig, UntaggedMode,
 };
 use crosslane_core::model_policy::model_key;
 use crosslane_ipc::protocol::method;
@@ -55,37 +54,27 @@ pub(super) async fn ensure_supported(
     }
     if schema < 4 && config.pool.untagged.is_some() {
         let doc = raw.parse::<toml::Value>()?;
-        let defaults = RotationConfig::default();
-        let configured = config.pool.untagged.as_ref().is_some_and(|p| {
-            let r = &p.rotation;
-            r.prefer_continuity
-                || r.allow_shift_extension
-                || r.min_emergency_rest_minutes != defaults.min_emergency_rest_minutes
-                || r.max_shift_extension_minutes != defaults.max_shift_extension_minutes
-        });
-        if configured
-            || ["scheduling", "untagged"].iter().any(|table| {
-                doc.get("pool")
-                    .and_then(|p| p.get(*table))
-                    .is_some_and(|p| {
-                        RotationConfig::CONTINUITY_FIELDS.iter().any(|k| {
-                            p.get(*k).is_some()
-                                || p.get("rotation").and_then(|r| r.get(*k)).is_some()
-                        })
+        // Check what will be written. An older daemon supplies its own
+        // defaults for omitted settings, independently of the CLI version.
+        if ["scheduling", "untagged"].iter().any(|table| {
+            doc.get("pool")
+                .and_then(|p| p.get(*table))
+                .is_some_and(|p| {
+                    RotationConfig::CONTINUITY_FIELDS.iter().any(|k| {
+                        p.get(*k).is_some() || p.get("rotation").and_then(|r| r.get(*k)).is_some()
                     })
-            })
-        {
+                })
+        }) {
             bail!("当前 daemon 不支持延期交班或动态应急轮休，请先升级 crosslaned");
         }
     }
     if schema < 3
         && config.pool.untagged.as_ref().is_some_and(|p| {
-            p.rotation.shortage_policy == ShortagePolicy::Adaptive
-                || p.claude.failover.iter().any(|rule| {
-                    rule.partial
-                        .triggers
-                        .contains(&PartialTrigger::CapacityShortage)
-                })
+            p.claude.failover.iter().any(|rule| {
+                rule.partial
+                    .triggers
+                    .contains(&PartialTrigger::CapacityShortage)
+            })
         })
     {
         bail!("当前 daemon 不支持应急轮换或容量不足分流，请先升级 crosslaned");
@@ -96,13 +85,15 @@ pub(super) async fn ensure_supported(
             doc.get("pool")
                 .and_then(|v| v.get(*table))
                 .is_some_and(|p| {
-                    p.get("shortage_policy").is_some()
-                        || ["emergency_active_ratio", "emergency_rest_minutes"]
-                            .iter()
-                            .any(|k| {
-                                p.get(*k).is_some()
-                                    || p.get("rotation").and_then(|r| r.get(*k)).is_some()
-                            })
+                    [
+                        "shortage_policy",
+                        "emergency_active_ratio",
+                        "emergency_rest_minutes",
+                    ]
+                    .iter()
+                    .any(|k| {
+                        p.get(*k).is_some() || p.get("rotation").and_then(|r| r.get(*k)).is_some()
+                    })
                 })
         }) {
             bail!("当前 daemon 不支持应急轮换参数，请先升级 crosslaned");

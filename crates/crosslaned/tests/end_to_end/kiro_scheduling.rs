@@ -1,21 +1,40 @@
 //! Exercise live configuration, account discovery and the final wire model.
 //! Every upstream endpoint is served by the local fixture, with invented IDs.
 use super::*;
-use crosslane_core::config::{AdaptiveMode, FailoverWhen, SizeMode, UntaggedMode};
+use crosslane_core::config::{
+    AdaptiveMode, FailoverWhen, RotationConfig, ShortagePolicy, SizeMode, UntaggedMode,
+};
 use serde_json::{json, Value};
 
 const SOURCE: &str = "claude-opus-5";
 const TARGET: &str = "gpt-5.6-sol";
 
+// Keep the historical strict policy independent of the current defaults.
+const LEGACY_ROTATION: &str = r#"
+active_minutes = 180
+rest_minutes = 150
+batch_interval_minutes = 30
+shortage_policy = "strict"
+prefer_continuity = false
+allow_shift_extension = false
+max_shift_extension_minutes = 30
+"#;
+
+async fn reload_text(daemon: &Daemon, raw: &str) -> Value {
+    // Serialize the write and reload just as the CLI does. The background
+    // file watcher must not race the explicit reload or a rejected update.
+    let file = daemon.home().join("config.toml");
+    let _lock = crosslane_store::atomic::lock_file_exclusive(&file)
+        .await
+        .unwrap();
+    crosslane_store::atomic::write_bytes_atomically(&file, raw.as_bytes(), Some(0o600))
+        .await
+        .unwrap();
+    expect_ok(daemon.call("config.reload", json!({})).await)
+}
+
 async fn publish(daemon: &Daemon, config: &Config) {
-    let staging = daemon.home().join("next.toml");
-    tokio::fs::write(&staging, toml::to_string_pretty(config).unwrap())
-        .await
-        .unwrap();
-    tokio::fs::rename(&staging, daemon.home().join("config.toml"))
-        .await
-        .unwrap();
-    let result = expect_ok(daemon.call("config.reload", json!({})).await);
+    let result = reload_text(daemon, &toml::to_string_pretty(config).unwrap()).await;
     assert_eq!(result["applied"], true, "{result}");
 }
 
@@ -42,6 +61,10 @@ async fn configure(daemon: &Daemon, claude_count: usize, gpt_only: usize) {
     mapping.service_ids = vec![service.id.clone()];
     mapping.api_key_ids = Some(vec![key_id.clone()]);
     let mut policy = sample.pool.untagged.unwrap();
+    assert_eq!(
+        policy.rotation,
+        toml::from_str::<RotationConfig>(LEGACY_ROTATION).unwrap()
+    );
     let claude = &mut policy.claude;
     claude.size_mode = SizeMode::Fixed;
     claude.fixed_size = Some(2);
@@ -119,9 +142,13 @@ async fn until_for(daemon: &Daemon, timeout: Duration, predicate: impl Fn(&Value
         }
         assert!(
             start.elapsed() < timeout,
-            "last state: mode={} on_duty={} claude={} unknown={} storage={} failover={}",
+            "last state: mode={} on_duty={} available={} ordinary_slots={} inflight={} queued={} claude={} unknown={} storage={} failover={}",
             s["mode"],
             s["on_duty"],
+            s["rotation"]["available"],
+            s["ordinary_slots"],
+            s["managed_inflight"],
+            s["queued"],
             s["claude_accounts"],
             s["unknown_accounts"],
             s["storage_error"],
@@ -237,6 +264,116 @@ async fn timed_fixture(
 }
 
 #[tokio::test]
+async fn reload_from_explicit_strict_to_default_rotation_serves_a_single_claude_account() {
+    async fn effective_rotation(daemon: &Daemon) -> RotationConfig {
+        let shown = expect_ok(daemon.call("config.show", json!({})).await);
+        serde_json::from_value(shown["effective_json"]["pool"]["untagged"]["rotation"].clone())
+            .unwrap()
+    }
+
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let (upstream, daemon, port) = fixture(1, Arc::new(AtomicUsize::new(1)), Duration::ZERO).await;
+    let pid = daemon.child.id();
+    let base = toml::to_string_pretty(&read_config(&daemon).await).unwrap();
+    let legacy = |mode: &str| {
+        format!(
+            r#"{base}
+[pool.untagged]
+mode = "{mode}"
+[pool.untagged.rotation]
+{LEGACY_ROTATION}"#
+        )
+    };
+    let result = reload_text(&daemon, &legacy("observe")).await;
+    assert_eq!(result["applied"], true, "{result}");
+    assert_eq!(
+        effective_rotation(&daemon).await,
+        toml::from_str::<RotationConfig>(LEGACY_ROTATION).unwrap()
+    );
+    refresh(&daemon).await;
+    until(&daemon, |s| {
+        s["claude_accounts"] == 1
+            && s["rotation"]["inventory"] == 1
+            && s["rotation"]["emergency"] == false
+            && s["on_duty"] == 0
+    })
+    .await;
+    let result = reload_text(&daemon, &legacy("enforce")).await;
+    assert_eq!(result["applied"], false, "{result}");
+    assert!(
+        result["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("activation_not_ready")),
+        "{result}"
+    );
+
+    let minimal = format!("{base}\n[pool.scheduling]\nmode = \"auto\"\n");
+    let result = reload_text(&daemon, &minimal).await;
+    assert_eq!(result["applied"], true, "{result}");
+    assert_eq!(result["needs_restart"], json!([]));
+    let rotation = effective_rotation(&daemon).await;
+    assert_eq!(
+        (
+            rotation.active_minutes,
+            rotation.rest_minutes,
+            rotation.batch_interval_minutes
+        ),
+        (60, 30, 10)
+    );
+    assert_eq!(rotation.shortage_policy, ShortagePolicy::Adaptive);
+    assert!(rotation.prefer_continuity && rotation.allow_shift_extension);
+    assert_eq!(rotation.max_shift_extension_minutes, 15);
+    until(&daemon, |s| {
+        s["rotation"]["emergency"] == true
+            && s["on_duty"] == 1
+            && s["rotation"]["effective_rest_minutes"] == 5
+            && s["ordinary_slots"].as_u64().is_some_and(|count| count > 0)
+    })
+    .await;
+    let before = expect_ok(
+        daemon
+            .call("pool", json!({"provider":"kiro","model":SOURCE}))
+            .await,
+    );
+    let deadline = before["schedule"]["accounts"][0]["deadline_ms"]
+        .as_u64()
+        .unwrap();
+
+    // Neither a rejected update nor reloading an equivalent policy can
+    // retire the sole active identity or renew its shift.
+    let invalid = format!("{minimal}batch_interval_minutes = 7\n");
+    let result = reload_text(&daemon, &invalid).await;
+    assert_eq!(result["applied"], false, "{result}");
+    assert_eq!(effective_rotation(&daemon).await, rotation);
+    let expanded = toml::from_str::<Config>(&minimal).unwrap();
+    publish(&daemon, &expanded).await;
+    assert_eq!(effective_rotation(&daemon).await, rotation);
+    let after = expect_ok(
+        daemon
+            .call("pool", json!({"provider":"kiro","model":SOURCE}))
+            .await,
+    );
+    assert_eq!(after["schedule"]["accounts"][0]["deadline_ms"], deadline);
+    assert_eq!(daemon.child.id(), pid);
+    assert_eq!(generate(&daemon, port, SOURCE, true).await, 200);
+    let calls = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.url.path() == "/generateAssistantResponse")
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(account_index(&calls[0]), 0);
+    let body: Value = calls[0].body_json().unwrap();
+    assert_eq!(
+        body["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
+        SOURCE
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn selected_scope_keeps_the_service_boundary_and_shows_pending_catalogs() {
     use crosslane_core::config::ServiceAccountTags;
     let _guard = HTTP_TEST_LOCK.lock().await;
@@ -268,12 +405,7 @@ refresh_seconds = 2
 "#,
             toml::to_string_pretty(&cfg).unwrap()
         );
-        let staging = daemon.home().join("next.toml");
-        tokio::fs::write(&staging, raw).await.unwrap();
-        tokio::fs::rename(staging, daemon.home().join("config.toml"))
-            .await
-            .unwrap();
-        let reload = expect_ok(daemon.call("config.reload", json!({})).await);
+        let reload = reload_text(&daemon, &raw).await;
         assert_eq!(reload["applied"], true, "{reload}");
         refresh(&daemon).await;
         until(&daemon, |s| {
@@ -577,6 +709,8 @@ async fn one_hundred_qps_with_eighteen_second_generations() {
     .pool
     .untagged
     .unwrap();
+    assert_eq!(policy.rotation.shortage_policy, ShortagePolicy::Strict);
+    assert!(!policy.rotation.prefer_continuity && !policy.rotation.allow_shift_extension);
     policy.claude.size_mode = SizeMode::Fixed;
     policy.claude.fixed_size = Some(50);
     policy.claude.adaptive.mode = AdaptiveMode::Manual;
@@ -591,6 +725,7 @@ async fn one_hundred_qps_with_eighteen_second_generations() {
     cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Enforce;
     publish(&daemon, &cfg).await;
     until(&daemon, |s| s["ordinary_slots"] == 100).await;
+    eprintln!("Kiro load test ready: 100 ordinary slots, 50 accounts");
 
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -621,6 +756,10 @@ async fn one_hundred_qps_with_eighteen_second_generations() {
         s["managed_inflight"]["total"] == 100 && s["queued"] == 0
     })
     .await;
+    eprintln!(
+        "Kiro load test: 100 in flight, queue drained after {:?}",
+        started.elapsed()
+    );
     let mut completed = 0;
     while let Some(result) = calls.join_next().await {
         completed += usize::from(result.unwrap());
@@ -639,6 +778,7 @@ async fn one_hundred_qps_with_eighteen_second_generations() {
     }
     assert_eq!(starts.iter().sum::<usize>(), completed);
     assert_eq!(starts.iter().filter(|&&n| n == 2).count(), 50);
+    eprintln!("Kiro load test: 100 served, 100 busy responses, two starts per active account");
     until(&daemon, |s| {
         s["managed_inflight"]["total"] == 0
             && s["managed_inflight"]["reserved"] == 0

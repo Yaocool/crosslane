@@ -252,6 +252,15 @@ struct Extension {
     limit: usize,
 }
 
+/// Limits in force at a duty boundary when a config publication and
+/// the inventory tick are separate transactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct ShiftBounds {
+    grace_end: u64,
+    limit: usize,
+    rest_ms: u64,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct Worker {
     present: bool,
@@ -269,6 +278,8 @@ struct Worker {
     deadline: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extension: Option<Extension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    published: Option<ShiftBounds>,
     drain_since: u64,
     rest_until: u64,
     paused_since: Option<u64>,
@@ -592,6 +603,9 @@ impl Rotation {
         let now = self.now;
         let p = Policy::new(cfg, global_max);
         let changed = self.policy != p;
+        if changed {
+            self.tighten_policy(now, Some(&p));
+        }
         let plan_changed = p.plan_changed(&self.policy);
         // A later freeze must use the roster already approved at the mode
         // boundary. Neither a reconfiguration nor retirement restarts sizing.
@@ -655,7 +669,7 @@ impl Rotation {
     fn sync_members(&mut self, members: &[Member], settings_changed: bool) -> bool {
         let now = self.now;
         let p = &self.policy;
-        let rest = p.rest_ms(&self.calendar);
+        let rest = self.calendar.last_rest_ms;
         let mut changed = false;
         let mut withdrawals = BTreeSet::new();
         for w in self.workers.values_mut() {
@@ -924,3 +938,5 @@ impl Rotation {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::strict_rotation;

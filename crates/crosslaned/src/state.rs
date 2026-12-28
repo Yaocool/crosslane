@@ -811,12 +811,22 @@ impl AppState {
     }
 
     fn commit_runtime_config(&self, previous: &Config, next: &Config, kiro: Option<KiroClient>) {
-        let mut runtime = write_lock(&self.runtime_config);
         let managed = previous.pool.untagged.is_some() || next.pool.untagged.is_some();
+        // Shift timing and shortage handling cannot change catalog access.
+        // Keep an in-flight Retry-After and avoid scheduling a second sweep
+        // of every identity when only the rotation changes.
+        let catalog_policy_changed = match (&previous.pool.untagged, &next.pool.untagged) {
+            (Some(old), Some(new)) if old.rotation != new.rotation => {
+                let mut comparable = old.clone();
+                comparable.rotation.clone_from(&new.rotation);
+                &comparable != new
+            }
+            (old, new) => old != new,
+        };
         let catalog_changed = kiro.is_some()
             || previous.models.dynamic_discovery != next.models.dynamic_discovery
             || managed
-                && (previous.pool.untagged != next.pool.untagged
+                && (catalog_policy_changed
                     || previous.provider.iter().find(|p| p.kind == "kiro")
                         != next.provider.iter().find(|p| p.kind == "kiro")
                     || previous.proxy_service != next.proxy_service
@@ -824,6 +834,7 @@ impl AppState {
                         != serde_json::to_value(&next.model_mapping).ok()
                     || serde_json::to_value(&previous.api_key).ok()
                         != serde_json::to_value(&next.api_key).ok());
+        let mut runtime = write_lock(&self.runtime_config);
         if catalog_changed {
             self.catalog_refresh.reconfigure();
         }

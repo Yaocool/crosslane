@@ -323,6 +323,7 @@ created_at = 0
 fn default_toml_parses_into_default_config() {
     let parsed: Config = toml::from_str(DEFAULT_CONFIG_TOML).expect("default toml must parse");
     let expected = Config::default();
+    assert!(parsed.pool.untagged.is_none());
     assert_eq!(parsed.server.port, expected.server.port);
     assert_eq!(
         parsed.sso.login_timeout_secs,
@@ -341,6 +342,18 @@ fn default_toml_parses_into_default_config() {
         expected.features.enable_request_redaction
     );
     assert_eq!(parsed.upstream, expected.upstream);
+}
+
+#[test]
+fn commented_rotation_example_matches_the_opt_in_defaults() {
+    let documented = uncomment_documented_settings()
+        .parse::<toml::Value>()
+        .unwrap();
+    let rotation: RotationConfig = documented["pool"]["untagged"]["rotation"]
+        .clone()
+        .try_into()
+        .unwrap();
+    assert_eq!(rotation, RotationConfig::default());
 }
 
 #[test]
@@ -596,6 +609,8 @@ fn fully_populated_config() -> Config {
             ..CatalogConfig::default()
         },
         rotation: RotationConfig {
+            emergency_active_ratio: 0.75,
+            emergency_rest_minutes: 12,
             prefer_continuity: true,
             min_emergency_rest_minutes: 3,
             allow_shift_extension: true,

@@ -89,6 +89,40 @@ pub(super) struct Calendar {
 }
 
 impl Calendar {
+    fn requirements(
+        &mut self,
+        p: &Policy,
+        now: u64,
+        pressure: usize,
+        workers: &BTreeMap<String, Worker>,
+    ) -> (usize, usize, usize) {
+        let inventory = workers.values().filter(|w| w.ready).count();
+        let required = p.required(pressure);
+        let requested = p.requested(inventory, required);
+        let was_emergency = self.emergency;
+        let strict = p.ceiling(inventory);
+        let needed = requested.min(p.max_size);
+        // A quota reset does not release a draining or resting worker. Count
+        // it for future shifts, but do not declare the current shift restored.
+        let short = needed > strict
+            || was_emergency
+                && workers
+                    .values()
+                    .filter(|w| w.working() || w.can_join())
+                    .take(needed)
+                    .count()
+                    < needed;
+        // An empty discovery snapshot (including a GPT-only installation)
+        // has no Claude rotation to lose. Keep an existing incident open on
+        // total loss and recognize a cold start with known depleted members.
+        let known = self.initialized
+            || inventory != 0
+            || workers.values().any(|w| w.present && !w.models.is_empty());
+        self.update_shortage(p, now, short && known);
+        let ceiling = p.staffing_ceiling(inventory, pressure, self.emergency);
+        (inventory, requested, ceiling)
+    }
+
     pub fn restart(&mut self, now: u64) {
         self.recovery_since = None;
         self.next_review = now;
@@ -388,6 +422,7 @@ impl Worker {
         }
         self.shifts.push_back((self.start, self.deadline.min(now)));
         self.extension = None;
+        self.published = None;
         self.generation = self.generation.saturating_add(1);
         self.extra = 0;
         self.paused_since = None;
@@ -500,40 +535,31 @@ impl Rotation {
             .min(periodic);
     }
 
+    /// A publication can immediately end a duty, even on a checkpoint
+    /// clone with no subsequent inventory tick. Use the same shortage
+    /// calculation as the live calendar without activating any seats.
+    pub(super) fn published_rest_ms(&self, p: &Policy, now: u64) -> u64 {
+        let mut plan = Calendar {
+            initialized: self.calendar.initialized,
+            emergency: self.calendar.emergency,
+            recovery_since: self.calendar.recovery_since,
+            ..Default::default()
+        };
+        let pressure = self.demand.measured.max(p.baseline);
+        (plan.inventory, plan.requested, plan.ceiling) =
+            plan.requirements(p, now, pressure, &self.workers);
+        plan.target = plan.requested.min(plan.ceiling);
+        p.rest_ms(&plan)
+    }
+
     /// Required, authorized and currently serving can differ. A reduced
     /// ceiling never shortens an existing shift on its own.
     fn size(&mut self, settings_changed: bool) -> bool {
         let (p, plan) = (&self.policy, &mut self.calendar);
         let now = self.now;
-        let inventory = self.workers.values().filter(|w| w.ready).count();
         let pressure = self.demand.measured.max(p.baseline);
-        let required = p.required(pressure);
-        let requested = p.requested(inventory, required);
         let was_emergency = plan.emergency;
-        let strict = p.ceiling(inventory);
-        let needed = requested.min(p.max_size);
-        // A quota reset does not release a draining or resting worker. Count
-        // it for future shifts, but do not declare the current shift restored.
-        let short = needed > strict
-            || was_emergency
-                && self
-                    .workers
-                    .values()
-                    .filter(|w| w.working() || w.can_join())
-                    .take(needed)
-                    .count()
-                    < needed;
-        // An empty discovery snapshot (including a GPT-only installation)
-        // has no Claude rotation to lose. Keep an existing incident open on
-        // total loss and recognize a cold start with known depleted members.
-        let known = plan.initialized
-            || inventory != 0
-            || self
-                .workers
-                .values()
-                .any(|w| w.present && !w.models.is_empty());
-        plan.update_shortage(p, now, short && known);
-        let ceiling = p.staffing_ceiling(inventory, pressure, plan.emergency);
+        let (inventory, requested, ceiling) = plan.requirements(p, now, pressure, &self.workers);
         let cold = !plan.initialized;
         let first_sweep = cold || plan.provisioning;
         let mut changed =
@@ -770,10 +796,11 @@ impl Rotation {
                 // moves the rest start to its observed end.
                 // If a reload and a late timer coincide, an already accrued
                 // rest keeps the policy in force when it actually started.
-                let rest = if w.deadline.max(w.idle_since) < self.now {
-                    self.calendar.last_rest_ms
-                } else {
-                    self.policy.rest_ms(&self.calendar)
+                let start = w.deadline.max(w.idle_since);
+                let rest = match w.published {
+                    Some(bounds) if start <= self.now => bounds.rest_ms,
+                    _ if start < self.now => self.calendar.last_rest_ms,
+                    _ => self.policy.rest_ms(&self.calendar),
                 };
                 w.leave(w.deadline.min(self.now), rest);
                 w.tick(self.now, rest);
@@ -813,6 +840,10 @@ impl Rotation {
                     w.deadline = w.deadline.min(w.start.saturating_add(work).max(now));
                 }
                 seat.deadline = seat.deadline.min(w.deadline);
+                if seat.deadline > now {
+                    // Active policy and calendar now own the remaining duty.
+                    w.published = None;
+                }
             }
             if seat.deadline <= now {
                 let next = seat

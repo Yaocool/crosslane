@@ -1,4 +1,6 @@
 # 可单独执行 crosslane config validate docs/examples/kiro-scheduling.toml。
+# 兼容示例保留旧版 180 分钟当班、150 分钟轮休、每 30 分钟交接及严格库存策略。
+# 新版默认轮换见 kiro-scheduling-default.toml。
 # 首次只使用观察模式。示例 Key、服务、机器人及自动分流均关闭。
 # 在现有实例上合并相关字段，保留原有服务、凭据、账号与全局限制。
 [models]
@@ -19,14 +21,10 @@ drain_budget_minutes = 15
 reserve_ratio = 0.10
 selection = "fair_random"
 shortage_policy = "strict"
-# 调度协议版本 3 起可将上项改为 "adaptive"，再按需调整以下默认值。
-# emergency_active_ratio = 0.80
-# emergency_rest_minutes = 15
-# 协议版本 4 起可在 adaptive 下分别启用连续服务和有限延期。
-# prefer_continuity = true
-# min_emergency_rest_minutes = 5
-# allow_shift_extension = true
-# max_shift_extension_minutes = 30
+prefer_continuity = false
+allow_shift_extension = false
+# 保留旧参数。仅在 adaptive 且启用延期后才会使用此上限。
+max_shift_extension_minutes = 30
 check_interval_seconds = 30
 pause_recheck_seconds = 15
 

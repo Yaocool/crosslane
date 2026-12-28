@@ -1,6 +1,6 @@
 # 约 50 路在途，至少 72 个可互换的同型号 Claude 身份。
 # 初始 32 人当班，64 个普通名额。先观察交接覆盖再切换到执行模式。
-# 已启用调度且只想缩短班次时，仅合并 rotation 段，保留原有授权和分流策略。
+# 此例保留严格库存策略。只改班次时，仅合并工作、轮休和错峰间隔。
 [models]
 dynamic_discovery = true
 
@@ -17,6 +17,10 @@ prepare_minutes = 5
 near_handoff_minutes = 5
 drain_budget_minutes = 15
 reserve_ratio = 0.10
+shortage_policy = "strict"
+prefer_continuity = false
+allow_shift_extension = false
+max_shift_extension_minutes = 30
 
 [pool.untagged.claude]
 size_mode = "auto"

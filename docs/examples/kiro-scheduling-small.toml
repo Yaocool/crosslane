@@ -1,4 +1,5 @@
 # 12 个支持同一型号的 Claude 身份，实测在途约 8 路。
+# 此例保留严格库存策略，关闭连续服务和延期交班。
 # 合并到已有配置，先在观察模式核实目录、覆盖和调度范围。
 [models]
 dynamic_discovery = true
@@ -16,6 +17,10 @@ prepare_minutes = 2
 near_handoff_minutes = 2
 drain_budget_minutes = 5
 reserve_ratio = 0.10
+shortage_policy = "strict"
+prefer_continuity = false
+allow_shift_extension = false
+max_shift_extension_minutes = 30
 
 [pool.untagged.claude]
 size_mode = "auto"

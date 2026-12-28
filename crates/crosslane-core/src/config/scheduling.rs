@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 mod shorthand;
 mod validation;
+pub use shorthand::expanded_scheduling_fields;
 pub(super) use shorthand::read_policy;
 
 /// Maximum configurable sample threshold for transfer quality and fast-failure checks.
@@ -131,8 +132,8 @@ pub enum RotationSelection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShortagePolicy {
-    #[default]
     Strict,
+    #[default]
     Adaptive,
 }
 
@@ -225,20 +226,18 @@ pub struct RotationConfig {
     pub reserve_ratio: f64,
     pub selection: RotationSelection,
     pub shortage_policy: ShortagePolicy,
-    /// Applies only to new duties during an explicitly enabled shortage.
+    /// Applies only to new duties during an adaptive shortage.
     #[serde(skip_serializing_if = "default_emergency_ratio")]
     pub emergency_active_ratio: f64,
     #[serde(skip_serializing_if = "default_emergency_rest")]
     pub emergency_rest_minutes: u64,
-    /// Opt in independently to higher emergency staffing and shorter new rests.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// Higher emergency staffing and shorter new rests are independent of extension.
+    /// Always serialize both switches so an explicit opt-out survives a reload.
     pub prefer_continuity: bool,
     #[serde(skip_serializing_if = "default_min_emergency_rest")]
     pub min_emergency_rest_minutes: u64,
     /// A single bounded grace period, measured from the original cutoff.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub allow_shift_extension: bool,
-    #[serde(skip_serializing_if = "default_shift_extension")]
     pub max_shift_extension_minutes: u64,
     pub check_interval_seconds: u64,
     pub pause_recheck_seconds: u64,
@@ -247,10 +246,10 @@ pub struct RotationConfig {
 impl Default for RotationConfig {
     fn default() -> Self {
         Self {
-            active_minutes: 180,
-            rest_minutes: 150,
+            active_minutes: 60,
+            rest_minutes: 30,
             handoff: RotationHandoff::default(),
-            batch_interval_minutes: 30,
+            batch_interval_minutes: 10,
             prepare_minutes: 5,
             near_handoff_minutes: 5,
             drain_budget_minutes: 15,
@@ -259,10 +258,10 @@ impl Default for RotationConfig {
             shortage_policy: ShortagePolicy::default(),
             emergency_active_ratio: 0.80,
             emergency_rest_minutes: 15,
-            prefer_continuity: false,
+            prefer_continuity: true,
             min_emergency_rest_minutes: 5,
-            allow_shift_extension: false,
-            max_shift_extension_minutes: 30,
+            allow_shift_extension: true,
+            max_shift_extension_minutes: 15,
             check_interval_seconds: 30,
             pause_recheck_seconds: 15,
         }
@@ -279,10 +278,6 @@ fn default_emergency_rest(v: &u64) -> bool {
 
 fn default_min_emergency_rest(v: &u64) -> bool {
     *v == RotationConfig::default().min_emergency_rest_minutes
-}
-
-fn default_shift_extension(v: &u64) -> bool {
-    *v == RotationConfig::default().max_shift_extension_minutes
 }
 
 impl RotationConfig {

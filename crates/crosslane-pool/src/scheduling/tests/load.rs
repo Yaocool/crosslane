@@ -108,70 +108,76 @@ fn short_dispatch_trains_keep_only_recent_intents_until_a_full_checkpoint() {
 async fn one_hundred_in_flight_respect_prewarm_inventory_and_ordinary_limits() {
     // One full generation holds each permit throughout the wave. This is
     // simultaneous demand, independent of the arrival rate.
-    for (total, prewarm, seats) in [
-        (120, 0, 32),
-        (120, 100, 50),
-        (60, 100, 27),
-        (40, 100, 18),
-        (24, 0, 10),
-        (12, 0, 5),
-        (4, 0, 1),
-        (2, 0, 1),
-        (1, 0, 0),
+    // Retain the strict-policy wave and exercise the same pool sizes on
+    // the default adaptive calendar, including a live singleton.
+    for (total, prewarm, strict, adaptive) in [
+        (120, 0, 32, 32),
+        (120, 100, 50, 50),
+        (60, 100, 27, 50),
+        (40, 100, 18, 36),
+        (24, 0, 10, 21),
+        (12, 0, 5, 10),
+        (4, 0, 1, 3),
+        (2, 0, 1, 2),
+        (1, 0, 0, 1),
     ] {
-        let mut cfg = Config::default();
-        let policy = cfg.pool.untagged.insert(UntaggedConfig {
-            mode: UntaggedMode::Enforce,
-            ..Default::default()
-        });
-        policy.rotation.active_minutes = 60;
-        policy.rotation.rest_minutes = 30;
-        policy.rotation.batch_interval_minutes = 10;
-        policy.claude.prewarm_concurrency = prewarm;
-        policy.claude.queue.capacity = 0;
-        let (pool, _) = seeded(&cfg, total, 0).await;
-        let mut held = Vec::new();
-        let mut counts = HashMap::new();
-        for _ in 0..100 {
-            match pool.acquire(OPUS, 0., &[]).await {
-                Ok(l) => {
-                    l.commit().unwrap();
-                    let count = counts.entry(l.account_id()).or_insert(0);
-                    *count += 1;
-                    assert!(*count <= 3);
-                    held.push(l);
+        for (legacy, seats) in [(true, strict), (false, adaptive)] {
+            let mut cfg = Config::default();
+            let policy = cfg.pool.untagged.insert(UntaggedConfig {
+                mode: UntaggedMode::Enforce,
+                ..Default::default()
+            });
+            if legacy {
+                policy.rotation.shortage_policy = crosslane_core::config::ShortagePolicy::Strict;
+                policy.rotation.prefer_continuity = false;
+                policy.rotation.allow_shift_extension = false;
+            }
+            policy.claude.prewarm_concurrency = prewarm;
+            policy.claude.queue.capacity = 0;
+            let (pool, _) = seeded(&cfg, total, 0).await;
+            let mut held = Vec::new();
+            let mut counts = HashMap::new();
+            for _ in 0..100 {
+                match pool.acquire(OPUS, 0., &[]).await {
+                    Ok(l) => {
+                        l.commit().unwrap();
+                        let count = counts.entry(l.account_id()).or_insert(0);
+                        *count += 1;
+                        assert!(*count <= 3);
+                        held.push(l);
+                    }
+                    Err(
+                        PoolError::QueueFull
+                        | PoolError::Unavailable(_)
+                        | PoolError::NoAvailableAccount(_),
+                    ) => {}
+                    Err(e) => panic!("unexpected result for {total} accounts: {e}"),
                 }
-                Err(
-                    PoolError::QueueFull
-                    | PoolError::Unavailable(_)
-                    | PoolError::NoAvailableAccount(_),
-                ) => {}
-                Err(e) => panic!("unexpected result for {total} accounts: {e}"),
             }
-        }
-        assert_eq!(counts.len(), seats, "{total} accounts");
-        let summary = pool.schedule_snapshot(OPUS).unwrap();
-        assert_eq!(summary["managed_inflight"]["total"], held.len());
-        assert_eq!(summary["managed_inflight"]["claude"], held.len());
-        assert_eq!(summary["managed_inflight"]["reserved"], 0);
-        let ordinary = (seats * 2).min(100);
-        assert!(
-            held.len() >= ordinary,
-            "{total} accounts, {} held",
-            held.len()
-        );
-        assert!(held.len() <= (ordinary + seats.min(16)).min(100));
-        if total == 120 {
-            assert_eq!(held.len(), if prewarm == 0 { 80 } else { 100 });
-            if prewarm == 100 {
-                assert!(counts.values().all(|n| *n == 2));
+            assert_eq!(counts.len(), seats, "{total} accounts, strict={legacy}");
+            let summary = pool.schedule_snapshot(OPUS).unwrap();
+            assert_eq!(summary["managed_inflight"]["total"], held.len());
+            assert_eq!(summary["managed_inflight"]["claude"], held.len());
+            assert_eq!(summary["managed_inflight"]["reserved"], 0);
+            let ordinary = (seats * 2).min(100);
+            assert!(
+                held.len() >= ordinary,
+                "{total} accounts, {} held",
+                held.len()
+            );
+            assert!(held.len() <= (ordinary + seats.min(16)).min(100));
+            if total == 120 {
+                assert_eq!(held.len(), if prewarm == 0 { 80 } else { 100 });
+                if prewarm == 100 {
+                    assert!(counts.values().all(|n| *n == 2));
+                }
             }
+            assert_eq!(pool.queued(), 0);
+            for l in held {
+                l.finish(LeaseOutcome::Success);
+            }
+            assert!(lock(&pool.scheduler.live).attempts.is_empty());
         }
-        assert_eq!(pool.queued(), 0);
-        for l in held {
-            l.finish(LeaseOutcome::Success);
-        }
-        assert!(lock(&pool.scheduler.live).attempts.is_empty());
     }
 }
 

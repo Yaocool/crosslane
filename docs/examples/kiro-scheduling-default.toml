@@ -1,0 +1,22 @@
+# 当前轮换默认值。先观察无标签 Kiro 账号，核对目录和交接计划。
+# 合并到已有配置时保留原作用范围、服务、Key 和授权规则。
+# 此示例没有 GPT 分流规则。
+[models]
+dynamic_discovery = true
+
+[pool.scheduling]
+mode = "observe"
+scope = "untagged"
+
+[pool.scheduling.rotation]
+active_minutes = 60
+rest_minutes = 30
+handoff = "staggered"
+batch_interval_minutes = 10
+shortage_policy = "adaptive"
+emergency_active_ratio = 0.80
+emergency_rest_minutes = 15
+prefer_continuity = true
+min_emergency_rest_minutes = 5
+allow_shift_extension = true
+max_shift_extension_minutes = 15

@@ -990,7 +990,7 @@ async fn continuity_settings_require_v4_even_for_explicit_defaults() {
             assert_success(&out);
             let text = String::from_utf8(out.stdout).unwrap();
             assert!(text.contains("新轮休最短 5 分钟"));
-            assert!(text.contains("有效上限 30 分钟"));
+            assert!(text.contains("有效上限 15 分钟"));
         }
         let args = ["pool", "scheduling", "observe"];
         let (out, requests) = run(&args,vec![config_path(&file),json!({"scheduling_schema":3})]).await;
@@ -1010,6 +1010,8 @@ async fn shortage_settings_require_v3_before_any_config_write() {
     let file = workspace.path().join("config.toml");
     for original in [
         "[pool.scheduling]\nshortage_policy='adaptive'\n",
+        "[pool.scheduling.rotation]\nshortage_policy='adaptive'\n",
+        "[pool.untagged.rotation]\nshortage_policy='strict'\n",
         "[pool.untagged.rotation]\nemergency_rest_minutes=10\n",
     ] {
         fs::write(&file, original).unwrap();

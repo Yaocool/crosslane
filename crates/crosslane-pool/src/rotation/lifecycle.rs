@@ -10,33 +10,82 @@ impl Rotation {
         cfg: Option<&UntaggedConfig>,
         global_max: usize,
     ) -> bool {
-        if !self.workers.values().any(|w| w.extension.is_some()) {
-            return false;
-        }
-        let now = now.max(self.now);
         let next = cfg
             .filter(|c| c.executing())
             .map(|c| Policy::new(c, global_max));
-        let mut changed = false;
+        self.tighten_policy(now.max(self.now), next.as_ref())
+    }
+
+    pub(super) fn tighten_policy(&mut self, now: u64, next: Option<&Policy>) -> bool {
+        let grace = |p: &Policy| {
+            if p.adaptive_rotation() {
+                minutes(p.rotation.extension_minutes())
+            } else {
+                0
+            }
+        };
+        let prior_grace = if self.retiring || self.pressure.metrics_missing {
+            0
+        } else {
+            grace(&self.policy)
+        };
+        let previous_rest = self.calendar.last_rest_ms;
+        let rest_ms = next.map_or(previous_rest, |p| self.published_rest_ms(p, now));
+        let mut changed = previous_rest != rest_ms;
         for seat in &mut self.seats {
             let Some(w) = seat.holder.as_ref().and_then(|id| self.workers.get_mut(id)) else {
                 continue;
             };
-            let Some(e) = &mut w.extension else { continue };
-            let old = (w.deadline, e.limit);
-            let end = next
-                .as_ref()
-                .filter(|p| p.adaptive_rotation())
-                .map_or(now, |p| {
-                    e.limit = e.limit.min(p.base);
-                    e.cutoff
-                        .min(w.start.saturating_add(p.work_ms()))
-                        .saturating_add(minutes(p.rotation.extension_minutes()))
-                });
-            w.deadline = w.deadline.min(end.max(now));
+            let before = (w.deadline, w.published, w.extension.map(|e| e.limit));
+            let old = w.published.unwrap_or(ShiftBounds {
+                grace_end: w.deadline.saturating_add(prior_grace),
+                limit: self.policy.base,
+                rest_ms: previous_rest,
+            });
+            let cutoff = w.extension.map_or(w.deadline, |e| e.cutoff);
+            let normal_end =
+                next.map_or(cutoff, |p| cutoff.min(w.start.saturating_add(p.work_ms())));
+            let mut bounds = ShiftBounds {
+                grace_end: normal_end.saturating_add(next.map_or(0, grace)),
+                limit: next.map_or(old.limit, |p| p.base),
+                // Only a rest which already started belongs to the old
+                // policy. An active stream defers that decision to release.
+                // Consecutive reloads can share a millisecond. The first
+                // one may already have closed this seat at that instant.
+                rest_ms: if !w.on_wire
+                    && w.sent == 0
+                    && (w.deadline < now || w.deadline == now && w.published.is_some())
+                {
+                    old.rest_ms
+                } else {
+                    rest_ms
+                },
+            };
+            if let Some(e) = &mut w.extension {
+                e.limit = e.limit.min(bounds.limit);
+                w.deadline = w.deadline.min(bounds.grace_end.max(now));
+                bounds.grace_end = w.deadline;
+                bounds.limit = e.limit;
+            } else if w.deadline <= now {
+                // The cutoff fell between two publications. Only retain
+                // the intersection of what was legal then and what is now.
+                bounds.grace_end = bounds.grace_end.min(old.grace_end);
+                bounds.limit = bounds.limit.min(old.limit);
+            } else {
+                // A shorter work duration cannot count time already worked
+                // as rest or retroactively create an extension.
+                w.deadline = normal_end.max(now);
+                if w.deadline == now {
+                    bounds.grace_end = now;
+                }
+            }
+            // Before the cutoff each publication supersedes its predecessor.
+            // Once it has passed, keep this fence until the handoff tick.
+            w.published = Some(bounds);
             seat.deadline = w.deadline;
-            changed |= old != (w.deadline, e.limit);
+            changed |= before != (w.deadline, w.published, w.extension.map(|e| e.limit));
         }
+        self.calendar.last_rest_ms = rest_ms;
         if changed {
             self.calendar.next_review = now;
             self.dirty = true;
@@ -92,6 +141,11 @@ impl Rotation {
         self.demand.gap(now);
         self.calendar.restart(now);
         for w in self.workers.values_mut() {
+            let rest = if !w.on_wire && w.phase == Phase::OnDuty && w.deadline <= now {
+                w.published.map_or(rest, |b| b.rest_ms)
+            } else {
+                rest
+            };
             w.ready_since = now;
             w.sent = 0;
             w.active = 0;

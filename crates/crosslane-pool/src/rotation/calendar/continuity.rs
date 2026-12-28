@@ -132,7 +132,8 @@ impl Rotation {
             let cutoff = w.extension.map_or(w.deadline, |e| e.cutoff);
             let end = cutoff
                 .min(w.start.saturating_add(work))
-                .saturating_add(grace);
+                .saturating_add(grace)
+                .min(w.published.map_or(u64::MAX, |b| b.grace_end));
             let expired = w.extension.is_some() && now >= w.deadline;
             let refreshing = w.present && w.refreshing && w.extension.is_some();
             let redundant =
@@ -177,7 +178,8 @@ impl Rotation {
             }
 
             let w = self.workers.get_mut(&id).unwrap();
-            let limit = self.policy.base.min(previous_base).min(
+            let prior_limit = w.published.map_or(previous_base, |b| b.limit);
+            let limit = self.policy.base.min(prior_limit).min(
                 w.extension
                     .map_or_else(|| w.regular(&self.policy), |e| e.limit),
             );

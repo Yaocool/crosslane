@@ -4,6 +4,7 @@ fn automatic() -> Config {
     let mut cfg = Config::default();
     cfg.pool.untagged = Some(UntaggedConfig {
         mode: UntaggedMode::Enforce,
+        rotation: crate::rotation::strict_rotation(),
         ..Default::default()
     });
     cfg

@@ -1,4 +1,5 @@
 # 同一型号至少 112 个 Claude 身份，预热到可承接 100 路同时在途。
+# 此例保留严格库存策略，关闭连续服务和延期交班。
 # 100 表示预热名额。持续流量还需按在途、延迟和拒绝率留出余量。
 # 合并到已有配置，先在观察模式核实目录、覆盖和调度范围。
 [models]
@@ -17,6 +18,10 @@ prepare_minutes = 5
 near_handoff_minutes = 5
 drain_budget_minutes = 15
 reserve_ratio = 0.10
+shortage_policy = "strict"
+prefer_continuity = false
+allow_shift_extension = false
+max_shift_extension_minutes = 30
 
 [pool.untagged.claude]
 size_mode = "auto"

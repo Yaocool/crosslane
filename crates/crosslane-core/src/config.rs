@@ -2696,21 +2696,22 @@ quota_error_threshold = 50
 # tags = ["prod", "team-a"]        # 仅 selected 填写，任一标签命中即可
 
 # [pool.untagged.rotation]
-# active_minutes = 180
-# rest_minutes = 150
+# active_minutes = 60
+# rest_minutes = 30
 # handoff = "staggered"            # staggered / batch
-# batch_interval_minutes = 30
+# batch_interval_minutes = 10
 # prepare_minutes = 5
 # near_handoff_minutes = 5
 # drain_budget_minutes = 15
 # reserve_ratio = 0.10
 # selection = "fair_random"
-# shortage_policy = "strict"
-# 调度协议版本 4 开始可在 adaptive 下按需启用
-# prefer_continuity = false
+# shortage_policy = "adaptive"    # adaptive / strict，strict 禁用应急轮换及延期
+# emergency_active_ratio = 0.80
+# emergency_rest_minutes = 15
+# prefer_continuity = true
 # min_emergency_rest_minutes = 5
-# allow_shift_extension = false
-# max_shift_extension_minutes = 30
+# allow_shift_extension = true
+# max_shift_extension_minutes = 15 # 实际延期不超过一班时长
 # check_interval_seconds = 30
 # pause_recheck_seconds = 15
 
