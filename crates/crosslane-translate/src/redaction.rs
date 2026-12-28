@@ -2417,7 +2417,8 @@ fn secret_ranges_with_auth(
             None => {}
         }
         let credential_key = auth::credential_reference_assignment(name, &text[..assignment.start]);
-        if sensitive_name(name) || credential_key {
+        let sensitive = sensitive_name(name) || credential_key;
+        if sensitive {
             if let Some(range) = auth::environment_literal_at(text, assignment.value_start) {
                 literal_defaults.push(range);
                 continue;
@@ -2431,11 +2432,7 @@ fn secret_ranges_with_auth(
                 .next()
                 .unwrap_or(""),
         );
-        if sensitive_name(name)
-            || credential_key
-            || encoded_auth
-            || auth::oauth_assignment(text, name, assignment.value_start)
-        {
+        if sensitive || encoded_auth || auth::oauth_assignment(text, name, assignment.value_start) {
             let prefix = &text[..assignment.start];
             let is_flag = prefix.ends_with("--");
             let is_query = prefix.ends_with('?') || prefix.ends_with('&');
@@ -2605,12 +2602,48 @@ struct Assignment<'a> {
     value_start: usize,
 }
 
+// Each side of a field name independently allows a single, optionally
+// backslash-escaped quote. Keep the quotes in the returned assignment.
+fn strip_assignment_quote(prefix: &str) -> &str {
+    match prefix.strip_suffix(['"', '\'']) {
+        Some(rest) => rest.strip_suffix('\\').unwrap_or(rest),
+        None => prefix,
+    }
+}
+
+// Find the leftmost valid suffix ending at the delimiter, without allocating
+// or running a bounded Unicode capture over the preceding 132 characters.
+fn assignment_name(prefix: &str) -> Option<(usize, &str)> {
+    let prefix = prefix.trim_end_matches([' ', '\t']);
+    let mut start = None;
+    for (offset, ch) in strip_assignment_quote(prefix)
+        .char_indices()
+        .rev()
+        .take(128)
+    {
+        match ch {
+            'a'..='z' | 'A'..='Z' | '_' => start = Some(offset),
+            '0'..='9' | '.' | '-' => {}
+            _ if ch.is_ascii() => break,
+            _ => {
+                // Use the same Unicode categories as the original rule.
+                // is_alphabetic() also accepts some marks and letter numbers.
+                static LETTER: OnceLock<Regex> = OnceLock::new();
+                static NUMBER: OnceLock<Regex> = OnceLock::new();
+                let scalar = &prefix[offset..offset + ch.len_utf8()];
+                if regex(&LETTER, r"\p{L}").is_match(scalar) {
+                    start = Some(offset);
+                } else if !regex(&NUMBER, r"\p{N}").is_match(scalar) {
+                    break;
+                }
+            }
+        }
+    }
+    let start = strip_assignment_quote(&prefix[..start?]).len();
+    Some((start, &prefix[start..]))
+}
+
 fn assignments(text: &str) -> impl Iterator<Item = Assignment<'_>> {
-    static NAME: OnceLock<Regex> = OnceLock::new();
-    let name_pattern = regex(
-        &NAME,
-        r#"(?P<name>(?:\\?["'])?[\p{L}_][\p{L}\p{N}_.-]{0,127}(?:\\?["'])?)[ \t]*(?:=|:|：|＝)\z"#,
-    );
     // Individual char searchers use UTF-8 byte prefilters; a heterogeneous
     // Unicode char-array search walks every character in debug builds.
     let mut delimiters = ['=', ':', '：', '＝'].map(|ch| text.match_indices(ch).peekable());
@@ -2624,25 +2657,13 @@ fn assignments(text: &str) -> impl Iterator<Item = Assignment<'_>> {
         delimiters[next].next()
     })
     .filter_map(move |(delimiter_start, delimiter)| {
-        let name_end = text[..delimiter_start].trim_end_matches([' ', '\t']).len();
-        // A name has at most 128 Unicode characters plus escaped quotes;
-        // horizontal spacing is accounted for without scanning Unicode
-        // captures over unrelated multi-megabyte history text.
-        let window_start = text[..name_end]
-            .char_indices()
-            .rev()
-            .nth(131)
-            .map_or(0, |(offset, _)| offset);
-        let mut probe = text[window_start..name_end].to_owned();
-        probe.push_str(delimiter);
-        let captures = name_pattern.captures(&probe)?;
-        let name = captures.name("name")?;
+        let (start, name) = assignment_name(&text[..delimiter_start])?;
         let value_offset = delimiter_start + delimiter.len();
         let value_start = value_offset + text[value_offset..].len()
             - text[value_offset..].trim_start_matches([' ', '\t']).len();
         Some(Assignment {
-            name: &text[window_start + name.start()..window_start + name.end()],
-            start: window_start + captures.get(0)?.start(),
+            name,
+            start,
             value_start,
         })
     })
@@ -3791,33 +3812,61 @@ mod tests {
         ));
     }
 
+    fn assert_assignment_equivalence(source: &str) {
+        static ORIGINAL: OnceLock<Regex> = OnceLock::new();
+        let original = regex(
+            &ORIGINAL,
+            r#"(?P<name>(?:\\?["'])?[\p{L}_][\p{L}\p{N}_.-]{0,127}(?:\\?["'])?)[ \t]*(?:=|:|：|＝)[ \t]*"#,
+        );
+        let expected: Vec<_> = original
+            .captures_iter(source)
+            .map(|captures| {
+                let whole = captures.get(0).unwrap();
+                (
+                    captures.name("name").unwrap().as_str(),
+                    whole.start(),
+                    whole.end(),
+                )
+            })
+            .collect();
+        let actual: Vec<_> = assignments(source)
+            .map(|found| (found.name, found.start, found.value_start))
+            .collect();
+        assert_eq!(actual, expected, "input: {source:?}");
+    }
+
     #[test]
     fn bounded_assignment_probes_match_the_original_capture_rule() {
-        let original = Regex::new(r#"(?P<name>(?:\\?["'])?[\p{L}_][\p{L}\p{N}_.-]{0,127}(?:\\?["'])?)[ \t]*(?:=|:|：|＝)[ \t]*"#).unwrap();
-        let sources = [
+        for source in [
             "password: 中文\n--token=fixture&limit=1".to_owned(),
             r#"{\"password\" : \"secret\", 'token': 'other'}"#.to_owned(),
             format!("{}password = value", "a".repeat(200)),
             format!("{}密码 ＝secret", "密".repeat(140)),
             format!("SecretKey{}=\t  value", " ".repeat(65536)),
             "a=   b:   c\n'x   =    y' token=next\nC:\\password=fixture".to_owned(),
-        ];
-        for source in sources {
-            let expected: Vec<_> = original
-                .captures_iter(&source)
-                .map(|captures| {
-                    let whole = captures.get(0).unwrap();
-                    (
-                        captures.name("name").unwrap().as_str().to_owned(),
-                        whole.start(),
-                        whole.end(),
-                    )
-                })
+            "123._abc=1 ١Ⅶ-Token²:2 a\u{345}b=3 x\u{301}=4 aⅣ:5 -0.=6".to_owned(),
+            r#"\"auth.token\'=x 'password=y token\":z \"\"=none"#.to_owned(),
+        ] {
+            assert_assignment_equivalence(&source);
+        }
+        for width in [125, 126, 127, 128, 129, 132, 256] {
+            let body = "密".repeat(width);
+            assert_assignment_equivalence(&format!("\\\"{body}\\\"\t＝\tval 12._{body}：x"));
+        }
+    }
+
+    #[test]
+    fn assignment_scanner_matches_regex_on_mixed_unicode_and_delimiters() {
+        use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(0xACCE_5510);
+        let alphabet = "abZ_19.-密é𝔄𠀀Ⅳ٢²\u{345}\u{301}🙂 \t\n\\\"'{}:=：＝"
+            .chars()
+            .collect::<Vec<_>>();
+        for _ in 0..256 {
+            let source: String = (0..128)
+                .map(|_| *alphabet.choose(&mut rng).unwrap())
                 .collect();
-            let actual: Vec<_> = assignments(&source)
-                .map(|found| (found.name.to_owned(), found.start, found.value_start))
-                .collect();
-            assert_eq!(actual, expected);
+            assert_assignment_equivalence(&source);
         }
     }
 

@@ -165,24 +165,25 @@ pub(super) fn credential_object_prefix(prefix: &str) -> bool {
         .rev()
         .nth(2048)
         .map_or(0, |(offset, _)| offset);
-    static AUTH_OBJECT: OnceLock<Regex> = OnceLock::new();
-    regex(
-        &AUTH_OBJECT,
-        r#"(?P<name>(?:\\?["'])?[\p{L}_][\p{L}\p{N}_.-]{0,127}(?:\\?["'])?)[ \t]*[:=]\s*[\[{]"#,
-    )
-    .captures_iter(&prefix[start..])
-    .filter(|captures| {
-        captures.name("name").is_some_and(|name| {
-            credential_container_property(name.as_str().trim_matches(['"', '\'', '\\']))
-                || sensitive_name(name.as_str())
-        })
-    })
-    .map(|captures| captures.get(0).expect("credential container"))
-    .any(|found| {
+    let prefix = &prefix[start..];
+    // Only a field followed by an object or array can open a credential
+    // container. Reuse the assignment grammar, preserving ASCII delimiters
+    // and Unicode whitespace after the delimiter.
+    static OBJECT: OnceLock<Regex> = OnceLock::new();
+    let mut openings = regex(&OBJECT, r"[:=]\s*[\[{]").find_iter(prefix);
+    openings.any(|found| {
+        let Some((_, name)) = super::assignment_name(&prefix[..found.start()]) else {
+            return false;
+        };
+        if !credential_container_property(name.trim_matches(['"', '\'', '\\']))
+            && !sensitive_name(name)
+        {
+            return false;
+        }
         let mut depth = 1usize;
         let mut quote = None;
         let mut escaped = false;
-        for ch in prefix[start + found.end()..].chars() {
+        for ch in prefix[found.end()..].chars() {
             if escaped {
                 escaped = false;
                 continue;
@@ -1250,6 +1251,32 @@ pub(super) fn only_references(text: &str) -> bool {
 mod tests {
     use crate::redaction::{redact_text, RedactionSession, REDACTED};
     use serde_json::json;
+
+    #[test]
+    fn credential_container_detection_respects_name_and_nesting_boundaries() {
+        for prefix in [
+            "auth =\n\u{3000}[{",
+            r#"\"credentials\" : { nested: ['}', "{", "]"], "#,
+            "123.-signing: {",
+            "config = { other: {}, 'encryption'\t: {",
+            "credentials: { value: 'still } quoted', ",
+        ] {
+            assert!(super::credential_object_prefix(prefix), "{prefix:?}");
+        }
+        for prefix in [
+            "config: {",
+            "credentials：{",
+            "auth\n: {",
+            "auth: [{ nested: '}' }], other: {",
+            "auth: []",
+            "credentials: closed, other: {",
+        ] {
+            assert!(!super::credential_object_prefix(prefix), "{prefix:?}");
+        }
+        let at_limit = format!("auth:{{{}", "界".repeat(2043));
+        assert!(super::credential_object_prefix(&at_limit));
+        assert!(!super::credential_object_prefix(&format!("{at_limit}界")));
+    }
 
     fn round_trip(source: &str, secrets: &[&str], kept: &[&str]) {
         let session = RedactionSession::new();
