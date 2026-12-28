@@ -28,14 +28,22 @@ use crate::identity::{
     CliService, IdeService,
 };
 
+mod admission;
+use admission::StreamSlots;
+pub use admission::{GenerationAdmission, StreamCapacity, StreamPermit};
+
 const KIRO_BUILDER_ID_PROFILE_ARN: &str =
     "arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX";
 const KIRO_SOCIAL_PROFILE_ARN: &str =
     "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK";
 const LOCAL_STREAM_SLOT_ENDPOINT: &str = "crosslane.stream-slot";
+const UNSENT_ROUTE_ENDPOINT: &str = "crosslane.route-changed";
 const PROFILE_CACHE_CAPACITY: usize = 500;
 const PROFILE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_DISCOVERY_PAGES: usize = 100;
+// A rejected generation has no useful output to wait for. Cap the total
+// diagnostic read independently of the (much longer) per-chunk stream timeout.
+const REJECTION_BODY_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct KiroError {
@@ -75,6 +83,16 @@ impl std::fmt::Debug for KiroError {
 impl std::error::Error for KiroError {}
 
 impl KiroError {
+    /// A malformed or incomplete response frame is not a connection
+    /// admission failure. Keep it out of account capacity feedback.
+    pub fn event_decode_error(error: std::io::Error) -> Self {
+        Self {
+            status: None,
+            endpoint: "event-stream".into(),
+            message: error.to_string(),
+        }
+    }
+
     /// A local capacity failure has no supplier response and must not affect
     /// account health or cause another attempt against the same semaphore.
     pub fn stream_slot_timeout(timeout_ms: u64) -> Self {
@@ -86,7 +104,22 @@ impl KiroError {
     }
 
     pub fn is_local_overload(&self) -> bool {
-        self.endpoint == LOCAL_STREAM_SLOT_ENDPOINT && self.status == Some(503)
+        (self.endpoint == LOCAL_STREAM_SLOT_ENDPOINT && self.status == Some(503))
+            || self.is_unsent_route_change()
+    }
+
+    /// No bytes were committed. This is distinct from an ambiguous network
+    /// failure, for which changing models could duplicate a generation.
+    pub fn unsent_route_change() -> Self {
+        Self {
+            status: Some(503),
+            endpoint: UNSENT_ROUTE_ENDPOINT.into(),
+            message: "selected account or route changed before upstream dispatch".into(),
+        }
+    }
+
+    pub fn is_unsent_route_change(&self) -> bool {
+        self.endpoint == UNSENT_ROUTE_ENDPOINT && self.status == Some(503)
     }
 
     pub fn is_auth(&self) -> bool {
@@ -131,22 +164,41 @@ impl KiroError {
     pub fn retry_after_ms(&self) -> Option<u64> {
         retry_after_millis(&self.message)
     }
+
+    /// Scheduler cooldowns are absolute eligibility fences. Unlike a single
+    /// caller's retry delay, they must not truncate a longer provider hint.
+    pub fn cooldown_ms(&self) -> Option<u64> {
+        raw_retry_after_millis(&self.message)
+    }
 }
 
 /// Preserve Kiro's bounded retry hint without changing the public error shape.
 pub fn retry_after_millis(message: &str) -> Option<u64> {
+    raw_retry_after_millis(message).map(|delay| delay.min(300_000))
+}
+
+fn raw_retry_after_millis(message: &str) -> Option<u64> {
     let start = message.find('{')?;
     let value: serde_json::Value = serde_json::from_str(&message[start..]).ok()?;
-    value
-        .get("retryAfterMilliseconds")?
-        .as_u64()
-        .map(|delay| delay.min(300_000))
+    value.get("retryAfterMilliseconds")?.as_u64()
+}
+
+fn http_retry_after_ms(value: &str, now: time::OffsetDateTime) -> Option<u64> {
+    if let Ok(seconds) = value.trim().parse::<u64>() {
+        return seconds.checked_mul(1_000);
+    }
+    let at =
+        time::OffsetDateTime::parse(value.trim(), &time::format_description::well_known::Rfc2822)
+            .ok()?;
+    let nanos = (at - now).whole_nanoseconds().max(0);
+    u64::try_from((nanos + 999_999) / 1_000_000).ok()
 }
 
 /// Stream assembly retains the structured local endpoint in KiroError's
 /// display form. Do not classify arbitrary supplier 503s as local overload.
 pub fn text_is_local_overload(message: &str) -> bool {
     message.starts_with("Kiro crosslane.stream-slot returned Some(503): ")
+        || message.starts_with("Kiro crosslane.route-changed returned Some(503): ")
 }
 
 pub fn text_is_auth_error(message: &str) -> bool {
@@ -236,15 +288,88 @@ pub fn text_is_request_rejection(message: &str) -> bool {
 }
 
 fn contains_status(text: &str, status: u16) -> bool {
+    // Error strings can also carry Retry-After milliseconds, token counts,
+    // frame lengths and endpoint ports. None of those numbers is an HTTP
+    // status. Accept a leading code or a code labelled as a status.
     let status = status.to_string();
-    text.split(|character: char| !character.is_ascii_alphanumeric())
-        .any(|word| word == status)
+    text.match_indices(status.as_str()).any(|(index, _)| {
+        let rest = &text[index + status.len()..];
+        if rest.starts_with(|ch: char| ch.is_ascii_alphanumeric()) {
+            return false;
+        }
+        let prefix = text[..index].trim_end_matches(|ch: char| {
+            ch.is_ascii_whitespace() || matches!(ch, ':' | '=' | '"' | '\'' | '(' | '[')
+        });
+        if prefix.is_empty() {
+            return true;
+        }
+        if prefix.len() == index {
+            return false;
+        }
+        if prefix.ends_with("returned some")
+            || prefix.ends_with("http/1.1")
+            || prefix.ends_with("http/2")
+        {
+            return true;
+        }
+        matches!(
+            prefix.rsplit(|ch: char| !ch.is_ascii_alphanumeric()).next(),
+            Some(
+                "http"
+                    | "status"
+                    | "code"
+                    | "statuscode"
+                    | "httpstatus"
+                    | "httpstatuscode"
+                    | "returned"
+                    | "error"
+            )
+        )
+    })
+}
+
+/// Drain local wait budget only while waiting for a prerequisite, never
+/// while reading an actual generation. A ready future can pass a zero budget.
+async fn local_wait<T>(
+    admission: Option<&dyn GenerationAdmission>,
+    future: impl std::future::Future<Output = Result<T, KiroError>>,
+) -> Result<T, KiroError> {
+    let Some(admission) = admission else {
+        return future.await;
+    };
+    tokio::pin!(future);
+    if let std::task::Poll::Ready(result) = futures::poll!(&mut future) {
+        return result;
+    }
+    wait_for_prerequisite(admission, future).await
+}
+
+async fn wait_for_prerequisite<T>(
+    admission: &dyn GenerationAdmission,
+    future: impl std::future::Future<Output = Result<T, KiroError>>,
+) -> Result<T, KiroError> {
+    if admission.immediate_only() {
+        return Err(KiroError::unsent_route_change());
+    }
+    let _waiting = admission.waiting()?;
+    admission.blocked();
+    let started = Instant::now();
+    match admission.remaining() {
+        None => future.await,
+        Some(remaining) if remaining.is_zero() => Err(KiroError::stream_slot_timeout(0)),
+        Some(_) => tokio::select! {
+            biased;
+            () = admission.wait_until_expired() =>
+                Err(KiroError::stream_slot_timeout(started.elapsed().as_millis() as u64)),
+            result = future => result,
+        },
+    }
 }
 
 pub struct KiroResponse {
     pub endpoint: EndpointDefinition,
     pub response: Response,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    permit: StreamPermit,
     stream_slot_wait_ms: u64,
     /// Client dispatch start of this accepted attempt: after both permits,
     /// immediately before `send`. Not a network or server receive time.
@@ -300,13 +425,7 @@ impl KiroResponse {
         self.stream_slot_wait_ms
     }
 
-    pub fn into_parts(
-        self,
-    ) -> (
-        EndpointDefinition,
-        Response,
-        tokio::sync::OwnedSemaphorePermit,
-    ) {
+    pub fn into_parts(self) -> (EndpointDefinition, Response, StreamPermit) {
         (self.endpoint, self.response, self.permit)
     }
 
@@ -315,12 +434,7 @@ impl KiroResponse {
     #[cfg(feature = "crs")]
     pub fn into_parts_with_payload(
         self,
-    ) -> (
-        EndpointDefinition,
-        Response,
-        tokio::sync::OwnedSemaphorePermit,
-        KiroPayload,
-    ) {
+    ) -> (EndpointDefinition, Response, StreamPermit, KiroPayload) {
         (
             self.endpoint,
             self.response,
@@ -607,11 +721,13 @@ pub struct KiroClient {
     short: Client,
     mcp: Client,
     stream: Client,
+    guarded_mcp: Client,
+    guarded_stream: Client,
     cache: Arc<EndpointCache>,
     overrides: EndpointOverrides,
     upstream: UpstreamConfig,
     short_slots: Arc<tokio::sync::Semaphore>,
-    stream_slots: Arc<tokio::sync::Semaphore>,
+    stream_slots: Arc<StreamSlots>,
     model_fetches: Arc<DashMap<(String, String), InFlightModelFetch>>,
     profile_fetches: Arc<DashMap<ProfileFetchKey, InFlightProfileFetch>>,
     profile_cache: Arc<Mutex<lru::LruCache<ProfileFetchKey, CachedProfile>>>,
@@ -655,23 +771,35 @@ impl KiroClient {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(build_error)?;
-        let mcp = Client::builder()
-            .pool_max_idle_per_host(upstream.pool.http_max_connections)
-            .pool_idle_timeout(idle)
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_millis(
-                upstream.web_search_timeout_ms.clamp(1_000, 300_000),
-            ))
+        let mcp_builder = || {
+            Client::builder()
+                .pool_max_idle_per_host(upstream.pool.http_max_connections)
+                .pool_idle_timeout(idle)
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_millis(
+                    upstream.web_search_timeout_ms.clamp(1_000, 300_000),
+                ))
+        };
+        let mcp = mcp_builder().build().map_err(build_error)?;
+        // A 307 or 308 would otherwise replay the POST without a new lease,
+        // and could send a model payload to an unapproved destination.
+        let guarded_mcp = mcp_builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(build_error)?;
         // There is deliberately no total timeout: legitimate generations may be long.
         // A finite per-read timeout still prevents a silent peer from pinning a slot forever.
         // hyper does not pipeline HTTP/1.1 requests, avoiding long-stream HOL blocking.
-        let stream = Client::builder()
-            .pool_max_idle_per_host(upstream.pool.stream_max_connections)
-            .pool_idle_timeout(idle)
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_millis(upstream.stream_read_timeout_ms))
+        let stream_builder = || {
+            Client::builder()
+                .pool_max_idle_per_host(upstream.pool.stream_max_connections)
+                .pool_idle_timeout(idle)
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_millis(upstream.stream_read_timeout_ms))
+        };
+        let stream = stream_builder().build().map_err(build_error)?;
+        let guarded_stream = stream_builder()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(build_error)?;
         Ok(Self {
@@ -679,6 +807,8 @@ impl KiroClient {
             short,
             mcp,
             stream,
+            guarded_mcp,
+            guarded_stream,
             cache: Arc::new(EndpointCache::default()),
             overrides,
             short_slots: Arc::new(tokio::sync::Semaphore::new(
@@ -688,7 +818,7 @@ impl KiroClient {
                     .saturating_mul(upstream.pool.http_pipelining)
                     .max(1),
             )),
-            stream_slots: Arc::new(tokio::sync::Semaphore::new(
+            stream_slots: Arc::new(StreamSlots::new(
                 upstream
                     .pool
                     .stream_max_connections
@@ -706,6 +836,27 @@ impl KiroClient {
 
     pub fn endpoint_cache(&self) -> Arc<EndpointCache> {
         Arc::clone(&self.cache)
+    }
+
+    /// Adopt the running stream counters before publishing a new client.
+    pub fn inherit_stream_slots(&mut self, previous: &Self) {
+        self.stream_slots = Arc::clone(&previous.stream_slots);
+    }
+
+    pub fn configure_stream_sharing(
+        &self,
+        config: Option<&crosslane_core::config::UntaggedConfig>,
+    ) {
+        let pool = &self.upstream.pool;
+        let limit = pool
+            .stream_max_connections
+            .saturating_mul(pool.stream_pipelining)
+            .max(1);
+        self.stream_slots.configure(limit, config);
+    }
+
+    pub fn stream_capacity(&self) -> StreamCapacity {
+        self.stream_slots.capacity()
     }
 
     pub fn with_model_policy(mut self, policy: Arc<crosslane_provider::ModelPolicy>) -> Self {
@@ -744,6 +895,17 @@ impl KiroClient {
         payload: &KiroPayload,
         explicit: Option<EndpointKey>,
     ) -> Result<KiroResponse, KiroError> {
+        self.generate_with_admission(account, payload, explicit, None)
+            .await
+    }
+
+    pub async fn generate_with_admission(
+        &self,
+        account: &Account,
+        payload: &KiroPayload,
+        explicit: Option<EndpointKey>,
+        admission: Option<&dyn GenerationAdmission>,
+    ) -> Result<KiroResponse, KiroError> {
         #[cfg(feature = "crs")]
         if explicit.is_none()
             && payload.requires_native_generation()
@@ -755,10 +917,11 @@ impl KiroClient {
             // call and run their own recovery. Select that protocol before
             // generation; do not learn a preference for unrelated requests.
             return self
-                .generate_at_endpoint_isolated(account, payload, EndpointKey::Runtime)
+                .generate_isolated_with_admission(account, payload, EndpointKey::Runtime, admission)
                 .await;
         }
-        drop(self.admit_model(payload).await?);
+        let scheduler = admission.filter(|guard| guard.protected());
+        drop(local_wait(scheduler, self.admit_model(payload)).await?);
         let explicit = explicit.or(self.upstream.preferred_endpoint.map(EndpointKey::from));
         let order = self
             .cache
@@ -777,7 +940,7 @@ impl KiroClient {
         for key in order {
             let endpoint = EndpointDefinition::for_account(key, &self.overrides, account)?;
             match self
-                .send_generation(account, payload, endpoint.clone())
+                .send_generation(account, payload, endpoint.clone(), admission)
                 .await
             {
                 Ok(response) => {
@@ -786,6 +949,14 @@ impl KiroClient {
                     return Ok(response);
                 }
                 Err(mut error) => {
+                    // A protected lease covers exactly one physical send.
+                    // Endpoint retries need their own approved account permit.
+                    if scheduler.is_some() {
+                        if error.status == Some(403) && (error.is_quota() || error.is_throttle()) {
+                            error.status = Some(429);
+                        }
+                        return Err(error);
+                    }
                     if error.status == Some(401) {
                         auth_rejections += 1;
                         continue;
@@ -893,7 +1064,20 @@ impl KiroClient {
         prepared_payload: &KiroPayload,
         endpoint: EndpointKey,
     ) -> Result<KiroResponse, KiroError> {
-        drop(self.admit_model(prepared_payload).await?);
+        self.generate_isolated_with_admission(account, prepared_payload, endpoint, None)
+            .await
+    }
+
+    #[cfg(feature = "crs")]
+    pub async fn generate_isolated_with_admission(
+        &self,
+        account: &Account,
+        prepared_payload: &KiroPayload,
+        endpoint: EndpointKey,
+        admission: Option<&dyn GenerationAdmission>,
+    ) -> Result<KiroResponse, KiroError> {
+        let scheduler = admission.filter(|guard| guard.protected());
+        drop(local_wait(scheduler, self.admit_model(prepared_payload)).await?);
         let endpoint = EndpointDefinition::for_account(endpoint, &self.overrides, account)?;
         if (account.credentials.auth_method == AuthMethod::ApiKey
             || account_api_region(account)?.starts_with("us-gov-"))
@@ -939,7 +1123,7 @@ impl KiroClient {
                 })?;
             frozen_account.profile_arn = Some(profile.into());
         }
-        self.send_generation(&frozen_account, prepared_payload, endpoint)
+        self.send_generation(&frozen_account, prepared_payload, endpoint, admission)
             .await
             .map_err(|mut error| {
                 if error.status == Some(403) && (error.is_quota() || error.is_throttle()) {
@@ -953,6 +1137,10 @@ impl KiroClient {
     /// values and the fixed Social profile do not require a network request;
     /// missing IdC values are discovered once per access token.
     pub async fn resolve_profile_arn(&self, account: &Account) -> Result<String, KiroError> {
+        self.profile_arn(account, false).await
+    }
+
+    async fn profile_arn(&self, account: &Account, cached_only: bool) -> Result<String, KiroError> {
         if account.credentials.auth_method == AuthMethod::ApiKey {
             return Err(KiroError {
                 status: Some(400),
@@ -992,6 +1180,9 @@ impl KiroClient {
                 }
             }
             cache.pop(&fetch_key);
+        }
+        if cached_only {
+            return Err(KiroError::unsent_route_change());
         }
         let fetch_id = Uuid::new_v4();
         let fetch = match self.profile_fetches.entry(fetch_key.clone()) {
@@ -1217,6 +1408,17 @@ impl KiroClient {
         query: &str,
         redaction_session: &crosslane_translate::RedactionSession,
     ) -> Result<WebSearchResults, KiroError> {
+        self.web_search_with_admission(account, query, redaction_session, None)
+            .await
+    }
+
+    pub async fn web_search_with_admission(
+        &self,
+        account: &Account,
+        query: &str,
+        redaction_session: &crosslane_translate::RedactionSession,
+        admission: Option<&dyn GenerationAdmission>,
+    ) -> Result<WebSearchResults, KiroError> {
         let query = query.trim();
         if query.is_empty() {
             return Err(KiroError {
@@ -1240,10 +1442,14 @@ impl KiroClient {
                 message: "redacted web search query exceeds 2000 characters".into(),
             });
         }
-        let _permit = Arc::clone(&self.short_slots)
-            .acquire_owned()
-            .await
-            .map_err(build_error)?;
+        let scheduler = admission.filter(|guard| guard.protected());
+        let _permit = local_wait(scheduler, async {
+            Arc::clone(&self.short_slots)
+                .acquire_owned()
+                .await
+                .map_err(build_error)
+        })
+        .await?;
         let url = self.web_search_url(account)?;
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1271,19 +1477,36 @@ impl KiroClient {
         }
         let redaction_report = redaction_session.outgoing_redaction_report(&request, 0);
         log_redaction_report("web_search", "MCP web_search", &redaction_report);
-        let response = self
-            .mcp
+        let client = if admission.is_some() {
+            &self.guarded_mcp
+        } else {
+            &self.mcp
+        };
+        let request = client
             .post(url.clone())
             .headers(mcp_headers(account, native, &self.upstream.ide_version)?)
             .json(&request)
-            .send()
-            .await
-            .map_err(|error| KiroError {
-                status: None,
-                endpoint: "MCP web_search".into(),
-                message: error.to_string(),
-            })?;
+            .build()
+            .map_err(build_error)?;
+        if let Some(admission) = admission {
+            admission.commit(false).await?;
+        }
+        let response = client.execute(request).await.map_err(|error| KiroError {
+            status: None,
+            endpoint: "MCP web_search".into(),
+            message: error.to_string(),
+        })?;
         let status = response.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            if let Some(guard) = scheduler {
+                guard.record_429();
+            }
+        }
+        if let Some(guard) = scheduler.filter(|_| !status.is_success()) {
+            return Err(
+                response_error(response, "MCP web_search", RejectionSource::Tool(guard)).await,
+            );
+        }
         let body = bounded_response_text(response, 8 * 1024 * 1024, "MCP web_search").await?;
         if !status.is_success() {
             return Err(KiroError {
@@ -1404,13 +1627,26 @@ impl KiroClient {
         account: &Account,
         payload: &KiroPayload,
         mut endpoint: EndpointDefinition,
+        admission: Option<&dyn GenerationAdmission>,
     ) -> Result<KiroResponse, KiroError> {
+        // Only protected reservations participate in scheduler waits. The
+        // send fence below also covers legacy requests and endpoint retries.
+        let scheduler = admission.filter(|guard| guard.protected());
         // Profile discovery uses the short-request pool. Resolve only this
         // small routing value before taking generation capacity.
         let runtime_profile = if endpoint.key == EndpointKey::Runtime
             && account.credentials.auth_method != AuthMethod::ApiKey
         {
-            Some(self.resolve_profile_arn(account).await?)
+            // The first poll on a miss spawns a shared discovery task.
+            // Check local caches before registering a wait, but never start
+            // remote discovery for a caller denied a queue position.
+            let profile = self.profile_arn(account, scheduler.is_some()).await;
+            Some(match (scheduler, profile) {
+                (Some(guard), Err(error)) if error.is_unsent_route_change() => {
+                    wait_for_prerequisite(guard, self.profile_arn(account, false)).await?
+                }
+                (_, result) => result?,
+            })
         } else {
             None
         };
@@ -1418,13 +1654,13 @@ impl KiroClient {
         // retain additional full-context copies or run transport redaction
         // before an upstream stream slot is available.
         let slot_wait_started = Instant::now();
-        let permit = tokio::time::timeout(
-            Duration::from_millis(self.upstream.stream_slot_wait_timeout_ms),
-            Arc::clone(&self.stream_slots).acquire_owned(),
-        )
-        .await
-        .map_err(|_| KiroError::stream_slot_timeout(self.upstream.stream_slot_wait_timeout_ms))?
-        .map_err(build_error)?;
+        let (permit, withdrawn) = self
+            .stream_slots
+            .acquire(
+                scheduler,
+                Duration::from_millis(self.upstream.stream_slot_wait_timeout_ms),
+            )
+            .await?;
         let stream_slot_wait_ms = slot_wait_started.elapsed().as_millis() as u64;
         // Protocol capabilities are resolved before dispatch. A 400 describes
         // this request, not temporary account health: do not probe by removing
@@ -1495,24 +1731,49 @@ impl KiroClient {
                 }
             }
         }
-        let model_permit = self.admit_model(&payload).await?;
+        // A concurrent policy change must not make a protected request hold
+        // a connection while waiting for the policy writer.
+        let policy = self.admit_model(&payload);
+        tokio::pin!(policy);
+        let model_permit = if scheduler.is_some() {
+            match futures::poll!(&mut policy) {
+                std::task::Poll::Ready(permit) => permit?,
+                std::task::Poll::Pending => return Err(KiroError::unsent_route_change()),
+            }
+        } else {
+            policy.await?
+        };
         let redaction_report =
             redaction_session.outgoing_redaction_report(&wire, payload.protected_history_len());
         log_redaction_report("generation", endpoint.name, &redaction_report);
-        let dispatched_at = Instant::now();
-        let response = self
-            .stream
+        let client = if admission.is_some() {
+            &self.guarded_stream
+        } else {
+            &self.stream
+        };
+        let mut request = client
             .post(&endpoint.url)
             .headers(headers(account, &endpoint, &self.upstream)?)
-            .json(&wire)
-            .send()
-            .await
-            .map_err(|error| KiroError {
-                status: None,
-                endpoint: endpoint.name.into(),
-                message: error.to_string(),
-            })?;
+            .json(&wire);
+        if let Some(timeout) = scheduler.and_then(|guard| guard.max_duration()) {
+            request = request.timeout(timeout);
+        }
+        let request = request.build().map_err(build_error)?;
+        if let Some(guard) = admission {
+            guard.commit(withdrawn && scheduler.is_some()).await?;
+        }
+        let dispatched_at = Instant::now();
+        let response = client.execute(request).await.map_err(|error| KiroError {
+            status: None,
+            endpoint: endpoint.name.into(),
+            message: error.to_string(),
+        })?;
         drop(model_permit);
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            if let Some(guard) = scheduler {
+                guard.record_429();
+            }
+        }
         if response.status().is_success() {
             #[cfg(feature = "crs")]
             if !payload.restore_summary_secrets {
@@ -1540,18 +1801,57 @@ impl KiroClient {
                 prepared_payload,
             });
         }
-        Err(response_error(response, &endpoint).await)
+        let source = scheduler.map_or(RejectionSource::Legacy, RejectionSource::Generation);
+        Err(response_error(response, endpoint.name, source).await)
     }
 
     pub async fn collect_events(&self, response: Response) -> Result<Vec<KiroEvent>, KiroError> {
+        self.collect_events_observed(response, |_| {}).await
+    }
+
+    /// Observe semantic progress as frames arrive. In particular a request
+    /// which never reaches EOF must remain visible to the circuit breaker.
+    pub async fn collect_events_observed(
+        &self,
+        response: Response,
+        mut observe: impl FnMut(&KiroEvent),
+    ) -> Result<Vec<KiroEvent>, KiroError> {
+        self.collect_events_until(response, |event| {
+            observe(event);
+            false
+        })
+        .await
+    }
+
+    /// Stop after including an event identified as terminal by the caller.
+    /// Protocol exceptions remain errors even if the observer also stops.
+    pub async fn collect_events_until(
+        &self,
+        response: Response,
+        mut observe: impl FnMut(&KiroEvent) -> bool,
+    ) -> Result<Vec<KiroEvent>, KiroError> {
         let mut source = response.bytes_stream();
         let mut buffer = bytes::BytesMut::new();
         let mut decoder = EventStreamDecoder;
         let mut output = Vec::new();
-        while let Some(chunk) = source.next().await {
-            let chunk = chunk.map_err(build_error)?;
-            buffer.extend_from_slice(&chunk);
-            while let Some(event) = decoder.decode(&mut buffer).map_err(build_error)? {
+        loop {
+            let eof = match source.next().await {
+                Some(chunk) => {
+                    buffer.extend_from_slice(&chunk.map_err(build_error)?);
+                    false
+                }
+                None => true,
+            };
+            loop {
+                let next = if eof {
+                    decoder.decode_eof(&mut buffer)
+                } else {
+                    decoder.decode(&mut buffer)
+                };
+                let Some(event) = next.map_err(KiroError::event_decode_error)? else {
+                    break;
+                };
+                let stop = observe(&event);
                 if let KiroEvent::Error { kind, message } = &event {
                     return Err(KiroError {
                         status: None,
@@ -1560,19 +1860,14 @@ impl KiroClient {
                     });
                 }
                 output.push(event);
+                if stop {
+                    return Ok(output);
+                }
+            }
+            if eof {
+                return Ok(output);
             }
         }
-        while let Some(event) = decoder.decode_eof(&mut buffer).map_err(build_error)? {
-            if let KiroEvent::Error { kind, message } = &event {
-                return Err(KiroError {
-                    status: None,
-                    endpoint: "event-stream".into(),
-                    message: format!("{kind}: {message}"),
-                });
-            }
-            output.push(event);
-        }
-        Ok(output)
     }
 
     pub fn event_stream(
@@ -1657,6 +1952,24 @@ impl KiroClient {
             .map(|(models, _)| models)
     }
 
+    /// Fetch one catalog without converting access errors or incomplete pages
+    /// into subscription defaults. The scheduler coalesces these calls by
+    /// identity and credential generation before assigning a proof round.
+    pub async fn discover_models_verified(
+        &self,
+        account: &Account,
+    ) -> Result<(Vec<ModelInfo>, ModelSource), KiroError> {
+        if account.credentials.auth_method == AuthMethod::ApiKey {
+            return Ok((
+                crate::catalog::static_models_for_account(account),
+                ModelSource::Static,
+            ));
+        }
+        self.fetch_models_from_endpoints(account, true)
+            .await
+            .map(|models| (models, ModelSource::Upstream))
+    }
+
     pub async fn discover_models(
         &self,
         account: &Account,
@@ -1722,6 +2035,14 @@ impl KiroClient {
     }
 
     async fn fetch_models_once(&self, account: &Account) -> Result<Vec<ModelInfo>, KiroError> {
+        self.fetch_models_from_endpoints(account, false).await
+    }
+
+    async fn fetch_models_from_endpoints(
+        &self,
+        account: &Account,
+        verified: bool,
+    ) -> Result<Vec<ModelInfo>, KiroError> {
         let endpoint_revision = self.cache.revision(&account.id);
         let native_default = (self.overrides.management_url.is_some()
             || (self.overrides.amazonq_url.is_none()
@@ -1749,6 +2070,7 @@ impl KiroClient {
                             .await
                         {
                             Ok(Ok(profile)) => profile,
+                            Ok(Err(error)) if verified => return Err(error),
                             Ok(Err(error)) => {
                                 last_error = Some(error);
                                 continue 'endpoints;
@@ -1843,15 +2165,30 @@ impl KiroClient {
                     struct Models {
                         models: Vec<ModelInfo>,
                         error: Option<serde_json::Value>,
+                        #[serde(rename = "__type")]
+                        exception: Option<serde_json::Value>,
+                        error_code: Option<serde_json::Value>,
+                        error_message: Option<serde_json::Value>,
                         #[serde(default)]
                         next_token: Option<String>,
                     }
                     let text =
                         bounded_response_text(response, 8 * 1024 * 1024, "ListAvailableModels")
                             .await?;
-                    let response = serde_json::from_str::<Models>(&text).map_err(build_error)?;
-                    if response.error.is_some() {
-                        return Err(build_error("model discovery returned an error envelope"));
+                    let invalid = |message: &str| KiroError {
+                        status: Some(502),
+                        endpoint: "ListAvailableModels".into(),
+                        message: message.into(),
+                    };
+                    let response = serde_json::from_str::<Models>(&text)
+                        .map_err(|_| invalid("model discovery returned a malformed catalog"))?;
+                    if response.error.is_some()
+                        || (verified
+                            && (response.exception.is_some()
+                                || response.error_code.is_some()
+                                || response.error_message.is_some()))
+                    {
+                        return Err(invalid("model discovery returned an error envelope"));
                     }
                     collected.extend(response.models);
                     if let Some(token) = response.next_token.filter(|token| !token.is_empty()) {
@@ -1866,7 +2203,7 @@ impl KiroClient {
                         .iter()
                         .any(|model| model.model_id.trim().is_empty())
                     {
-                        return Err(build_error("model discovery returned an empty model ID"));
+                        return Err(invalid("model discovery returned an empty model ID"));
                     }
                     self.cache.mark_success_if_revision(
                         &account.id,
@@ -1876,7 +2213,17 @@ impl KiroClient {
                     );
                     return Ok(collected);
                 } else {
-                    let mut error = response_error(response, &endpoint).await;
+                    let source = if verified {
+                        RejectionSource::VerifiedCatalog
+                    } else {
+                        RejectionSource::Legacy
+                    };
+                    let mut error = response_error(response, endpoint.name, source).await;
+                    // A secondary endpoint cannot repair the credential
+                    // evidence of a failed or truncated management scan.
+                    if verified && (page != 0 || error.is_auth()) {
+                        return Err(error);
+                    }
                     match error.status {
                         Some(401) => {
                             last_error = Some(error);
@@ -2235,24 +2582,78 @@ fn metadata_headers(
     Ok(output)
 }
 
-async fn response_error(response: Response, endpoint: &EndpointDefinition) -> KiroError {
+#[derive(Clone, Copy)]
+enum RejectionSource<'a> {
+    Legacy,
+    VerifiedCatalog,
+    Generation(&'a dyn GenerationAdmission),
+    Tool(&'a dyn GenerationAdmission),
+}
+
+struct PendingRejection<'a> {
+    admission: Option<&'a dyn GenerationAdmission>,
+    status: u16,
+    retry_after_ms: u64,
+}
+
+impl Drop for PendingRejection<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.admission {
+            guard.cancelled_rejection(self.status, self.retry_after_ms);
+        }
+    }
+}
+
+async fn response_error(
+    response: Response,
+    endpoint: &str,
+    source: RejectionSource<'_>,
+) -> KiroError {
+    let guarded = !matches!(source, RejectionSource::Legacy);
     let status = response.status();
-    let retry_after = response
+    // A gateway can append its own hint without replacing the supplier's.
+    // A malformed first value must not hide a longer valid cooldown. Keep
+    // the legacy first-header interpretation outside protected scheduling.
+    let count = if guarded { usize::MAX } else { 1 };
+    let now = time::OffsetDateTime::now_utc();
+    let kiro_delay = response
         .headers()
-        .get("x-amzn-kiro-ratelimit-retry-after")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .or_else(|| {
-            response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<u64>().ok())
-                .and_then(|seconds| seconds.checked_mul(1_000))
-        });
-    let text = bounded_response_text(response, 1024 * 1024, endpoint.name)
-        .await
-        .unwrap_or_else(|_| status.to_string());
+        .get_all("x-amzn-kiro-ratelimit-retry-after")
+        .iter()
+        .take(count)
+        .filter_map(|value| value.to_str().ok()?.trim().parse::<u64>().ok())
+        .max();
+    let http_delay = response
+        .headers()
+        .get_all("retry-after")
+        .iter()
+        .take(count)
+        .filter_map(|value| http_retry_after_ms(value.to_str().ok()?, now))
+        .max();
+    let retry_after = if guarded {
+        kiro_delay.max(http_delay)
+    } else {
+        kiro_delay.or(http_delay)
+    };
+    let read = bounded_response_text(response, 1024 * 1024, endpoint);
+    let text = if let RejectionSource::Generation(guard) | RejectionSource::Tool(guard) = source {
+        // A tool rejection says nothing about model availability. Only a
+        // confirmed credential failure is shared across both operations.
+        let shared = matches!(source, RejectionSource::Generation(_))
+            || status == reqwest::StatusCode::UNAUTHORIZED;
+        let mut pending = PendingRejection {
+            admission: shared.then_some(guard),
+            status: status.as_u16(),
+            retry_after_ms: retry_after.unwrap_or_default(),
+        };
+        let result = tokio::time::timeout(REJECTION_BODY_TIMEOUT, read).await;
+        // The caller will classify the terminal error exactly once.
+        pending.admission = None;
+        result.ok().and_then(Result::ok)
+    } else {
+        read.await.ok()
+    }
+    .unwrap_or_else(|| status.to_string());
     let text = if text.trim().is_empty() {
         format!(
             "upstream returned HTTP {} without an error message",
@@ -2268,21 +2669,34 @@ async fn response_error(response: Response, endpoint: &EndpointDefinition) -> Ki
         structured = Some(serde_json::json!({"message":truncate_chars(&text, 500)}));
     }
     let text = if let Some(mut value) = structured {
-        let delay = retry_after.or_else(|| {
-            value
-                .get("retryAfterMilliseconds")
-                .and_then(serde_json::Value::as_u64)
-        });
+        let body_delay = value
+            .get("retryAfterMilliseconds")
+            .and_then(serde_json::Value::as_u64);
+        let delay = if guarded {
+            retry_after.max(body_delay)
+        } else {
+            retry_after.or(body_delay).map(|delay| delay.min(300_000))
+        };
         if value.to_string().chars().count() > 1_500 {
             // Truncating raw JSON can discard its reason or retry hint. Bound
             // diagnostic fields first so classification still sees valid JSON.
             let mut bounded = serde_json::json!({});
-            for field in ["message", "Message", "__type", "_type", "reason"] {
+            for field in [
+                "message",
+                "Message",
+                "__type",
+                "_type",
+                "reason",
+                "scope",
+                "limitScope",
+            ] {
                 if let Some(text) = value.get(field).and_then(serde_json::Value::as_str) {
+                    // Leave room for keys, retryAfterMilliseconds and the
+                    // worst case of two JSON characters per escaped quote.
                     let limit = if field.eq_ignore_ascii_case("message") {
-                        250
+                        200
                     } else {
-                        100
+                        80
                     };
                     let text: String = text
                         .chars()
@@ -2295,7 +2709,7 @@ async fn response_error(response: Response, endpoint: &EndpointDefinition) -> Ki
             value = bounded;
         }
         if let Some(delay) = delay {
-            value["retryAfterMilliseconds"] = serde_json::json!(delay.min(300_000));
+            value["retryAfterMilliseconds"] = serde_json::json!(delay);
         }
         value.to_string()
     } else {
@@ -2303,7 +2717,7 @@ async fn response_error(response: Response, endpoint: &EndpointDefinition) -> Ki
     };
     KiroError {
         status: Some(status.as_u16()),
-        endpoint: endpoint.name.into(),
+        endpoint: endpoint.into(),
         message: text.chars().take(2_000).collect(),
     }
 }

@@ -13,8 +13,8 @@ pub use catalog::{
     static_subscription_can_serve, StaticModel, STATIC_MODEL_CATALOG,
 };
 pub use client::{
-    KiroClient, KiroError, KiroResponse, ModelInfo, ModelSource, UsageInfo, UsageLimits,
-    UsageUserInfo,
+    GenerationAdmission, KiroClient, KiroError, KiroResponse, ModelInfo, ModelSource,
+    StreamCapacity, StreamPermit, UsageInfo, UsageLimits, UsageUserInfo,
 };
 pub use crosslane_translate::{WebSearchResult, WebSearchResults};
 pub use endpoint::{EndpointCache, EndpointDefinition, EndpointKey, EndpointPurpose};

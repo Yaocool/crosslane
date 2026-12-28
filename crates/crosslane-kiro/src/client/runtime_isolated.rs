@@ -410,10 +410,7 @@ async fn endpoint_isolated_admits_models_before_profile_handling_and_again_after
     assert!(error.message.contains("model_disabled"));
     policy.replace(&Default::default()).await;
 
-    let slots = Arc::clone(&client.stream_slots)
-        .acquire_many_owned(client.stream_slots.available_permits() as u32)
-        .await
-        .unwrap();
+    let slots = hold_all_streams(&client).await;
     let mut payload = payload;
     payload.profile_arn.clone_from(&account.profile_arn);
     let pending = client.generate_at_endpoint_isolated(&account, &payload, EndpointKey::Runtime);

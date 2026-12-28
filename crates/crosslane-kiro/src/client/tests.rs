@@ -8,9 +8,27 @@ use super::*;
 #[path = "request_contracts.rs"]
 mod request_contracts;
 
+#[path = "admission_tests.rs"]
+mod admission_tests;
+
 #[cfg(feature = "crs")]
 #[path = "runtime_isolated.rs"]
 mod runtime_isolated;
+
+async fn hold_all_streams(client: &KiroClient) -> Vec<StreamPermit> {
+    let mut held = Vec::new();
+    for _ in 0..client.stream_capacity().limit {
+        held.push(
+            client
+                .stream_slots
+                .acquire(None, Duration::ZERO)
+                .await
+                .unwrap()
+                .0,
+        );
+    }
+    held
+}
 
 #[tokio::test]
 async fn disabled_models_block_direct_calls_and_clones_already_waiting_for_a_slot() {
@@ -23,10 +41,7 @@ async fn disabled_models_block_direct_calls_and_clones_already_waiting_for_a_slo
     let policy = Arc::new(crosslane_provider::ModelPolicy::default());
     let client = test_client(&server).with_model_policy(Arc::clone(&policy));
     let old_client = client.clone();
-    let slots = Arc::clone(&client.stream_slots)
-        .acquire_many_owned(client.stream_slots.available_permits() as u32)
-        .await
-        .unwrap();
+    let slots = hold_all_streams(&client).await;
     let account = account(AuthMethod::Social);
     let payload = payload();
     let waiting = old_client.generate(&account, &payload, Some(EndpointKey::Codewhisperer));
@@ -495,6 +510,7 @@ async fn generation_rejects_unprepared_tool_history_before_network_io() {
             &account(AuthMethod::Idc),
             &invalid,
             generation_endpoint(&server),
+            None,
         )
         .await
     {
@@ -515,7 +531,7 @@ async fn generation_times_out_when_waiting_for_a_stream_slot() {
     upstream.pool.stream_max_connections = 1;
     upstream.stream_slot_wait_timeout_ms = 20;
     let client = KiroClient::new(upstream, EndpointOverrides::default()).expect("client");
-    let _held = client.stream_slots.acquire().await.expect("held slot");
+    let _held = hold_all_streams(&client).await;
     let session = crosslane_translate::RedactionSession::new();
     let mut queued_payload = payload();
     queued_payload.redaction_session = Some(session.clone());
@@ -530,6 +546,7 @@ async fn generation_times_out_when_waiting_for_a_stream_slot() {
             &account(AuthMethod::Idc),
             &queued_payload,
             generation_endpoint(&server),
+            None,
         )
         .await
     {
@@ -571,6 +588,7 @@ async fn generation_times_out_when_upstream_sends_no_response() {
             &account(AuthMethod::Idc),
             &payload(),
             generation_endpoint(&server),
+            None,
         )
         .await
     {

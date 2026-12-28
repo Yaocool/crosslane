@@ -384,6 +384,8 @@ fn native_error_message(value: &Value) -> String {
         .or_else(|| value.as_str())
         .unwrap_or("Unknown stream error");
     if value.get("reason").and_then(Value::as_str).is_none()
+        && value.get("scope").and_then(Value::as_str).is_none()
+        && value.get("limitScope").and_then(Value::as_str).is_none()
         && value
             .get("retryAfterMilliseconds")
             .and_then(Value::as_u64)
@@ -392,11 +394,15 @@ fn native_error_message(value: &Value) -> String {
         return message.into();
     }
     let mut error = serde_json::json!({"message":message});
-    if let Some(reason) = value.get("reason").and_then(Value::as_str) {
-        error["reason"] = Value::String(reason.into());
+    for field in ["reason", "scope", "limitScope"] {
+        if let Some(text) = value.get(field).and_then(Value::as_str) {
+            error[field] = Value::String(text.into());
+        }
     }
     if let Some(delay) = value.get("retryAfterMilliseconds").and_then(Value::as_u64) {
-        error["retryAfterMilliseconds"] = serde_json::json!(delay.min(300_000));
+        // The scheduler needs the entire cooldown even when the caller only
+        // accepts a shorter bounded retry hint.
+        error["retryAfterMilliseconds"] = serde_json::json!(delay);
     }
     error.to_string()
 }
@@ -710,6 +716,7 @@ mod tests {
             let body = serde_json::json!({
                 "message": "request rejected",
                 "reason": "USAGE_LIMIT_REACHED",
+                "scope": "region",
                 "retryAfterMilliseconds": 400_000
             });
             let headers = BTreeMap::from([(":event-type".into(), kind.into())]);
@@ -724,6 +731,9 @@ mod tests {
                 };
                 assert!(crate::client::text_is_quota_error(&message));
                 assert_eq!(crate::client::retry_after_millis(&message), Some(300_000));
+                let details = serde_json::from_str::<Value>(&message).unwrap();
+                assert_eq!(details["scope"], "region");
+                assert_eq!(details["retryAfterMilliseconds"], 400_000);
             }
         }
     }
