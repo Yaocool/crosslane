@@ -21,10 +21,7 @@ use crosslane_store::accounts::AccountStore;
 use crosslane_store::atomic::{lock_file_exclusive, ExclusiveFileLock};
 use crosslane_store::config_loader::ConfigHandle;
 use crosslane_translate::{
-    model::{
-        apply_adaptive_thinking, resolve_dynamic_model, thinking_enabled_for_model,
-        ThinkingDecision,
-    },
+    model::{apply_adaptive_thinking, thinking_enabled_for_model, ThinkingDecision},
     KiroPayload, TokenCountCache, WebSearchReplayCodec,
 };
 use rand::RngCore;
@@ -39,6 +36,9 @@ use crate::http::stream::KeepaliveHub;
 use crate::meter::Meter;
 use crate::stats::{ModelCache, StatsStore};
 use crate::tasks::TaskRegistry;
+
+mod catalog_refresh;
+use catalog_refresh::CatalogRefresh;
 
 pub struct TokenRefreshReport {
     pub checked: usize,
@@ -157,6 +157,7 @@ pub struct AppState {
     pub providers: Arc<crate::providers::ProviderManager>,
     pub(crate) provider_scheduler: crate::provider_routing::ProviderScheduler,
     model_refresh: tokio::sync::Notify,
+    pub(crate) catalog_refresh: CatalogRefresh,
     refresher: RwLock<TokenRefresher>,
     tls_config: RwLock<Option<axum_server::tls_rustls::RustlsConfig>>,
     runtime_handle: Option<tokio::runtime::Handle>,
@@ -306,11 +307,12 @@ impl AppState {
         let model_policy = Arc::new(crosslane_provider::ModelPolicy::new(current.models.clone()));
         let kiro = build_kiro_client(&current.upstream, &model_policy)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        kiro.configure_stream_sharing(current.pool.untagged.as_ref());
         let before_expiry = current.effective_token_refresh_before_expiry();
         let mut refresher = TokenRefresher::new(before_expiry)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         refresher.configure(before_expiry, &current.upstream.ide_version);
-        let pool = AccountPool::new(accounts.all().to_vec(), current.pool.clone());
+        let pool = AccountPool::new_persistent(accounts.all().to_vec(), &current, &paths.data_dir)?;
         let notifier = Notifier::persistent(
             current.webhook.clone(),
             current.notify.clone(),
@@ -348,6 +350,7 @@ impl AppState {
             providers,
             provider_scheduler: crate::provider_routing::ProviderScheduler::default(),
             model_refresh: tokio::sync::Notify::new(),
+            catalog_refresh: CatalogRefresh::default(),
             refresher: RwLock::new(refresher),
             tls_config: RwLock::new(None),
             runtime_handle: tokio::runtime::Handle::try_current().ok(),
@@ -558,37 +561,49 @@ impl AppState {
     /// Installs one durable account generation into both in-memory views.
     /// Callers must hold the account storage transaction when this is part of
     /// a write operation.
-    async fn install_account_store(&self, next: AccountStore) {
-        let invalidated_ids = self.with_accounts(|current| {
-            current
-                .all()
-                .iter()
-                .filter_map(|account| match next.find(&account.id) {
-                    None => Some(account.id.clone()),
-                    Some(replacement)
-                        if replacement.credentials.access_token
-                            != account.credentials.access_token
-                            || replacement.credentials.auth_method
-                                != account.credentials.auth_method =>
-                    {
-                        Some(account.id.clone())
-                    }
-                    Some(_) => None,
-                })
-                .collect::<Vec<_>>()
+    pub(crate) async fn install_account_store(&self, next: AccountStore) {
+        let (invalidated_ids, scope_changed) = self.with_accounts(|current| {
+            let mut ids = Vec::new();
+            let mut changed = false;
+            for account in current.all() {
+                let Some(replacement) = next.find(&account.id) else {
+                    changed = true;
+                    continue;
+                };
+                if replacement.credentials != account.credentials
+                    || replacement.profile_arn != account.profile_arn
+                {
+                    ids.push(account.id.clone());
+                }
+                changed |= replacement.enabled != account.enabled
+                    || replacement.tags != account.tags
+                    || replacement.profile_arn != account.profile_arn
+                    || replacement.credentials.region != account.credentials.region
+                    || replacement.credentials.auth_method != account.credentials.auth_method;
+            }
+            (ids, changed)
         });
         let snapshot = next.all().to_vec();
         self.replace_accounts(next);
-        self.pool().replace_accounts(snapshot).await;
+        let retired = self.pool().replace_accounts_tracking_owners(snapshot).await;
+        if scope_changed || !retired.is_empty() {
+            self.models.invalidate_scans();
+        }
         let endpoint_cache = self.kiro().endpoint_cache();
-        for account_id in invalidated_ids {
-            endpoint_cache.clear_account(&account_id);
+        for account_id in invalidated_ids.iter().chain(&retired) {
+            endpoint_cache.clear_account(account_id);
+        }
+        for account_id in retired {
+            write_lock(&self.authoritative_usage).remove(&account_id);
+            self.clear_credit_transition(&account_id);
+            self.model_alerts.forget("kiro", &account_id);
         }
     }
 
     /// 请求模型发现任务尽快刷新，不绕过任务自身的 singleflight 保护。
     pub fn request_model_refresh(&self) {
         self.model_refresh.notify_one();
+        self.catalog_refresh.request();
     }
 
     /// 等待账号或运维操作触发一次模型目录刷新。
@@ -601,16 +616,7 @@ impl AppState {
     /// Model metadata is shared runtime state, so callers outside the HTTP
     /// handler module must not depend on a private handler helper to read it.
     pub fn resolved_model_info(&self, model: &str) -> Option<ModelInfo> {
-        let config = self.config.current();
-        let (models, _) = self.models.get(config.models.cache_ttl_ms);
-        let available = models
-            .iter()
-            .map(|candidate| candidate.model_id.clone())
-            .collect::<Vec<_>>();
-        let resolved = resolve_dynamic_model(model, &available)?;
-        models
-            .into_iter()
-            .find(|candidate| candidate.model_id.eq_ignore_ascii_case(&resolved))
+        self.models.resolve(model)
     }
 
     /// Serializes the complete account read-modify-write transaction both
@@ -625,6 +631,12 @@ impl AppState {
             _mutation: mutation,
             _file: file,
         })
+    }
+
+    /// Serialize a completed upstream observation with account replacement.
+    /// The actual network call always runs before acquiring this guard.
+    pub(crate) async fn lock_runtime_accounts(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.account_mutation.lock().await
     }
 
     /// Serializes config mutations initiated through the admin API.
@@ -666,6 +678,12 @@ impl AppState {
         let previous = self.runtime_config_snapshot();
         let accounts = self.with_accounts(|store| store.all().to_vec());
         validate_service_account_references(next, &accounts, &self.paths.data_dir)?;
+        let managed = previous.pool.untagged.is_some() || next.pool.untagged.is_some();
+        if managed {
+            self.pool()
+                .validate_policy(next)
+                .map_err(|error| error.to_string())?;
+        }
         let next_kiro = (previous.upstream != next.upstream)
             .then(|| build_kiro_client(&next.upstream, &self.model_policy))
             .transpose()
@@ -681,6 +699,19 @@ impl AppState {
         applying.status_http = previous.status_http.clone();
         applying.admin.rest = previous.admin.rest.clone();
         applying.upstream = previous.upstream.clone();
+        if managed {
+            // The proposed listeners need their new bind settings. Until all
+            // binds succeed they must still authorize against one committed
+            // service, key, provider, fallback and model-policy generation.
+            applying.pool = previous.pool.clone();
+            applying.model_mapping = previous.model_mapping.clone();
+            applying.provider = previous.provider.clone();
+            applying.proxy_service = previous.proxy_service.clone();
+            applying.api_key = previous.api_key.clone();
+            applying.models = previous.models.clone();
+            applying.features = previous.features.clone();
+            applying.model_thinking_mode = previous.model_thinking_mode.clone();
+        }
         self.config.replace(applying.clone());
         self.apply_runtime_config(&applying).await;
         if let Err(error) = self.providers.reconcile(next, &self.paths.data_dir).await {
@@ -700,17 +731,34 @@ impl AppState {
         }
         let failures = self.reconcile_proxy_services(next).await;
         let apply_error = if failures.is_empty() {
-            match self
-                .status_http
-                .commit(Arc::clone(self), status_listener)
-                .await
-            {
+            // The storage fence is the last fallible scheduling operation
+            // before publication. Do not acknowledge an old-state-only probe.
+            let ready = async {
+                if managed {
+                    self.pool()
+                        .prepare_policy(next)
+                        .await
+                        .map_err(|error| format!("Kiro scheduling apply failed: {error}"))?;
+                }
+                self.status_http
+                    .commit(Arc::clone(self), status_listener)
+                    .await
+                    .map_err(|error| format!("status HTTP apply failed: {error}"))
+            }
+            .await;
+            match ready {
                 Ok(()) => {
+                    if managed && previous.models.disabled != next.models.disabled {
+                        self.model_policy.replace(&next.models).await;
+                    }
                     self.commit_runtime_config(&previous, next, next_kiro);
+                    if managed {
+                        self.pool().reconcile_schedule().await;
+                    }
                     crate::alerts::sync_quota_incidents(self).await;
                     return Ok(());
                 }
-                Err(error) => format!("status HTTP apply failed: {error}"),
+                Err(error) => error,
             }
         } else {
             format!(
@@ -740,9 +788,36 @@ impl AppState {
 
     fn commit_runtime_config(&self, previous: &Config, next: &Config, kiro: Option<KiroClient>) {
         let mut runtime = write_lock(&self.runtime_config);
-        if let Some(kiro) = kiro {
-            *write_lock(&self.kiro) = kiro;
+        let managed = previous.pool.untagged.is_some() || next.pool.untagged.is_some();
+        let catalog_changed = managed
+            && (kiro.is_some()
+                || previous.pool.untagged != next.pool.untagged
+                || previous.models.dynamic_discovery != next.models.dynamic_discovery
+                || previous.provider.iter().find(|p| p.kind == "kiro")
+                    != next.provider.iter().find(|p| p.kind == "kiro")
+                || previous.proxy_service != next.proxy_service
+                || serde_json::to_value(&previous.model_mapping).ok()
+                    != serde_json::to_value(&next.model_mapping).ok()
+                || serde_json::to_value(&previous.api_key).ok()
+                    != serde_json::to_value(&next.api_key).ok());
+        if catalog_changed {
+            self.catalog_refresh.reconfigure();
         }
+        {
+            let mut current = write_lock(&self.kiro);
+            if let Some(mut kiro) = kiro {
+                kiro.inherit_stream_slots(&current);
+                *current = kiro;
+            }
+            current.configure_stream_sharing(next.pool.untagged.as_ref());
+        }
+        // Do not rotate, reclassify, or re-arm a failover range for staged
+        // listener/provider changes that may still roll back.
+        self.pool().apply_policy(next);
+        if managed {
+            self.meter.replace_configs(&next.api_key);
+        }
+        self.meter.set_daily_limit(next.pool.daily_credit_limit);
         let before_expiry = next.effective_token_refresh_before_expiry();
         let ide_changed = previous.upstream.ide_version != next.upstream.ide_version;
         if ide_changed || previous.effective_token_refresh_before_expiry() != before_expiry {
@@ -750,8 +825,9 @@ impl AppState {
         }
         *runtime = next.clone();
         self.config.replace(next.clone());
-        if crate::tasks::model_refresh_interval_ms(previous)
-            != crate::tasks::model_refresh_interval_ms(next)
+        if catalog_changed
+            || crate::tasks::model_refresh_interval_ms(previous)
+                != crate::tasks::model_refresh_interval_ms(next)
         {
             self.request_model_refresh();
         }
@@ -790,8 +866,19 @@ impl AppState {
         read_lock(&self.pool).clone()
     }
 
+    pub(crate) fn begin_proxy_request(&self) -> Option<crosslane_pool::RequestBudget> {
+        read_lock(&self.pool).begin_proxy_request()
+    }
+
     pub fn kiro(&self) -> KiroClient {
         read_lock(&self.kiro).clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_kiro(&self, client: KiroClient) {
+        let client = client.with_model_policy(Arc::clone(&self.model_policy));
+        client.configure_stream_sharing(self.config.current().pool.untagged.as_ref());
+        *write_lock(&self.kiro) = client;
     }
 
     /// All discovery paths update the same per-account cache. Static catalogs
@@ -801,20 +888,46 @@ impl AppState {
         pool: &AccountPool,
         account: &Account,
     ) -> Result<Vec<ModelInfo>, KiroError> {
+        self.discover_account_models_in(pool, account, None).await
+    }
+
+    pub(crate) async fn discover_account_models_in(
+        &self,
+        pool: &AccountPool,
+        account: &Account,
+        round: Option<u64>,
+    ) -> Result<Vec<ModelInfo>, KiroError> {
+        if self.config.current().pool.schedules(&account.tags) {
+            return self.discover_scheduled_models(pool, account, round).await;
+        }
+        let revision = self.catalog_refresh.revision();
+        let stale = || KiroError {
+            endpoint: "catalog".into(),
+            status: None,
+            message: "discarded superseded model discovery".into(),
+        };
+        let runtime = pool.get(&account.id).await.ok_or_else(stale)?;
+        if !self
+            .catalog_refresh
+            .accepts(revision, account, &*runtime.account.read().await)
+        {
+            return Err(stale());
+        }
         let (models, source) = self.kiro().discover_models(account).await?;
-        if let Some(runtime) = pool.get(&account.id).await {
-            let ids = models.iter().map(|model| model.model_id.clone());
-            runtime.set_model_catalog(ids.clone(), source).await;
-            if source == crosslane_kiro::ModelSource::Upstream
-                && runtime.account.read().await.enabled
-            {
-                self.model_alerts.catalog(
-                    "kiro",
-                    &account.id,
-                    account.display_name(),
-                    ids.collect(),
-                );
-            }
+        // Even a reimport with the same local ID and bearer is a different
+        // owner if the original account was removed during the fetch.
+        let current = pool.get(&account.id).await.ok_or_else(stale)?;
+        let actual = runtime.account.read().await;
+        if !Arc::ptr_eq(&runtime, &current)
+            || !self.catalog_refresh.accepts(revision, account, &actual)
+        {
+            return Err(stale());
+        }
+        let ids = models.iter().map(|model| model.model_id.clone());
+        runtime.set_model_catalog(ids.clone(), source).await;
+        if source == crosslane_kiro::ModelSource::Upstream && actual.enabled {
+            self.model_alerts
+                .catalog("kiro", &account.id, actual.display_name(), ids.collect());
         }
         Ok(models)
     }
@@ -843,17 +956,6 @@ impl AppState {
         apply_adaptive_thinking(payload, schema.as_ref(), enabled)
     }
 
-    /// Dispatches one generation request and records only proxy-side queueing
-    /// and explicit upstream overload feedback for adaptive admission.
-    pub async fn generate(
-        &self,
-        account: &Account,
-        payload: &KiroPayload,
-    ) -> Result<KiroResponse, KiroError> {
-        let prepared = self.prepare_generation_payload(payload);
-        self.generate_prepared(account, &prepared).await
-    }
-
     /// Freezes attempt-local model controls without changing the caller's payload.
     pub(crate) fn prepare_generation_payload(&self, payload: &KiroPayload) -> KiroPayload {
         // Work on an attempt-local copy so routing to another model cannot
@@ -872,61 +974,7 @@ impl AppState {
         prepared
     }
 
-    /// Sends an already prepared payload without rebuilding its model controls.
-    pub(crate) async fn generate_prepared(
-        &self,
-        account: &Account,
-        payload: &KiroPayload,
-    ) -> Result<KiroResponse, KiroError> {
-        self.generate_prepared_with_client(&self.kiro(), account, payload)
-            .await
-    }
-
-    /// Sends a prepared payload through the selected client without rebuilding either.
-    pub(crate) async fn generate_prepared_with_client(
-        &self,
-        client: &KiroClient,
-        account: &Account,
-        payload: &KiroPayload,
-    ) -> Result<KiroResponse, KiroError> {
-        let result = client.generate(account, payload, None).await;
-        self.record_generation_feedback(account, payload, &result);
-        result
-    }
-
-    #[cfg(feature = "crs")]
-    pub(crate) async fn generate_at_endpoint_isolated_with_client(
-        &self,
-        client: &KiroClient,
-        account: &Account,
-        payload: &KiroPayload,
-        endpoint: crosslane_kiro::endpoint::EndpointKey,
-    ) -> Result<KiroResponse, KiroError> {
-        let result = client
-            .generate_at_endpoint_isolated(account, payload, endpoint)
-            .await;
-        self.record_generation_feedback(account, payload, &result);
-        result
-    }
-
-    #[cfg(feature = "crs")]
-    pub(crate) async fn generate_runtime_isolated_with_client(
-        &self,
-        client: &KiroClient,
-        account: &Account,
-        payload: &KiroPayload,
-        previous_endpoint: crosslane_kiro::endpoint::EndpointKey,
-    ) -> Option<Result<KiroResponse, KiroError>> {
-        let result = client
-            .generate_runtime_isolated(account, payload, previous_endpoint)
-            .await;
-        if let Some(result) = &result {
-            self.record_generation_feedback(account, payload, result);
-        }
-        result
-    }
-
-    fn record_generation_feedback(
+    pub(crate) fn record_generation_feedback(
         &self,
         account: &Account,
         payload: &KiroPayload,
@@ -967,14 +1015,28 @@ impl AppState {
         read_lock(&self.notifier).clone()
     }
 
+    // Order observations by request start, so a slow health check cannot
+    // overwrite a newer status check. Failed calls never publish a generation.
+    pub(crate) fn begin_usage_check(&self) -> u64 {
+        self.authoritative_usage_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_authoritative_usage(&self, account_id: &str, usage: Usage) {
+        self.publish_authoritative_usage(account_id, usage, self.begin_usage_check());
+    }
+
     /// Records usage returned by the upstream quota endpoint. Request-side
     /// optimistic settlement deliberately does not update this observation,
     /// so alerts never treat a scheduling estimate as authoritative quota.
-    pub(crate) fn record_authoritative_usage(&self, account_id: &str, usage: Usage) {
-        let generation = self
-            .authoritative_usage_generation
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1);
+    pub(crate) fn publish_authoritative_usage(
+        &self,
+        account_id: &str,
+        usage: Usage,
+        generation: u64,
+    ) {
         write_lock(&self.authoritative_usage).insert(
             account_id.to_owned(),
             AuthoritativeUsageObservation { usage, generation },
@@ -1229,8 +1291,11 @@ impl AppState {
             .await
             .ok_or_else(|| format!("account not found: {account_id}"))?;
         let current = runtime.account.read().await.clone();
-        let credentials_changed = serde_json::to_value(&candidate.credentials).ok()
-            != serde_json::to_value(&current.credentials).ok()
+        if !RefreshedCredentials::same_owner(&candidate, &current) {
+            self.install_account_store(disk).await;
+            return Ok(None);
+        }
+        let credentials_changed = candidate.credentials != current.credentials
             || candidate.profile_arn != current.profile_arn;
         if !credentials_changed {
             return Ok(None);
@@ -1261,26 +1326,35 @@ impl AppState {
             .await
             .ok_or_else(|| format!("account not found: {}", refreshed.account_id))?;
 
+        // A delayed success must not replace an operator's import, even if the
+        // new account reused the same local ID and the watcher hasn't run yet.
+        let mut next = AccountStore::load(&self.paths.accounts_file)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.configure_account_store(&mut next);
+        self.validate_or_restore_account_store(&next).await?;
+        if !next
+            .find(&refreshed.account_id)
+            .is_some_and(|account| refreshed.applies_to(account))
+        {
+            self.install_account_store(next).await;
+            return Err("discarded refresh from a superseded credential generation".into());
+        }
+
         // Reassert the freshly rotated fields while holding the same mutation
         // lock as the file watcher. This closes the window where a delayed
         // disk reload could replace them between refresh and persistence.
         {
             let mut account = runtime.account.write().await;
+            if !refreshed.applies_to(&account) {
+                return Err("discarded refresh from a superseded runtime account".into());
+            }
             account.credentials = refreshed.credentials.clone();
             if let Some(profile_arn) = refreshed.profile_arn.as_ref() {
                 account.profile_arn = Some(profile_arn.clone());
             }
         }
 
-        // Always merge into the latest durable snapshot. This mirrors the
-        // reference implementation's read-merge-write behavior and prevents
-        // an external credential update from being overwritten by a stale
-        // in-memory whole-store clone.
-        let mut next = AccountStore::load(&self.paths.accounts_file)
-            .await
-            .map_err(|error| error.to_string())?;
-        self.configure_account_store(&mut next);
-        self.validate_or_restore_account_store(&next).await?;
         let credentials = refreshed.credentials;
         let profile_arn = refreshed.profile_arn;
         if !next.update(&refreshed.account_id, move |account| {
@@ -1385,9 +1459,14 @@ impl AppState {
         }
         self.meter.replace_configs(&next.api_key);
         self.meter.set_daily_limit(next.pool.daily_credit_limit);
-        self.admission
-            .set_maximum(next.server.max_concurrent_requests.max(1));
-        self.adaptive_feedback.clear();
+        if previous.server.max_concurrent_requests != next.server.max_concurrent_requests
+            || serde_json::to_value(&previous.server.adaptive).ok()
+                != serde_json::to_value(&next.server.adaptive).ok()
+        {
+            self.admission
+                .set_maximum(next.server.max_concurrent_requests.max(1));
+            self.adaptive_feedback.clear();
+        }
         self.connections
             .set_maximum(next.server.max_connections.max(1));
         match self.accounts.write() {
@@ -1400,9 +1479,6 @@ impl AppState {
                 accounts.set_compression_threshold(next.storage.compression_threshold);
                 accounts.set_incremental_write(next.storage.incremental_write);
             }
-        }
-        if serde_json::to_string(&previous.pool).ok() != serde_json::to_string(&next.pool).ok() {
-            self.pool().update_config(next.pool.clone());
         }
         if previous.server.tls.enabled
             && next.server.tls.enabled
@@ -1455,8 +1531,21 @@ impl AppState {
         feedback: Option<AdaptiveFeedbackSnapshot>,
         queued_requests: usize,
     ) -> usize {
-        let adaptive = self.config.current().server.adaptive.clone();
-        let configured = self.config.current().server.max_concurrent_requests.max(1);
+        let config = self.config.current();
+        let adaptive = &config.server.adaptive;
+        let configured = config.server.max_concurrent_requests.max(1);
+        // Waiting for a specific on-duty identity is not a shared upstream
+        // bottleneck. Reducing global admission here also starves the backup.
+        let queued_requests = if config
+            .pool
+            .untagged
+            .as_ref()
+            .is_some_and(|policy| policy.executing())
+        {
+            0
+        } else {
+            queued_requests
+        };
         if !adaptive.enabled {
             self.admission.set_maximum(configured);
             return configured;
@@ -1590,15 +1679,34 @@ fn build_kiro_client(
 
 /// Merges only fields owned by runtime probes and health tracking. In
 /// particular, credentials and operator-managed metadata are never copied from
-/// a pool snapshot. A resolved profile ARN is accepted only when the snapshot
-/// still describes the same credential generation as durable storage.
+/// a pool snapshot. Identity, profile and quota rejections belong to the
+/// sending grant. Imports may reach disk before the watcher runs.
 fn merge_runtime_account(store: &mut AccountStore, runtime: &Account) -> bool {
     let Some(mut merged) = store.find(&runtime.id).cloned() else {
         return false;
     };
-    let same_credentials = serde_json::to_value(&merged.credentials).ok()
-        == serde_json::to_value(&runtime.credentials).ok();
-    if same_credentials && runtime.profile_arn.is_some() {
+    if !RefreshedCredentials::same_owner(&merged, runtime) {
+        return false;
+    }
+    if merged.credentials != runtime.credentials
+        || (merged.profile_arn.is_some() && merged.profile_arn != runtime.profile_arn)
+    {
+        // Preserve a missing numerical estimate across a normal token
+        // rotation. Never replace newer data, a binding, or a quota flag.
+        if merged.usage.is_none()
+            && merged.upstream_user_id == runtime.upstream_user_id
+            && !runtime.credit_exhausted
+            && runtime
+                .usage
+                .as_ref()
+                .is_some_and(|u| u.current < u.limit_without_overage())
+        {
+            merged.usage.clone_from(&runtime.usage);
+            return store.replace_if_changed(merged);
+        }
+        return false;
+    }
+    if runtime.profile_arn.is_some() {
         merged.profile_arn.clone_from(&runtime.profile_arn);
     }
     if merged.upstream_user_id.is_none() && runtime.upstream_user_id.is_some() {
@@ -1688,6 +1796,7 @@ fn format_service_failures(failures: &[(String, String)]) -> String {
 pub struct AdmissionGate {
     maximum: AtomicUsize,
     current: AtomicUsize,
+    other: AtomicUsize,
 }
 
 impl AdmissionGate {
@@ -1695,6 +1804,7 @@ impl AdmissionGate {
         Self {
             maximum: AtomicUsize::new(maximum.max(1)),
             current: AtomicUsize::new(0),
+            other: AtomicUsize::new(0),
         }
     }
 
@@ -1719,6 +1829,7 @@ impl AdmissionGate {
             .map(|_| AdmissionGuard {
                 _permit: Arc::new(AdmissionPermit {
                     gate: Arc::clone(self),
+                    counted_other: Mutex::new(false),
                 }),
             })
     }
@@ -1731,10 +1842,46 @@ pub struct AdmissionGuard {
 
 struct AdmissionPermit {
     gate: Arc<AdmissionGate>,
+    counted_other: Mutex<bool>,
+}
+
+impl AdmissionGuard {
+    /// The initial slot limits bodies before the route is known. Once parsed,
+    /// reserve the configured part of this same gate for Claude. Cloned guards
+    /// and preflight/actual-model rechecks own a single request position.
+    pub(crate) fn classify(&self, config: &Config, claude: bool) -> bool {
+        let policy = config.pool.untagged.as_ref().filter(|cfg| cfg.executing());
+        let gate = &self._permit.gate;
+        let mut counted = lock(&self._permit.counted_other);
+        if claude || policy.is_none() {
+            if std::mem::take(&mut *counted) {
+                gate.other.fetch_sub(1, Ordering::AcqRel);
+            }
+            return true;
+        }
+        if *counted {
+            return true;
+        }
+        let reserve = policy.map_or(0, |cfg| cfg.shared.reserved_claude_requests);
+        *counted = gate
+            .other
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                // Adaptive pressure can lower the global ceiling below a
+                // previously valid reservation. Keep at least one shared
+                // position, even at the minimum global ceiling.
+                let shared = gate.maximum().saturating_sub(reserve).max(1);
+                (used < shared).then_some(used + 1)
+            })
+            .is_ok();
+        *counted
+    }
 }
 
 impl Drop for AdmissionPermit {
     fn drop(&mut self) {
+        if *lock(&self.counted_other) {
+            self.gate.other.fetch_sub(1, Ordering::AcqRel);
+        }
         self.gate.current.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -1824,6 +1971,28 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+
+    #[test]
+    fn adaptive_pressure_keeps_one_shared_position_without_overbooking() {
+        use crosslane_core::config::{UntaggedConfig, UntaggedMode};
+        let mut cfg = Config::default();
+        let policy = cfg.pool.untagged.insert(UntaggedConfig::default());
+        policy.mode = UntaggedMode::Enforce;
+        policy.shared.reserved_claude_requests = 8;
+        let gate = Arc::new(AdmissionGate::new(16));
+        gate.set_maximum(2);
+        let other = gate.try_acquire().unwrap();
+        assert!(other.classify(&cfg, false));
+        let primary = gate.try_acquire().unwrap();
+        assert!(!primary.classify(&cfg, false));
+        assert!(primary.classify(&cfg, true));
+        assert!(gate.try_acquire().is_none());
+        gate.set_maximum(1);
+        assert!(!primary.classify(&cfg, false));
+        drop(other);
+        assert!(primary.classify(&cfg, false));
+        assert!(gate.try_acquire().is_none());
+    }
 
     #[test]
     fn admission_clones_hold_one_slot_until_the_last_attempt_or_stream_finishes() {
@@ -2248,6 +2417,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_external_import_cannot_inherit_late_uid_quota_or_alert_evidence() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths::from_env_values(directory.path().to_str(), None, None, None);
+        crosslane_store::bootstrap::ensure_layout(&paths)
+            .await
+            .unwrap();
+        let mut store = AccountStore::load(&paths.accounts_file).await.unwrap();
+        let id = "acc_00000001";
+        let original = refreshable_account(id, "one@example.test", "old-access");
+        store.insert(original).unwrap();
+        store.save().await.unwrap();
+        let state = AppState::new(paths.clone(), ConfigHandle::new(Config::default()), store);
+        let old = state.pool().get(id).await.unwrap();
+        let usage = Usage {
+            current: 100.,
+            limit: 100.,
+            overage_cap: None,
+            percent_used: 100.,
+            next_reset_date: None,
+            updated_at: 123,
+        };
+        // A response has updated memory but its storage task has not run.
+        {
+            let mut stale = old.account.write().await;
+            stale.upstream_user_id = Some("previous-generation".into());
+            stale.credit_exhausted = true;
+            stale.usage = Some(usage.clone());
+        }
+        state.record_authoritative_usage(id, usage);
+        state.observe_credit_transition(id, 1, AccountCreditState::Exhausted);
+        let mut external = AccountStore::load(&paths.accounts_file).await.unwrap();
+        assert!(external.update(id, |row| {
+            row.credentials.access_token = "imported-access".into();
+        }));
+        external.save().await.unwrap();
+        state.persist_runtime_accounts().await.unwrap();
+        let disk = AccountStore::load(&paths.accounts_file).await.unwrap();
+        let replacement = state.pool().get(id).await.unwrap();
+        assert!(!Arc::ptr_eq(&old, &replacement));
+        let live = replacement.account.read().await;
+        for account in [disk.find(id).unwrap(), &*live] {
+            assert_eq!(account.credentials.access_token, "imported-access");
+            assert!(
+                account.upstream_user_id.is_none(),
+                "bound the old grant's UID"
+            );
+            assert!(
+                !account.credit_exhausted,
+                "inherited an old quota rejection"
+            );
+            assert!(account.usage.is_none());
+        }
+        assert!(state.authoritative_usage(id).is_none());
+        assert_eq!(
+            state.observe_credit_transition(id, 2, AccountCreditState::Exhausted),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn stale_runtime_snapshot_cannot_roll_back_rotated_durable_credentials() {
         let directory = tempfile::tempdir().expect("tempdir");
         let paths = Paths::from_env_values(
@@ -2340,6 +2569,15 @@ mod tests {
 
     #[tokio::test]
     async fn proactive_idc_400_reloads_new_credentials_from_disk_before_retrying() {
+        check_idc_reload(false).await;
+    }
+
+    #[tokio::test]
+    async fn proactive_idc_400_still_refreshes_an_expired_replacement_token() {
+        check_idc_reload(true).await;
+    }
+
+    async fn check_idc_reload(expired_replacement: bool) {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/refresh"))
@@ -2404,6 +2642,12 @@ mod tests {
             .await
             .expect("external store");
         assert!(external.update("acc_00000001", |account| {
+            // A rotated access token is not evidence of recovery when the
+            // imported snapshot is already expired. Try its new refresh grant.
+            if expired_replacement {
+                account.credentials.access_token = "expired-external-access".into();
+                account.credentials.expires_at = 1;
+            }
             account.credentials.refresh_token = Some("external-refresh".into());
             account.credentials.client_id = Some("new-client-id".into());
             account.credentials.client_secret = Some("new-client-secret".into());

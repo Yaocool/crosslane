@@ -8,8 +8,46 @@ use super::{
 use crate::http::crs::{
     reacquire_summary_account, summary_recovery_permitted, ClientSummaryRecovery,
 };
+use crosslane_pool::{AccountLease, RouteRequest};
 use crosslane_translate::error::log_model;
-use crosslane_translate::model::{map_model_for_provider, ModelMappingContext};
+use crosslane_translate::model::{first_mapping, map_model_with_groups, ModelMappingContext};
+
+/// Refresh may publish credentials for other requests. Let an already-started
+/// refresh complete under its account lock even when this caller's local wait
+/// allowance expires. No generation or lease is moved to the background.
+async fn refresh_expiring(
+    state: &Arc<AppState>,
+    lease: &AccountLease,
+    account: &crosslane_core::account::Account,
+) -> Result<bool, ExecuteError> {
+    // Voluntary relief must never delay a healthy primary while we refresh
+    // an optional target's credentials.
+    if lease.transfer_reason() == Some("partial_relief") || !lease.current_identity().await {
+        return Err(ExecuteError::Pool(PoolError::RouteChanged));
+    }
+    let state = Arc::clone(state);
+    let id = account.id.clone();
+    let work = async move {
+        state
+            .refresh_account_token(&state.pool(), &id, false)
+            .await
+            .is_ok_and(|outcome| outcome.changed)
+    };
+    if lease.protected() {
+        // Waiting for the identity refresh lock must not occupy a generation
+        // slot. Dispatch re-acquires this exact identity and route before use.
+        lease.finish(crosslane_pool::LeaseOutcome::Local);
+        lease
+            .route()
+            .root
+            .run_wait(async { tokio::spawn(work).await })
+            .await
+            .map_err(ExecuteError::Pool)?
+            .map_err(|_| ExecuteError::Pool(PoolError::RouteChanged))
+    } else {
+        Ok(work.await)
+    }
+}
 
 fn configured_cross_provider_target<'a>(
     config: &crosslane_core::config::Config,
@@ -48,6 +86,7 @@ fn log_thinking_decision(
 
 #[cfg(feature = "crs")]
 struct FrozenSummaryAttempt {
+    route: RouteRequest,
     account: crosslane_core::account::Account,
     payload: crosslane_translate::KiroPayload,
     client: crosslane_kiro::KiroClient,
@@ -58,8 +97,11 @@ struct FrozenSummaryAttempt {
 }
 
 #[cfg(feature = "crs")]
+#[allow(clippy::too_many_arguments)]
 async fn generate_with_summary_budget(
-    state: &AppState,
+    state: &Arc<AppState>,
+    lease: &AccountLease,
+    retry: bool,
     account: &crosslane_core::account::Account,
     payload: &crosslane_translate::KiroPayload,
     route: (&str, &[String], Option<&str>),
@@ -71,6 +113,7 @@ async fn generate_with_summary_budget(
         let client = state.kiro();
         let upstream_after = serde_json::to_value(state.runtime_config_snapshot().upstream).ok();
         *frozen = Some(FrozenSummaryAttempt {
+            route: lease.route().clone(),
             account: account.clone(),
             payload: state.prepare_generation_payload(payload),
             client,
@@ -85,11 +128,29 @@ async fn generate_with_summary_budget(
         });
         budget.record_generation();
         let prepared = frozen.as_ref().expect("prepared summary");
-        state
-            .generate_prepared_with_client(&prepared.client, account, &prepared.payload)
-            .await
+        if retry {
+            state
+                .retry_prepared_with_client_leased(
+                    lease,
+                    &prepared.client,
+                    account,
+                    &prepared.payload,
+                )
+                .await
+        } else {
+            state
+                .generate_prepared_with_client_leased(
+                    lease,
+                    &prepared.client,
+                    account,
+                    &prepared.payload,
+                )
+                .await
+        }
+    } else if retry {
+        state.retry_leased(lease, account, payload).await
     } else {
-        state.generate(account, payload).await
+        state.generate_leased(lease, account, payload).await
     }
 }
 
@@ -97,6 +158,8 @@ async fn generate_with_summary_budget(
 pub(in crate::http::handlers) async fn prepare_upstream(
     state: &Arc<AppState>,
     account_ids: &HashSet<String>,
+    policy: &RouteRequest,
+    admission: &crate::state::AdmissionGuard,
     trace_id: &str,
     model: &str,
     requested_model: &str,
@@ -110,6 +173,8 @@ pub(in crate::http::handlers) async fn prepare_upstream(
     match dispatch_upstream(
         state,
         account_ids,
+        policy,
+        Some(admission),
         trace_id,
         model,
         requested_model,
@@ -139,6 +204,8 @@ pub(in crate::http::handlers) async fn prepare_upstream(
 pub(in crate::http::handlers) async fn execute_upstream(
     state: &Arc<AppState>,
     account_ids: &HashSet<String>,
+    policy: &RouteRequest,
+    admission: Option<&crate::state::AdmissionGuard>,
     trace_id: &str,
     model: &str,
     requested_model: &str,
@@ -158,6 +225,8 @@ pub(in crate::http::handlers) async fn execute_upstream(
     match dispatch_upstream(
         state,
         account_ids,
+        policy,
+        admission,
         trace_id,
         model,
         requested_model,
@@ -187,6 +256,8 @@ pub(in crate::http::handlers) async fn execute_upstream(
 async fn dispatch_upstream(
     state: &Arc<AppState>,
     account_ids: &HashSet<String>,
+    policy: &RouteRequest,
+    admission: Option<&crate::state::AdmissionGuard>,
     trace_id: &str,
     model: &str,
     requested_model: &str,
@@ -214,6 +285,14 @@ async fn dispatch_upstream(
         }));
     }
     let pool = state.pool();
+    let mut policy = policy.clone();
+    let managed = config.pool.untagged.as_ref().is_some_and(|p| p.executing());
+    let mut fixed = policy.exact_model || policy.group.is_some() || policy.failover.is_some();
+    let default_model = if fixed || policy.root.committed() {
+        ""
+    } else {
+        default_model
+    };
     let account_count = account_ids.len() as u32;
     let attempts = retry_attempt_count(config.upstream.max_retries, account_count);
     let mut last_error = None;
@@ -231,6 +310,7 @@ async fn dispatch_upstream(
         mut attempt_logs,
         mut prepared_lease,
     ) = if let Some(selected) = prepared {
+        policy.clone_from(selected.lease.route());
         (
             selected.kiro_model,
             selected.mapped_model,
@@ -246,7 +326,7 @@ async fn dispatch_upstream(
             model.to_owned(),
             payload.clone(),
             locked_mapping_rule.map(str::to_owned).or_else(|| {
-                map_model_for_provider(
+                first_mapping(
                     requested_model,
                     &config.model_mapping,
                     ModelMappingContext {
@@ -255,9 +335,9 @@ async fn dispatch_upstream(
                         api_key_id: key_id,
                         remaining_percent: None,
                     },
-                    "",
+                    false,
                 )
-                .rule
+                .map(|index| config.model_mapping[index].name.clone())
             }),
             build_model_path(requested_model, model, ""),
             Vec::new(),
@@ -281,16 +361,35 @@ async fn dispatch_upstream(
         preflight_only,
         "upstream dispatch started"
     );
-    for attempt in preflight_attempts..attempts {
+    // A revoked reservation that never reached the wire is not a retry.
+    // Allow one fresh credential on the same model/group, preserving retries,
+    // exclusions, admission and the remaining local wait allowance.
+    let mut reselected = false;
+    for index in preflight_attempts..attempts.saturating_add(1) {
+        let attempt = index - u32::from(reselected);
+        if attempt >= attempts {
+            break;
+        }
+
         let lease = if let Some(lease) = prepared_lease.take() {
             lease
         } else {
-            let lease = match pool
-                .acquire_scoped_excluding(&actual_model, estimate, account_ids, &attempted_accounts)
+            let mut lease = match pool
+                .acquire_routed(
+                    &actual_model,
+                    estimate,
+                    account_ids,
+                    &attempted_accounts,
+                    &policy,
+                )
                 .await
             {
                 Ok(lease) => lease,
+                Err(_) if managed && policy.retry && last_error.is_some() => break,
                 Err(PoolError::NoAvailableAccount(_)) if last_error.is_some() => break,
+                Err(error @ PoolError::NoAvailableAccount(_)) if fixed => {
+                    return Err(ExecuteError::Pool(error));
+                }
                 Err(PoolError::NoAvailableAccount(_))
                     if pool
                         .all_matching_credit_exhausted_scoped(&actual_model, account_ids)
@@ -300,16 +399,24 @@ async fn dispatch_upstream(
                     return Err(ExecuteError::Pool(PoolError::CreditsExhausted));
                 }
                 Err(PoolError::NoAvailableAccount(_))
-                    if !default_model.trim().is_empty() && actual_model != default_model =>
+                    if !default_model.trim().is_empty()
+                        && actual_model != default_model
+                        && (!managed
+                            || pool
+                                .preview_route(&actual_model, account_ids, &policy)
+                                .await
+                                .absent) =>
                 {
                     actual_model = default_model.to_string();
+                    mapped_model.clone_from(&actual_model);
                     set_payload_model(&mut request_payload, &actual_model);
                     match pool
-                        .acquire_scoped_excluding(
+                        .acquire_routed(
                             &actual_model,
                             estimate,
                             account_ids,
                             &attempted_accounts,
+                            &policy,
                         )
                         .await
                     {
@@ -326,8 +433,20 @@ async fn dispatch_upstream(
                         Err(error) => return Err(ExecuteError::Pool(error)),
                     }
                 }
+                Err(error @ PoolError::NoAvailableAccount(_))
+                    if managed
+                        && !pool
+                            .matching_account_ids(|account| {
+                                account_ids.contains(&account.id)
+                                    && config.pool.schedules(&account.tags)
+                            })
+                            .await
+                            .is_empty() =>
+                {
+                    return Err(ExecuteError::Pool(error));
+                }
                 Err(PoolError::NoAvailableAccount(_)) => match pool
-                    .acquire_scoped_excluding("", estimate, account_ids, &attempted_accounts)
+                    .acquire_routed("", estimate, account_ids, &attempted_accounts, &policy)
                     .await
                 {
                     Ok(lease) => lease,
@@ -357,115 +476,217 @@ async fn dispatch_upstream(
                 candidate_model = %actual_model,
                 "upstream account selected"
             );
-            let mut account_model_incompatible = false;
-            let mut available_models = Vec::new();
-            if let Some(runtime) = pool.get(&account.id).await {
-                let remaining = account.usage.as_ref().and_then(|usage| {
-                    crosslane_pool::remaining_credit_percent(usage, &config.pool)
-                });
-                if let Some(fallback) = fallback_model.clone() {
-                    mapped_model = fallback;
-                } else if let Some(rule) = locked_mapping_rule {
-                    mapped_model = model.to_owned();
-                    model_mapping_rule = Some(rule.to_owned());
-                } else {
-                    let route = map_model_for_provider(
-                        requested_model,
-                        &config.model_mapping,
-                        ModelMappingContext {
-                            provider_id: "kiro",
-                            service_id,
-                            api_key_id: key_id,
-                            remaining_percent: remaining,
-                        },
-                        "",
-                    );
-                    mapped_model = route.mapped;
-                    model_mapping_rule = route.rule;
-                }
-                if let Some((target_provider, target_model)) =
-                    configured_cross_provider_target(&config, "kiro", &mapped_model)
+            if lease.protected() || fixed {
+                // The protected scheduler selected a concrete on-duty wire
+                // model. Its permission is valid for that model only. Legacy
+                // credit conditions can still choose another explicit target,
+                // but they need a fresh permit on this same identity.
+                if lease.transferred() {
+                    mapped_model = policy
+                        .target
+                        .clone()
+                        .ok_or(ExecuteError::Pool(PoolError::RouteChanged))?;
+                    model_mapping_rule.clone_from(&policy.failover);
+                } else if !fixed
+                    && !policy.retry
+                    && locked_mapping_rule.is_none()
+                    && !policy.root.committed()
                 {
-                    return Err(ExecuteError::CrossProviderRoute {
-                        source_provider: "kiro".into(),
-                        target_provider: target_provider.into(),
-                        model: target_model.into(),
-                    });
+                    let context = ModelMappingContext {
+                        provider_id: "kiro",
+                        service_id,
+                        api_key_id: key_id,
+                        remaining_percent: account.usage.as_ref().and_then(|usage| {
+                            crosslane_pool::remaining_credit_percent(usage, &config.pool)
+                        }),
+                    };
+                    if let Some(i) =
+                        first_mapping(requested_model, &config.model_mapping, context, false)
+                            .filter(|i| {
+                                config.model_mapping[*i]
+                                    .max_remaining_credit_percent
+                                    .is_some()
+                            })
+                    {
+                        let rule = &config.model_mapping[i];
+                        let selected = map_model_with_groups(
+                            requested_model,
+                            std::slice::from_ref(rule),
+                            context,
+                            "",
+                            false,
+                        );
+                        if let Some((provider, target)) =
+                            configured_cross_provider_target(&config, "kiro", &selected.mapped)
+                        {
+                            return Err(ExecuteError::CrossProviderRoute {
+                                source_provider: "kiro".into(),
+                                target_provider: provider.into(),
+                                model: target.into(),
+                            });
+                        }
+                        mapped_model = policy.root.freeze_mapping(rule, &selected.mapped);
+                        model_mapping_rule = selected.rule;
+                        // Replace the provisional authorization even when
+                        // both rules happen to choose the same wire model.
+                        if policy.legacy_mapping != model_mapping_rule
+                            || policy.legacy_credit != context.remaining_percent
+                            || lease.model() != mapped_model
+                        {
+                            policy.legacy_mapping.clone_from(&model_mapping_rule);
+                            policy.legacy_credit = context.remaining_percent;
+                            drop(lease);
+                            lease = pool
+                                .acquire_routed(
+                                    &mapped_model,
+                                    estimate,
+                                    &HashSet::from([account.id.clone()]),
+                                    &attempted_accounts,
+                                    &policy,
+                                )
+                                .await
+                                .map_err(ExecuteError::Pool)?;
+                        }
+                    }
                 }
-                model_path = build_model_path(requested_model, &mapped_model, "");
-                actual_model.clone_from(&mapped_model);
-                if let Some(resolved) = runtime.resolve_model(&actual_model).await {
-                    actual_model = resolved;
-                    push_model_path(&mut model_path, &actual_model);
-                    set_payload_model(&mut request_payload, &actual_model);
-                } else if runtime.has_model_cache().await {
-                    if !default_model.trim().is_empty() {
-                        if let Some(resolved) = runtime.resolve_model(default_model).await {
-                            actual_model = resolved;
-                            push_model_path(&mut model_path, default_model);
-                            push_model_path(&mut model_path, &actual_model);
-                            set_payload_model(&mut request_payload, &actual_model);
+                actual_model = lease.model().to_owned();
+                model_path = build_model_path(requested_model, &mapped_model, &actual_model);
+                set_payload_model(&mut request_payload, &actual_model);
+                tracing::info!(event="upstream.route.reserved",trace_id,
+                    service_id = service_id.unwrap_or_default(),
+                    account_id = %account.id, requested_model, mapped_model, model = %actual_model,
+                    rule = model_mapping_rule.as_deref().unwrap_or("none"),
+                    target_group = policy.group.map_or("automatic", |g| g.as_str()),
+                        actual_group = lease.group().map_or("tagged", |g| g.as_str()),
+                    transfer = lease.transfer_reason().unwrap_or("none"),
+                    "reserved a scheduled Kiro account");
+            } else {
+                let mut account_model_incompatible = false;
+                let mut available_models = Vec::new();
+                if let Some(runtime) = pool.get(&account.id).await {
+                    let remaining = account.usage.as_ref().and_then(|usage| {
+                        crosslane_pool::remaining_credit_percent(usage, &config.pool)
+                    });
+                    if let Some(fallback) = fallback_model.clone() {
+                        mapped_model = fallback;
+                    } else if let Some(rule) = locked_mapping_rule {
+                        mapped_model = model.to_owned();
+                        model_mapping_rule = Some(rule.to_owned());
+                    } else {
+                        let route = map_model_with_groups(
+                            requested_model,
+                            &config.model_mapping,
+                            ModelMappingContext {
+                                provider_id: "kiro",
+                                service_id,
+                                api_key_id: key_id,
+                                remaining_percent: remaining,
+                            },
+                            "",
+                            false,
+                        );
+                        mapped_model = route.mapped;
+                        model_mapping_rule = route.rule;
+                    }
+                    if let Some((target_provider, target_model)) =
+                        configured_cross_provider_target(&config, "kiro", &mapped_model)
+                    {
+                        return Err(ExecuteError::CrossProviderRoute {
+                            source_provider: "kiro".into(),
+                            target_provider: target_provider.into(),
+                            model: target_model.into(),
+                        });
+                    }
+                    model_path = build_model_path(requested_model, &mapped_model, "");
+                    actual_model.clone_from(&mapped_model);
+                    if let Some(resolved) = runtime.resolve_model(&actual_model).await {
+                        actual_model = resolved;
+                        push_model_path(&mut model_path, &actual_model);
+                        set_payload_model(&mut request_payload, &actual_model);
+                    } else if runtime.has_model_cache().await {
+                        if !default_model.trim().is_empty() {
+                            if let Some(resolved) = runtime.resolve_model(default_model).await {
+                                actual_model = resolved;
+                                push_model_path(&mut model_path, default_model);
+                                push_model_path(&mut model_path, &actual_model);
+                                set_payload_model(&mut request_payload, &actual_model);
+                            } else {
+                                account_model_incompatible = true;
+                                available_models = runtime.supported_models().await;
+                            }
                         } else {
                             account_model_incompatible = true;
                             available_models = runtime.supported_models().await;
                         }
                     } else {
-                        account_model_incompatible = true;
-                        available_models = runtime.supported_models().await;
+                        if let Some(resolved) = resolve_static_model(&account, &actual_model) {
+                            actual_model = resolved;
+                            push_model_path(&mut model_path, &actual_model);
+                        }
+                        set_payload_model(&mut request_payload, &actual_model);
                     }
-                } else {
-                    if let Some(resolved) = resolve_static_model(&account, &actual_model) {
-                        actual_model = resolved;
-                        push_model_path(&mut model_path, &actual_model);
-                    }
-                    set_payload_model(&mut request_payload, &actual_model);
                 }
-            }
-            if account_model_incompatible {
-                let reason = if default_model.trim().is_empty() {
-                    format!(
+                if account_model_incompatible {
+                    let reason = if default_model.trim().is_empty() {
+                        format!(
                     "model '{}' is not present in this account's model cache and no default model is configured",
                     log_model(&actual_model)
                 )
-                } else {
-                    format!(
+                    } else {
+                        format!(
                     "model '{}' and default model '{}' are not present in this account's model cache",
                     log_model(&actual_model), log_model(default_model)
                 )
-                };
-                attempt_logs.push(UpstreamAttemptLog {
-                    attempt: attempt + 1,
-                    account_id: account.id.clone(),
-                    account_name: account_name.clone(),
-                    model: log_model(&actual_model),
-                    available_models: available_models.clone(),
-                    endpoint: "model-resolution".into(),
-                    status: None,
-                    error: reason.clone(),
-                });
-                tracing::debug!(
-                    trace_id,
-                    attempt = attempt + 1,
-                    account_id = %account.id,
-                    account_name,
-                    model = %log_model(&actual_model),
-                    model_path = %model_path.iter().map(|model| log_model(model)).collect::<Vec<_>>().join(" -> "),
-                    available_models = %available_models.join(","),
-                    reason,
-                    "account cannot serve resolved model"
-                );
-                attempted_accounts.insert(account.id);
-                drop(lease);
-                continue;
+                    };
+                    attempt_logs.push(UpstreamAttemptLog {
+                        attempt: attempt + 1,
+                        account_id: account.id.clone(),
+                        account_name: account_name.clone(),
+                        model: log_model(&actual_model),
+                        available_models: available_models.clone(),
+                        endpoint: "model-resolution".into(),
+                        status: None,
+                        error: reason.clone(),
+                    });
+                    tracing::debug!(
+                        trace_id,
+                        attempt = attempt + 1,
+                        account_id = %account.id,
+                        account_name,
+                        model = %log_model(&actual_model),
+                        model_path = %model_path.iter().map(|model| log_model(model)).collect::<Vec<_>>().join(" -> "),
+                        available_models = %available_models.join(","),
+                        reason,
+                        "account cannot serve resolved model"
+                    );
+                    attempted_accounts.insert(account.id);
+                    drop(lease);
+                    continue;
+                }
             }
             lease
         };
         let live_config = state.config.current();
+        if admission.is_some_and(|guard| {
+            !guard.classify(
+                &live_config,
+                lease.group() == Some(crosslane_core::config::AccountGroup::Claude),
+            )
+        }) {
+            return Err(ExecuteError::Pool(if lease.transferred() {
+                PoolError::RouteChanged
+            } else {
+                PoolError::Unavailable("shared_requests_busy".into())
+            }));
+        }
         if let Some(disabled) = model_path
             .iter()
             .chain([&actual_model, &mapped_model])
             .find(|model| live_config.is_model_disabled(model))
         {
+            if lease.transferred() && !policy.root.committed() {
+                return Err(ExecuteError::Pool(PoolError::RouteChanged));
+            }
             return Err(dispatch_error(
                 crosslane_kiro::KiroError {
                     status: Some(400),
@@ -518,17 +739,13 @@ async fn dispatch_upstream(
         if let Err(limit) = check_context_limit(state, input_tokens, compact, &actual_model) {
             return Err(ExecuteError::ContextLimit(limit));
         }
-        request_payload.profile_arn.clone_from(&account.profile_arn);
         if account.is_token_expiring(
             now_secs(),
             state
                 .config
                 .current()
                 .effective_token_refresh_before_expiry(),
-        ) && state
-            .refresh_account_token(&pool, &account.id, false)
-            .await
-            .is_ok_and(|outcome| outcome.changed)
+        ) && refresh_expiring(state, &lease, &account).await?
         {
             tracing::info!(
                 event = "upstream.token.refreshed",
@@ -539,6 +756,7 @@ async fn dispatch_upstream(
             );
         }
         let account = lease.account().await;
+        request_payload.profile_arn.clone_from(&account.profile_arn);
         #[cfg(feature = "crs")]
         super::super::super::crs::log_generation_request(
             &request_payload,
@@ -555,6 +773,8 @@ async fn dispatch_upstream(
         #[cfg(feature = "crs")]
         let generated = generate_with_summary_budget(
             state,
+            &lease,
+            false,
             &account,
             &request_payload,
             (&mapped_model, &model_path, model_mapping_rule.as_deref()),
@@ -563,7 +783,9 @@ async fn dispatch_upstream(
         )
         .await;
         #[cfg(not(feature = "crs"))]
-        let generated = state.generate(&account, &request_payload).await;
+        let generated = state
+            .generate_leased(&lease, &account, &request_payload)
+            .await;
         match generated {
             Ok(response) => {
                 tracing::info!(
@@ -585,7 +807,6 @@ async fn dispatch_upstream(
                     redaction_sources_truncated = response.redaction_report().sources_truncated,
                     "upstream response accepted"
                 );
-                pool.record_success(&account.id).await;
                 return Ok(DispatchOutcome::Generated(Box::new(UpstreamExecution {
                     cache_snapshot,
                     lease,
@@ -599,9 +820,58 @@ async fn dispatch_upstream(
                     payload: request_payload,
                 })));
             }
+            Err(error) if error.is_unsent_route_change() && !policy.root.committed() => {
+                if !reselected
+                    && !lease.transferred()
+                    && lease.group().is_some()
+                    && !policy.root.expired()
+                {
+                    reselected = true;
+                    fixed = true;
+                    policy.group = lease.group();
+                    policy.root.disable_transfer();
+                    policy.target = None;
+                    attempted_accounts.insert(account.id);
+                    continue;
+                }
+                return Err(ExecuteError::Pool(PoolError::RouteChanged));
+            }
             Err(error) if error.is_local_overload() => {
                 tracing::warn!(event = "proxy.capacity_exceeded", trace_id,
                     error = %error, "local upstream stream capacity exhausted");
+                if lease.protected() {
+                    if last_error.is_some() {
+                        break;
+                    }
+                    return Err(ExecuteError::Pool(PoolError::Unavailable(
+                        "shared_busy".into(),
+                    )));
+                }
+                return Err(dispatch_error(
+                    error,
+                    &mapped_model,
+                    &actual_model,
+                    &model_path,
+                    model_mapping_rule,
+                    attempt_logs,
+                ));
+            }
+            Err(error)
+                if lease.protected()
+                    && (!lease.current_identity().await
+                        || (lease.transferred() && !error.is_quota())
+                        || (error.status != Some(401)
+                            && crate::transport::access_restricted(&error.message))
+                        || error.status.is_none()) =>
+            {
+                // Missing HTTP status can mean a lost response to an accepted
+                // POST. Model entitlement loss is not a credential failure.
+                attempt_logs.push(upstream_attempt_log(
+                    attempt + 1,
+                    &account,
+                    &actual_model,
+                    &error,
+                ));
                 return Err(dispatch_error(
                     error,
                     &mapped_model,
@@ -631,15 +901,22 @@ async fn dispatch_upstream(
                     "upstream authentication failed; checking credential recovery"
                 );
                 let mut ban_account = true;
-                if state
-                    .refresh_account_token_after_auth_failure(
-                        &pool,
-                        &account.id,
-                        &account.credentials.access_token,
-                    )
-                    .await
-                    .is_ok()
-                {
+                let refresh = state
+                    .refresh_rejected_token(&lease, &account.credentials.access_token)
+                    .await;
+                if refresh.is_err() || (lease.protected() && config.upstream.max_retries == 0) {
+                    // The generation was already rejected. A local timeout or
+                    // denied retry must not hide the actual upstream failure.
+                    return Err(dispatch_error(
+                        error,
+                        &mapped_model,
+                        &actual_model,
+                        &model_path,
+                        model_mapping_rule,
+                        attempt_logs,
+                    ));
+                }
+                if refresh.is_ok_and(|result| result.is_ok()) {
                     let refreshed = lease.account().await;
                     request_payload
                         .profile_arn
@@ -660,6 +937,8 @@ async fn dispatch_upstream(
                     #[cfg(feature = "crs")]
                     let generated = generate_with_summary_budget(
                         state,
+                        &lease,
+                        true,
                         &refreshed,
                         &request_payload,
                         (&mapped_model, &model_path, model_mapping_rule.as_deref()),
@@ -668,7 +947,9 @@ async fn dispatch_upstream(
                     )
                     .await;
                     #[cfg(not(feature = "crs"))]
-                    let generated = state.generate(&refreshed, &request_payload).await;
+                    let generated = state
+                        .retry_leased(&lease, &refreshed, &request_payload)
+                        .await;
                     match generated {
                         Ok(response) => {
                             let refreshed_name = refreshed.display_name().to_owned();
@@ -682,7 +963,6 @@ async fn dispatch_upstream(
                                 endpoint = %response.endpoint.name,
                                 "upstream authentication retry succeeded"
                             );
-                            pool.record_success(&refreshed.id).await;
                             return Ok(DispatchOutcome::Generated(Box::new(UpstreamExecution {
                                 cache_snapshot,
                                 lease,
@@ -699,7 +979,11 @@ async fn dispatch_upstream(
                         Err(retry_error) => {
                             if retry_error.is_local_overload() {
                                 return Err(dispatch_error(
-                                    retry_error,
+                                    if lease.protected() {
+                                        error
+                                    } else {
+                                        retry_error
+                                    },
                                     &mapped_model,
                                     &actual_model,
                                     &model_path,
@@ -724,22 +1008,34 @@ async fn dispatch_upstream(
                                 "upstream authentication retry failed"
                             );
                             ban_account = retry_error.is_auth();
+                            if lease.protected() {
+                                return Err(dispatch_error(
+                                    retry_error,
+                                    &mapped_model,
+                                    &actual_model,
+                                    &model_path,
+                                    model_mapping_rule,
+                                    attempt_logs,
+                                ));
+                            }
                             last_error = Some(retry_error);
                         }
                     }
                 } else {
                     last_error = Some(error);
                 }
-                if ban_account {
-                    pool.mark_banned(&account.id).await;
+                // Protected attempts already reject the exact failed token
+                // at the transport boundary. A delayed refresh result cannot
+                // ban an account which now has a different valid token.
+                if ban_account && pool.mark_lease_banned(&lease).await {
                     crate::alerts::emit_token_refresh_failure(
                         state,
                         &account.id,
                         &account_name,
                         "刷新后上游认证仍然失败",
                     );
-                } else {
-                    pool.record_error(&account.id).await;
+                } else if !ban_account && !lease.protected() {
+                    pool.record_lease_error(&lease).await;
                 }
             }
             Err(error) if error.is_quota() && !error.is_throttle() => {
@@ -761,21 +1057,7 @@ async fn dispatch_upstream(
                     error = %sanitize_error_message(&error.message),
                     "upstream quota error"
                 );
-                pool.record_quota_error(&account.id).await;
-                if pool.get(&account.id).await.is_some_and(|runtime| {
-                    runtime.health() == crosslane_pool::AccountHealth::Exhausted
-                }) {
-                    if let Err(persist_error) = crate::tasks::persist_pool_accounts(state).await {
-                        tracing::error!(
-                            trace_id,
-                            %persist_error,
-                            "failed to persist exhausted account state"
-                        );
-                    }
-                    crate::alerts::sync_account_quota(state, &account.id).await;
-                    crate::alerts::sync_service_quota(state).await;
-                }
-                if !config.pool.auto_switch_on_quota_exhausted {
+                if lease.transferred() || !config.pool.auto_switch_on_quota_exhausted {
                     return Err(dispatch_error(
                         error,
                         &mapped_model,
@@ -808,11 +1090,13 @@ async fn dispatch_upstream(
                     error = %sanitize_error_message(&error.message),
                     "upstream model capacity unavailable"
                 );
-                if !is_model_unavailable {
-                    pool.record_error(&account.id).await;
+                if !lease.protected() && !is_model_unavailable {
+                    pool.record_lease_error(&lease).await;
                 }
                 last_error = Some(error);
                 if allow_model_fallback
+                    && !lease.protected()
+                    && !fixed
                     && config.features.enable_model_fallback
                     && fallback_model.is_none()
                 {
@@ -901,6 +1185,8 @@ async fn dispatch_upstream(
                                 #[cfg(feature = "crs")]
                                 let generated = generate_with_summary_budget(
                                     state,
+                                    &lease,
+                                    true,
                                     &account,
                                     &request_payload,
                                     (&mapped_model, &model_path, model_mapping_rule.as_deref()),
@@ -909,7 +1195,9 @@ async fn dispatch_upstream(
                                 )
                                 .await;
                                 #[cfg(not(feature = "crs"))]
-                                let generated = state.generate(&account, &request_payload).await;
+                                let generated = state
+                                    .generate_leased(&lease, &account, &request_payload)
+                                    .await;
                                 match generated {
                                     Ok(response) => {
                                         tracing::info!(
@@ -924,7 +1212,6 @@ async fn dispatch_upstream(
                                             endpoint = %response.endpoint.name,
                                             "upstream model fallback succeeded"
                                         );
-                                        pool.record_success(&account.id).await;
                                         return Ok(DispatchOutcome::Generated(Box::new(
                                             UpstreamExecution {
                                                 cache_snapshot,
@@ -1004,7 +1291,9 @@ async fn dispatch_upstream(
                     attempt_logs,
                 ));
             }
-            Err(error) if error.is_retriable() => {
+            Err(error)
+                if error.is_retriable() && (!lease.protected() || error.status == Some(503)) =>
+            {
                 attempt_logs.push(upstream_attempt_log(
                     attempt + 1,
                     &account,
@@ -1021,7 +1310,9 @@ async fn dispatch_upstream(
                     error = %sanitize_error_message(&error.message),
                     "retriable upstream request failed"
                 );
-                pool.record_error(&account.id).await;
+                if !lease.protected() {
+                    pool.record_lease_error(&lease).await;
+                }
                 last_error = Some(error);
             }
             Err(error) => {
@@ -1054,17 +1345,20 @@ async fn dispatch_upstream(
             }
         }
         attempted_accounts.insert(account.id);
+        let protected = lease.protected();
         drop(lease);
+        policy.retry = true;
         if attempt + 1 < attempts {
             let exponent = attempt.min(5);
             let base_ms = 200u64.saturating_mul(1u64 << exponent).min(5_000);
             let jitter_ms = rand::thread_rng().gen_range(0..=base_ms / 4);
             let server_delay = last_error
                 .as_ref()
-                .and_then(crosslane_kiro::KiroError::retry_after_ms)
+                .and_then(crosslane_kiro::KiroError::cooldown_ms)
                 .unwrap_or(0);
-            // A rejected account's retry hint must not stall fresh credentials.
-            let backoff_ms = base_ms + jitter_ms;
+            // Legacy requests rotate credentials immediately. Protected sends
+            // respect the upstream hint within the original local wait budget.
+            let backoff_ms = (base_ms + jitter_ms).max(if protected { server_delay } else { 0 });
             tracing::debug!(
                 event = "upstream.retry.waiting",
                 trace_id,
@@ -1073,7 +1367,23 @@ async fn dispatch_upstream(
                 upstream_retry_after_ms = server_delay,
                 "waiting before upstream retry"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            let delay = std::time::Duration::from_millis(backoff_ms);
+            if protected
+                && policy
+                    .root
+                    .remaining()
+                    .is_some_and(|remaining| remaining <= delay)
+            {
+                break;
+            }
+            if policy
+                .root
+                .run_wait(tokio::time::sleep(delay))
+                .await
+                .is_err()
+            {
+                break;
+            }
         }
     }
     #[cfg(feature = "crs")]
@@ -1132,6 +1442,7 @@ async fn dispatch_upstream(
                         &frozen.account.id,
                         &frozen_model,
                         estimate,
+                        &frozen.route,
                     )
                     .await?;
                     let account = lease.account().await;
@@ -1179,7 +1490,8 @@ async fn dispatch_upstream(
                         &frozen.payload,
                     );
                     let response = state
-                        .generate_at_endpoint_isolated_with_client(
+                        .generate_at_endpoint_isolated_with_client_leased(
+                            &lease,
                             &frozen.client,
                             &account,
                             &frozen.payload,
@@ -1191,7 +1503,6 @@ async fn dispatch_upstream(
                 .await;
                 match recovered {
                     Ok(Some((lease, account, Ok(response), cache_snapshot))) => {
-                        recovery_pool.record_success(&account.id).await;
                         tracing::info!(
                             event = "proxy.compaction.client_summary_recovered",
                             trace_id,
@@ -1213,7 +1524,8 @@ async fn dispatch_upstream(
                         })));
                     }
                     Ok(Some((lease, _, Err(error), _)))
-                        if error.endpoint == "isolated-endpoint-policy" =>
+                        if error.endpoint == "isolated-endpoint-policy"
+                            || (lease.protected() && error.is_local_overload()) =>
                     {
                         // A local endpoint/profile guard sent no POST. Keep
                         // the original supplier error and account health.
@@ -1232,7 +1544,7 @@ async fn dispatch_upstream(
                             &frozen_model,
                             &error,
                         ));
-                        if error.is_auth() {
+                        if error.is_auth() && !lease.protected() {
                             let latest = lease.account().await;
                             let present = |value: &Option<String>| {
                                 value
@@ -1258,9 +1570,8 @@ async fn dispatch_upstream(
                                 // next-request path. A cancellable refresh here
                                 // could strand the account in Refreshing, and
                                 // this recovery cannot send a third generation.
-                                recovery_pool.record_error(&account.id).await;
-                            } else {
-                                recovery_pool.mark_banned(&account.id).await;
+                                recovery_pool.record_lease_error(&lease).await;
+                            } else if recovery_pool.mark_lease_banned(&lease).await {
                                 crate::alerts::emit_token_refresh_failure(
                                     state,
                                     &account.id,
@@ -1268,24 +1579,13 @@ async fn dispatch_upstream(
                                     "上游认证失败且没有可用刷新凭据",
                                 );
                             }
-                        } else if error.is_quota() && !error.is_throttle() {
-                            recovery_pool.record_quota_error(&account.id).await;
-                            if recovery_pool.get(&account.id).await.is_some_and(|runtime| {
-                                runtime.health() == crosslane_pool::AccountHealth::Exhausted
-                            }) {
-                                if let Err(error) = crate::tasks::persist_pool_accounts(state).await
-                                {
-                                    tracing::error!(trace_id, %error,
-                                        "failed to persist exhausted account state");
-                                }
-                                crate::alerts::sync_account_quota(state, &account.id).await;
-                                crate::alerts::sync_service_quota(state).await;
-                            }
-                        } else if !error.is_request_rejection()
+                        } else if !lease.protected()
+                            && !error.is_quota()
+                            && !error.is_request_rejection()
                             && !error.is_local_overload()
                             && !error.is_model_temporarily_unavailable()
                         {
-                            recovery_pool.record_error(&account.id).await;
+                            recovery_pool.record_lease_error(&lease).await;
                         }
                         drop(lease);
                         mapped_model = frozen.mapped_model;

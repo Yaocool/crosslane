@@ -2,7 +2,6 @@ use super::super::handlers::{
     current_message_has_tool_results, empty_tool_result_disposition, EmptyToolResultDisposition,
 };
 use super::super::tool_names::{ClientToolNames, ToolNameTrace, TOOL_NAME_MISMATCH_CODE};
-#[cfg(feature = "crs")]
 use super::CLIENT_CANCELLED_ERROR;
 use super::{
     accumulate_usage, apply_stream_stop, auto_continue_payload, build_claude_state,
@@ -26,6 +25,56 @@ pub(super) const GUARDED_OUTPUT_LIMIT_ERROR: &str =
 enum GuardedFrame {
     Encoded(String),
     Thinking { index: u64, text: String },
+}
+
+/// Only filtered events that actually produce a frame may contribute to
+/// client-visible progress. Hold their evidence alongside the retry buffer.
+/// In particular, a prelude, a signature or an empty tool stop is not TTFT.
+#[derive(Default)]
+struct StreamProgress {
+    pending: bool,
+    pending_answer: bool,
+    answered: bool,
+}
+
+impl StreamProgress {
+    fn stage(&mut self, event: &KiroEvent, output: &[String], new_tool: bool) {
+        if output.is_empty() {
+            return;
+        }
+        let answer = match event {
+            KiroEvent::AssistantResponse { content } => !content.trim().is_empty(),
+            KiroEvent::ToolUse {
+                name, input_delta, ..
+            } => (new_tool && !name.trim().is_empty()) || !input_delta.trim().is_empty(),
+            // The renderer only emits fresh citations as visible text.
+            KiroEvent::Citations { .. } => true,
+            KiroEvent::Reasoning { content, .. } | KiroEvent::TaggedSummary { content } => {
+                self.pending |= !content.trim().is_empty();
+                false
+            }
+            _ => false,
+        };
+        self.pending_answer |= answer;
+        self.pending |= answer;
+    }
+
+    /// Run after the bridge has accepted the output. A blocked or cancelled
+    /// send must not advance the target's first-output or stall timer.
+    fn release(&mut self, delivered: bool) -> bool {
+        if !delivered || !self.pending {
+            return false;
+        }
+        self.answered |= std::mem::take(&mut self.pending_answer);
+        self.pending = false;
+        true
+    }
+
+    fn sent(&mut self, lease: &super::AccountLease, delivered: bool) {
+        if self.release(delivered) && lease.route().streaming {
+            lease.progress();
+        }
+    }
 }
 
 /// Reasoning preceding a valid tool-result answer must remain retryable.
@@ -161,7 +210,7 @@ fn retry_mapped_model(
     if locked {
         return current.to_owned();
     }
-    crosslane_translate::model::map_model_for_provider(
+    crosslane_translate::model::map_model_with_groups(
         original,
         &config.model_mapping,
         crosslane_translate::model::ModelMappingContext {
@@ -171,6 +220,9 @@ fn retry_mapped_model(
             remaining_percent,
         },
         "",
+        // This path is only used by an unbound legacy retry. A group cannot
+        // be introduced after the account was selected.
+        false,
     )
     .mapped
 }
@@ -213,9 +265,9 @@ pub fn response(
     let bridge_trace_id = context.trace_id.clone();
     let bridge_request_id = context.request_id.clone();
     let bridge_user_agent = context.user_agent.clone();
-    #[cfg(feature = "crs")]
+    let request_budget = context.lease.route().root.clone();
+    let graceful_cancel = cfg!(feature = "crs") || context.lease.policy_active();
     let downstream_cancel = tokio_util::sync::CancellationToken::new();
-    #[cfg(feature = "crs")]
     let bridge_cancel = downstream_cancel.clone();
     tracing::info!(
         event = "proxy.stream.started",
@@ -234,12 +286,15 @@ pub fn response(
         upstream_pool_idle_timeout_ms = configured_pool_idle_timeout_ms,
         "client stream response started"
     );
-    let stream = async_stream::stream! {
+    // The generator owns the whole multi-round operation. Pin it once before
+    // moving it through the cancellation bridge and the two task-local scopes.
+    let mut stream = Box::pin(async_stream::stream! {
         let mut buffer = BytesMut::new();
         let mut decoder = EventStreamDecoder;
         let mut decoded = DecodedResponse::default();
         let mut stop_filter = StopSequenceFilter::new(&context.stop_sequences);
         let mut accumulated_usage = crosslane_kiro::UsageInfo::default();
+        let mut reported = crate::http::handlers::reported_usage::ReportedUsage::default();
         let mut claude = build_claude_state(&context);
         claude.apply_prompt_cache_plan(&prompt_cache_plan, dispatched_at);
         let mut cache_ledger = crate::http::prompt_cache::CacheLedger::default();
@@ -278,20 +333,15 @@ pub fn response(
         // generator would release its reservation without settling seen usage.
         macro_rules! active_transport {
             ($rounds:lifetime, $work:expr) => {{
-                #[cfg(feature = "crs")]
-                {
-                    tokio::select! {
-                        biased;
-                        _ = downstream_cancel.cancelled() => {
-                            failed = Some(CLIENT_CANCELLED_ERROR.to_owned());
-                            stream_failure = None;
-                            break $rounds;
-                        }
-                        result = $work => result,
+                tokio::select! {
+                    biased;
+                    _ = downstream_cancel.cancelled() => {
+                        failed = Some(CLIENT_CANCELLED_ERROR.to_owned());
+                        stream_failure = None;
+                        break $rounds;
                     }
+                    result = $work => result,
                 }
-                #[cfg(not(feature = "crs"))]
-                { $work.await }
             }};
         }
         // Refreshes, summaries and server tools can own internal state or
@@ -299,14 +349,12 @@ pub fn response(
         // disconnect, then prevent every following generation request.
         macro_rules! settled_work {
             ($rounds:lifetime, $work:expr) => {{
-                #[cfg(feature = "crs")]
                 if downstream_cancel.is_cancelled() {
                     failed = Some(CLIENT_CANCELLED_ERROR.to_owned());
                     stream_failure = None;
                     break $rounds;
                 }
                 let result = $work.await;
-                #[cfg(feature = "crs")]
                 if downstream_cancel.is_cancelled() {
                     failed = Some(CLIENT_CANCELLED_ERROR.to_owned());
                     stream_failure = None;
@@ -354,7 +402,14 @@ pub fn response(
             .iter()
             .filter(|search| search.executed)
             .count() as u32;
+        let mut progress: StreamProgress;
+        let mut pending_terminal = None;
         'rounds: loop {
+            progress = StreamProgress::default();
+            let mut feedback = crate::transport::RoundFeedback::default();
+            if context.lease.policy_active() {
+                reported.begin_round(&endpoint);
+            }
             #[cfg(feature = "crs")]
             if endpoint_key == crosslane_kiro::endpoint::EndpointKey::Runtime
                 && payload.requires_native_tool_termination()
@@ -364,7 +419,6 @@ pub fn response(
                 // is known, even if ordinary tool delta buffering is disabled.
                 buffer_tool_calls = true;
             }
-            #[cfg(feature = "crs")]
             if downstream_cancel.is_cancelled() {
                 failed = Some(CLIENT_CANCELLED_ERROR.to_owned());
                 stream_failure = None;
@@ -407,28 +461,37 @@ pub fn response(
             let mut visible_restorer =
                 super::super::visible_restore::VisibleTextRestorer::new(redaction.clone());
             loop {
+                // The bridge can resume the generator after cancellation.
+                // Stop before reading another chunk, without starving the
+                // keepalive branch during a long run of metadata-only frames.
+                if downstream_cancel.is_cancelled() {
+                    failed = Some(CLIENT_CANCELLED_ERROR.to_owned());
+                    stream_failure = None;
+                    break 'rounds;
+                }
                 tokio::select! {
-                    _ = async {
-                        #[cfg(feature = "crs")]
-                        downstream_cancel.cancelled().await;
-                        #[cfg(not(feature = "crs"))]
-                        std::future::pending::<()>().await;
-                    } => {
-                        #[cfg(feature = "crs")]
-                        {
-                            failed = Some(CLIENT_CANCELLED_ERROR.to_owned());
-                            stream_failure = None;
-                            break 'rounds;
-                        }
+                    _ = downstream_cancel.cancelled() => {
+                        failed = Some(CLIENT_CANCELLED_ERROR.to_owned());
+                        stream_failure = None;
+                        break 'rounds;
                     },
                     chunk = source.as_mut().expect("active upstream stream").next() => match chunk {
                         Some(Ok(chunk)) => {
                             upstream_metrics.observe_chunk(chunk.len());
                             buffer.extend_from_slice(&chunk);
                             loop {
+                                if downstream_cancel.is_cancelled() {
+                                    failed = Some(CLIENT_CANCELLED_ERROR.to_owned());
+                                    stream_failure = None;
+                                    break 'rounds;
+                                }
                                 match decoder.decode(&mut buffer) {
                                     Ok(Some(event)) => {
                                         upstream_metrics.observe_event();
+                                        feedback.observe(&event, &context.lease);
+                                        if context.lease.policy_active() {
+                                            reported.observe(&event);
+                                        }
                                         #[cfg(feature = "crs")]
                                         event_diagnostics.observe(&event);
                                         tracing::trace!(
@@ -446,6 +509,15 @@ pub fn response(
                                                 ),
                                             );
                                             failed = Some(format!("{kind}: {message}"));
+                                            break;
+                                        }
+                                        if feedback.failed_terminal() {
+                                            failed = Some(feedback.terminal_message().into());
+                                            break;
+                                        }
+                                        #[cfg(not(feature = "crs"))]
+                                        if feedback.refused() {
+                                            failed = Some("upstream content filtered".to_owned());
                                             break;
                                         }
                                         let events = leak_filter
@@ -479,15 +551,17 @@ pub fn response(
                                                 let pending = stop_filter.finish();
                                                 if !pending.is_empty() {
                                                     let confirms_valid_text = !pending.trim().is_empty();
+                                                    let visible = KiroEvent::AssistantResponse { content: pending };
                                                     let output = stream_event(
                                                         &protocol,
                                                         &mut claude,
-                                                        &KiroEvent::AssistantResponse { content: pending },
+                                                        &visible,
                                                         created,
                                                         &context.model,
                                                         context.thinking_output_format,
                                                         &context.openai_tools,
                                                     );
+                                                    progress.stage(&visible, &output, false);
                                                     let output = prepend_pending_initial(
                                                         &mut pending_initial,
                                                         output,
@@ -507,10 +581,12 @@ pub fn response(
                                                             break 'rounds;
                                                         }
                                                     };
-                                                    data_started |= !output.is_empty();
+                                                    let released = !output.is_empty();
+                                                    data_started |= released;
                                                     for data in output {
                                                         yield Ok::<Bytes, Infallible>(Bytes::from(data));
                                                     }
+                                                    progress.sent(&context.lease, released && !downstream_cancel.is_cancelled());
                                                 }
                                             }
                                             let visible_event = client_visible_event(
@@ -530,6 +606,7 @@ pub fn response(
                                                     let confirms_valid_output = matches!(visible_event, KiroEvent::AssistantResponse { content } if !content.trim().is_empty())
                                                         || (!tool_result_round && (matches!(visible_event, KiroEvent::Reasoning { content, .. } | KiroEvent::TaggedSummary { content } if !content.trim().is_empty())
                                                             || matches!(visible_event, KiroEvent::ToolUse { .. })));
+                                                    let new_tool = matches!(visible_event, KiroEvent::ToolUse { id, .. } if !claude.tool_indices.contains_key(id));
                                                     let output = stream_event(
                                                         &protocol,
                                                         &mut claude,
@@ -539,6 +616,7 @@ pub fn response(
                                                         context.thinking_output_format,
                                                         &context.openai_tools,
                                                     );
+                                                    progress.stage(visible_event, &output, new_tool);
                                                     let output = prepend_pending_initial(
                                                         &mut pending_initial,
                                                         output,
@@ -558,10 +636,12 @@ pub fn response(
                                                             break 'rounds;
                                                         }
                                                     };
-                                                    data_started |= !output.is_empty();
+                                                    let released = !output.is_empty();
+                                                    data_started |= released;
                                                     for data in output {
                                                         yield Ok::<Bytes, Infallible>(Bytes::from(data));
                                                     }
+                                                    progress.sent(&context.lease, released && !downstream_cancel.is_cancelled());
                                                 }
                                             }
                                             if let Err(error) = decoded.push(event) {
@@ -643,6 +723,7 @@ pub fn response(
             // retry, or continuation can acquire another streaming slot.
             drop(source.take());
             drop(upstream_permit.take());
+            feedback.notify_if_unavailable(&context.state, &context.lease, &context.kiro_model).await;
             if stop_filter.matched().is_none() {
                 let mut events = Vec::new();
                 for event in leak_filter.finish() {
@@ -681,15 +762,17 @@ pub fn response(
                         let pending = stop_filter.finish();
                         if !pending.is_empty() {
                             let confirms_valid_text = !pending.trim().is_empty();
+                            let visible = KiroEvent::AssistantResponse { content: pending };
                             let output = stream_event(
                                 &protocol,
                                 &mut claude,
-                                &KiroEvent::AssistantResponse { content: pending },
+                                &visible,
                                 created,
                                 &context.model,
                                 context.thinking_output_format,
                                 &context.openai_tools,
                             );
+                            progress.stage(&visible, &output, false);
                             let output = prepend_pending_initial(&mut pending_initial, output);
                             let output = match guard_tool_result_output(
                                 &context.trace_id,
@@ -706,10 +789,12 @@ pub fn response(
                                     break 'rounds;
                                 }
                             };
-                            data_started |= !output.is_empty();
+                            let released = !output.is_empty();
+                            data_started |= released;
                             for data in output {
                                 yield Ok::<Bytes, Infallible>(Bytes::from(data));
                             }
+                            progress.sent(&context.lease, released && !downstream_cancel.is_cancelled());
                         }
                     }
                     let visible_event = client_visible_event(&event, &mut stop_filter);
@@ -724,6 +809,7 @@ pub fn response(
                             let confirms_valid_output = matches!(visible_event, KiroEvent::AssistantResponse { content } if !content.trim().is_empty())
                                 || (!tool_result_round && (matches!(visible_event, KiroEvent::Reasoning { content, .. } | KiroEvent::TaggedSummary { content } if !content.trim().is_empty())
                                     || matches!(visible_event, KiroEvent::ToolUse { .. })));
+                            let new_tool = matches!(visible_event, KiroEvent::ToolUse { id, .. } if !claude.tool_indices.contains_key(id));
                             let output = stream_event(
                                 &protocol,
                                 &mut claude,
@@ -733,6 +819,7 @@ pub fn response(
                                 context.thinking_output_format,
                                 &context.openai_tools,
                             );
+                            progress.stage(visible_event, &output, new_tool);
                             let output = prepend_pending_initial(&mut pending_initial, output);
                             let output = match guard_tool_result_output(
                                 &context.trace_id,
@@ -749,10 +836,12 @@ pub fn response(
                                     break 'rounds;
                                 }
                             };
-                            data_started |= !output.is_empty();
+                            let released = !output.is_empty();
+                            data_started |= released;
                             for data in output {
                                 yield Ok::<Bytes, Infallible>(Bytes::from(data));
                             }
+                            progress.sent(&context.lease, released && !downstream_cancel.is_cancelled());
                         }
                     }
                     if let Err(error) = decoded.push(event) {
@@ -799,10 +888,27 @@ pub fn response(
                 let failed_account_id = context.lease.account_id();
                 let failure_details =
                     classify_stream_failure(&failure_text, stream_failure.as_ref());
+                let protected = context.lease.protected();
+                // The source and slot were dropped above. Release this
+                // account before any auth refresh, backoff or account switch.
+                // The lease keeps the old usage and logging identity.
+                if failure_details.scope == StreamFailureScope::Proxy {
+                    context.lease.finish(crosslane_pool::LeaseOutcome::Local);
+                } else {
+                    feedback.error(&context.lease, &crosslane_kiro::KiroError {
+                        status: failure_details.upstream_status,
+                        endpoint: if failure_details.scope == StreamFailureScope::Endpoint {
+                            "transport"
+                        } else {
+                            "event-stream"
+                        }.into(),
+                        message: failure_text.clone(),
+                    });
+                }
                 let is_auth = failure_details.is_auth_error();
                 let is_quota = failure_details.is_quota_error();
                 let is_throttle = failure_details.is_throttle_error();
-                if crate::alerts::model_unavailable(&failure_text) {
+                if crate::alerts::model_unavailable(&failure_text) && context.lease.current_grant().await {
                     context.state.model_alerts.unavailable("kiro", &failed_account_id, &context.kiro_model);
                 }
                 let is_model_unavailable = failure_details.is_model_unavailable();
@@ -859,24 +965,43 @@ pub fn response(
                 let config = context.state.config.current();
                 // This budget includes same-account auth/model retries. Pool
                 // size only bounds candidate switches; it cannot add retries.
-                let retry_limit = config.upstream.max_retries;
-                let may_switch = !isolated_empty_attempt
+                let retry_limit = if protected {
+                    config.upstream.max_retries.min(1)
+                } else {
+                    config.upstream.max_retries
+                };
+                let retry_after = crosslane_kiro::client::retry_after_millis(&failure_text).unwrap_or_default();
+                // A tagged account can use legacy retry limits. Confirmed
+                // work or usage still belongs to this attempt and precludes
+                // replay under a second account.
+                let explicit_rejection = if protected {
+                    !context.lease.transferred()
+                        && !reported.has_usage() && feedback.rejected_before_output()
+                        && auto_round == 0 && search_round == 0 && web_search_round == 0 && !tool_result_round
+                        && (is_auth || is_quota || is_model_capacity_error)
+                } else {
+                    !feedback.failed_terminal()
+                        && !reported.has_usage() && !feedback.upstream_work()
+                };
+                let may_switch = explicit_rejection && !isolated_empty_attempt
                     && (!is_quota || config.pool.auto_switch_on_quota_exhausted)
                     && !is_request_rejection
                     && failure_details.scope != StreamFailureScope::Proxy
                     && failure_details.error_code != TOOL_NAME_MISMATCH_CODE;
-                let mut account_health_handled = false;
-                if !data_started && pre_data_retries < retry_limit && may_switch && is_auth {
-                    let mut disable_account = true;
-                    let pool = context.state.pool();
-                    if settled_work!('rounds, context
-                        .state
-                        .refresh_account_token_after_auth_failure(
-                            &pool,
-                            &failed_account_id,
-                            &upstream_access_token,
-                        ))
-                        .is_ok()
+                let mut account_health_handled = protected && feedback.refused();
+                if !data_started && pre_data_retries < retry_limit && may_switch && is_auth
+                    && (!protected || retry_after == 0) {
+                    // Protected calls quarantine the rejected token. Do not
+                    // ban a newer credential installed by another refresh.
+                    let mut disable_account = !protected;
+                    let refresh = settled_work!('rounds, context.state
+                        .refresh_rejected_token(&context.lease, &upstream_access_token));
+                    if refresh.is_err() {
+                        // The local deadline says nothing about credentials.
+                        disable_account = false;
+                        account_health_handled = true;
+                    }
+                    if matches!(refresh, Ok(Ok(_)))
                     {
                         tracing::info!(
                             trace_id = %context.trace_id,
@@ -888,7 +1013,7 @@ pub fn response(
                         payload.profile_arn.clone_from(&account.profile_arn);
                         pre_data_retries += 1;
                         let next_snapshot = context.state.prompt_cache.snapshot(&account.id, &context.service_id, context.api_key_id.as_deref());
-                        match active_transport!('rounds, context.state.generate(&account, &payload)) {
+                        match active_transport!('rounds, context.state.retry_leased(&context.lease, &account, &payload)) {
                             Ok(retry) => {
                                 prompt_cache_plan = context.state.prompt_cache.plan_accepted(&account.id, &context.kiro_model, context.prompt_cache.as_ref(), &next_snapshot, &retry, &payload);
                                 claude.apply_prompt_cache_plan(&prompt_cache_plan, retry.dispatched_at());
@@ -931,14 +1056,14 @@ pub fn response(
                                 continue 'rounds;
                             }
                             Err(error) => {
-                                disable_account = error.is_auth();
+                                disable_account = !protected && error.is_auth();
+                                account_health_handled |= protected && !disable_account;
                                 stream_failure = None;
                                 failed = Some(error.to_string());
                             }
                         }
                     }
-                    if disable_account {
-                        context.state.pool().mark_banned(&failed_account_id).await;
+                    if disable_account && context.state.pool().mark_lease_banned(&context.lease).await {
                         account_health_handled = true;
                         let account_name = if let Some(runtime) =
                             context.state.pool().get(&failed_account_id).await
@@ -957,6 +1082,7 @@ pub fn response(
                 }
 
                 if !data_started
+                    && !protected
                     && pre_data_retries < retry_limit
                     && may_switch
                     && is_model_capacity_error
@@ -1023,7 +1149,7 @@ pub fn response(
                                 let candidate_profile = context.state.prompt_cache.retry_profile(&context.state.tokenizer, context.prompt_cache.as_ref(), &candidate_payload).await;
                                 pre_data_retries += 1;
                                 let next_snapshot = context.state.prompt_cache.snapshot(&account.id, &context.service_id, context.api_key_id.as_deref());
-                        match active_transport!('rounds, context.state.generate(&account, &candidate_payload)) {
+                        match active_transport!('rounds, context.state.retry_leased(&context.lease, &account, &candidate_payload)) {
                                     Ok(retry) => {
                                         context.input_tokens = fallback_input_tokens;
                                         fallback_model = Some(fallback.clone());
@@ -1092,6 +1218,10 @@ pub fn response(
                 let is_quota = failure_details.is_quota_error();
                 let is_request_rejection = failure_details.is_request_rejection();
                 let may_switch = !isolated_empty_attempt
+                    && explicit_rejection
+                    && (!protected || (is_quota || failure_details.is_auth_error()
+                            || failure_details.is_model_unavailable()
+                            || failure_details.is_throttle_error()))
                     && (!is_quota || config.pool.auto_switch_on_quota_exhausted)
                     && !is_request_rejection
                     && failure_details.scope != StreamFailureScope::Proxy
@@ -1102,13 +1232,30 @@ pub fn response(
                         &context.trace_id,
                         &context.request_id,
                         &context.user_agent,
-                        &failed_account_id,
+                        &context.lease,
                         failure_details,
                     )
                     .await;
                 }
                 attempted_accounts.insert(failed_account_id.clone());
                 if !data_started && pre_data_retries < retry_limit && may_switch {
+                    let exponent = pre_data_retries.min(5);
+                    let delay_ms = 200u64.saturating_mul(1u64 << exponent).min(5_000);
+                    if protected {
+                        // Spend backoff before taking another account, with
+                        // the same wall-time allowance as every local wait.
+                        let jitter = rand::random::<u64>() % (1 + delay_ms / 4);
+                        let delay = std::time::Duration::from_millis((delay_ms + jitter).max(retry_after));
+                        let root = &context.lease.route().root;
+                        if root.remaining().is_some_and(|left| left <= delay)
+                            || active_transport!('rounds, root.run_wait(tokio::time::sleep(delay))).is_err()
+                        {
+                            if let Some(message) = failed.as_deref() {
+                                yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, message, stream_failure.as_ref())));
+                            }
+                            break 'rounds;
+                        }
+                    }
                     // Keep the accepted round's attribution until a candidate
                     // response is accepted. A disconnect during selection or
                     // backoff still belongs to the previous account/model.
@@ -1135,14 +1282,16 @@ pub fn response(
                             }
                             break 'rounds;
                         }
-                        let new_lease = match pool
-                            .acquire_scoped_excluding(
+                        let mut route = context.lease.route().clone();
+                        route.retry = true;
+                        let new_lease = match active_transport!('rounds, pool
+                            .acquire_routed(
                                 kiro_model,
                                 context.estimated_credits,
                                 &context.account_ids,
                                 &attempted_accounts,
-                            )
-                            .await
+                                &route,
+                            ))
                         {
                             Ok(lease) => lease,
                             Err(error) => {
@@ -1165,7 +1314,25 @@ pub fn response(
                         };
                         let account = new_lease.account().await;
                         let mut incompatible = false;
-                        if let Some(runtime) = context.state.pool().get(&account.id).await {
+                        if protected || route.exact_model || new_lease.protected() {
+                            // Strict tagged leases are also bound to their
+                            // selected model. Only its spelling can differ on
+                            // another tagged account. Never re-run a credit
+                            // rule or fall back after the first accepted send.
+                            let same_model = new_lease.model().eq_ignore_ascii_case(&context.kiro_model)
+                                || (!protected && route.exact_model
+                                    && crosslane_core::model_policy::model_key(new_lease.model())
+                                        == crosslane_core::model_policy::model_key(&context.kiro_model));
+                            incompatible = new_lease.protected() != protected
+                                || new_lease.group() != context.lease.group()
+                                || !same_model
+                                || !super::super::handlers::model_is_allowed(
+                                    &context.allowed_models, "kiro", new_lease.model());
+                            if !incompatible && new_lease.model() != kiro_model {
+                                new_lease.model().clone_into(kiro_model);
+                                super::super::handlers::set_payload_model(retry_payload, kiro_model);
+                            }
+                        } else if let Some(runtime) = context.state.pool().get(&account.id).await {
                         let remaining = account.usage.as_ref().and_then(|usage| {
                             crosslane_pool::remaining_credit_percent(usage, &config.pool)
                         });
@@ -1279,16 +1446,14 @@ pub fn response(
                         "switching stream to another account"
                     );
                     retry_payload.profile_arn.clone_from(&account.profile_arn);
-                    let exponent = pre_data_retries.min(5);
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        200u64.saturating_mul(1u64 << exponent).min(5_000),
-                    ))
-                    .await;
+                    if !protected {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    }
                     pre_data_retries += 1;
                     let next_profile = context.state.prompt_cache.retry_profile(&context.state.tokenizer, context.prompt_cache.as_ref(), retry_payload).await;
                     let next_snapshot = context.state.prompt_cache.snapshot_profile(&account.id, next_profile.as_ref());
                     let next_domain_payload = retry_payload.clone();
-                    match active_transport!('rounds, context.state.generate(&account, retry_payload)) {
+                    match active_transport!('rounds, context.state.generate_leased(&new_lease, &account, retry_payload)) {
                         Ok(retry) => {
                             let next_prompt_cache_plan = context.state.prompt_cache.plan_accepted(
                                 &account.id, next_cache_model, next_profile.as_ref(), &next_snapshot, &retry, &next_domain_payload,
@@ -1369,7 +1534,7 @@ pub fn response(
                                 &context.trace_id,
                                 &context.request_id,
                                 &context.user_agent,
-                                &account.id,
+                                &new_lease,
                                 classify_stream_failure(&message, None),
                             )
                             .await;
@@ -1381,6 +1546,33 @@ pub fn response(
                     yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, message, stream_failure.as_ref())));
                 }
                 break 'rounds;
+            }
+            let upstream_work = feedback.upstream_work();
+            let complete = upstream_eof_observed && !feedback.refused()
+                && decoded.stop_reason.as_deref() != Some("refusal")
+                && (!decoded.text.trim().is_empty() || !decoded.tools.is_empty());
+            if downstream_cancel.is_cancelled() {
+                context.lease.finish(crosslane_pool::LeaseOutcome::Cancelled);
+            } else if context.lease.protected() && complete && !progress.answered
+                && stop_filter.matched().is_none()
+            {
+                let internal_tool = decoded.tools.values().any(|tool| {
+                    (context.web_search_max_rounds > 0 && tool.name == "web_search")
+                        || context.tool_search.as_ref().is_some_and(|catalog| catalog.is_search_tool(&tool.name))
+                        || (!client_has_tools && auto_round < context.auto_continue_rounds)
+                });
+                if internal_tool {
+                    // Release before the next operation. A private tool call
+                    // alone does not demonstrate an answer to the user.
+                    feedback.finish_internal_tool(&context.lease);
+                } else {
+                    // A short answer can be entirely withheld as a possible
+                    // stop prefix. Client tools can also wait for validated
+                    // JSON. These final rounds have no more upstream work.
+                    pending_terminal = Some(feedback);
+                }
+            } else {
+                feedback.finish(&context.lease, complete && progress.answered);
             }
             pre_data_retries = 0;
             if !pending_initial.is_empty() {
@@ -1436,12 +1628,15 @@ pub fn response(
                     .saturating_add(decoded.usage.output_tokens)
                     >= u64::from(maximum)
             });
-            let empty_disposition = empty_tool_result_disposition(
+            let mut empty_disposition = empty_tool_result_disposition(
                 &payload,
                 &decoded,
                 output_exhausted,
                 empty_tool_result_retries,
             );
+            if (context.lease.transferred() || upstream_work) && matches!(empty_disposition, EmptyToolResultDisposition::Retry) {
+                empty_disposition = EmptyToolResultDisposition::Fail;
+            }
             #[cfg(feature = "crs")]
             event_diagnostics.log_summary(
                 Some(&decoded),
@@ -1453,10 +1648,12 @@ pub fn response(
             );
             match empty_disposition {
                 EmptyToolResultDisposition::Accept => {
-                    data_started |= !guarded_output.is_empty();
+                    let released = !guarded_output.is_empty();
+                    data_started |= released;
                     for data in std::mem::take(&mut guarded_output) {
                         yield Ok::<Bytes, Infallible>(Bytes::from(data));
                     }
+                    progress.sent(&context.lease, released && !downstream_cancel.is_cancelled());
                 }
                 EmptyToolResultDisposition::Retry => {
                     #[cfg(feature = "crs")]
@@ -1519,8 +1716,8 @@ pub fn response(
                             );
                             let next_profile = if cache_ledger.is_initial() { context.state.prompt_cache.retry_profile(&context.state.tokenizer, context.prompt_cache.as_ref(), &frozen_payload).await } else { context.prompt_cache.clone() };
                             let next_snapshot = context.state.prompt_cache.snapshot_profile(&account.id, next_profile.as_ref());
-                            match active_transport!('rounds, context.state.generate_runtime_isolated_with_client(
-                                &client, &account, &frozen_payload, endpoint_key,
+                            match active_transport!('rounds, context.state.generate_runtime_isolated_with_client_leased(
+                                &context.lease, &client, &account, &frozen_payload, endpoint_key,
                             )).unwrap_or_else(|| Err(crosslane_kiro::KiroError {
                                 status: None,
                                 endpoint: "KiroRuntime".into(),
@@ -1558,7 +1755,7 @@ pub fn response(
                                     stream_failure = None;
                                     record_account_scoped_stream_failure(
                                         &context.state, &context.trace_id, &context.request_id,
-                                        &context.user_agent, &account.id,
+                                        &context.user_agent, &context.lease,
                                         classify_stream_failure(&message, None),
                                     ).await;
                                     failed = Some(message.clone());
@@ -1639,7 +1836,7 @@ pub fn response(
                     );
                     let next_profile = if cache_ledger.is_initial() { context.state.prompt_cache.retry_profile(&context.state.tokenizer, context.prompt_cache.as_ref(), &payload).await } else { context.prompt_cache.clone() };
                     let next_snapshot = context.state.prompt_cache.snapshot_profile(&account.id, next_profile.as_ref());
-                    match active_transport!('rounds, context.state.generate(&account, &payload)) {
+                    match active_transport!('rounds, context.state.retry_leased(&context.lease, &account, &payload)) {
                         Ok(next) => {
                             if cache_ledger.is_initial() {
                                 prompt_cache_plan = context.state.prompt_cache.plan_accepted(&account.id, &context.kiro_model, next_profile.as_ref(), &next_snapshot, &next, &payload);
@@ -1681,7 +1878,7 @@ pub fn response(
                                 &context.trace_id,
                                 &context.request_id,
                                 &context.user_agent,
-                                &account.id,
+                                &context.lease,
                                 classify_stream_failure(&message, None),
                             )
                             .await;
@@ -2131,7 +2328,7 @@ pub fn response(
                     break 'rounds;
                 }
                 let account = context.lease.account().await;
-                match active_transport!('rounds, context.state.generate(&account, &payload)) {
+                match active_transport!('rounds, context.state.generate_leased(&context.lease, &account, &payload)) {
                     Ok(next) => {
                         upstream_access_token = account.credentials.access_token.clone();
                         effective_thinking = next.thinking_enabled();
@@ -2167,7 +2364,7 @@ pub fn response(
                             &context.trace_id,
                             &context.request_id,
                             &context.user_agent,
-                            &account.id,
+                            &context.lease,
                             classify_stream_failure(&message, None),
                         )
                         .await;
@@ -2333,7 +2530,7 @@ pub fn response(
                     break 'rounds;
                 }
                 let account = context.lease.account().await;
-                match active_transport!('rounds, context.state.generate(&account, &payload)) {
+                match active_transport!('rounds, context.state.generate_leased(&context.lease, &account, &payload)) {
                     Ok(next) => {
                         upstream_access_token = account.credentials.access_token.clone();
                         effective_thinking = next.thinking_enabled();
@@ -2368,7 +2565,7 @@ pub fn response(
                             &context.trace_id,
                             &context.request_id,
                             &context.user_agent,
-                            &account.id,
+                            &context.lease,
                             classify_stream_failure(&message, None),
                         )
                         .await;
@@ -2450,7 +2647,7 @@ pub fn response(
                 break 'rounds;
             }
             let account = context.lease.account().await;
-            match active_transport!('rounds, context.state.generate(&account, &payload)) {
+            match active_transport!('rounds, context.state.generate_leased(&context.lease, &account, &payload)) {
                 Ok(next) => {
                     upstream_access_token = account.credentials.access_token.clone();
                     effective_thinking = next.thinking_enabled();
@@ -2485,7 +2682,7 @@ pub fn response(
                         &context.trace_id,
                         &context.request_id,
                         &context.user_agent,
-                        &account.id,
+                        &context.lease,
                         classify_stream_failure(&message, None),
                     )
                     .await;
@@ -2499,20 +2696,37 @@ pub fn response(
         // its normal EOF cleanup. Release the connection before accounting.
         drop(source.take());
         drop(upstream_permit.take());
+        if !graceful_cancel && downstream_cancel.is_cancelled() {
+            // Keep the legacy no-CRS disconnect behavior after any pending
+            // credential refresh has completed. Do not estimate usage here.
+            return;
+        }
+        // Mid-read disconnects and local framing failures skip the normal
+        // transport terminal callback. Do not hold a permit through logging.
+        if pending_terminal.is_none() {
+            context.lease.finish(if failed.as_deref() == Some(CLIENT_CANCELLED_ERROR) {
+                crosslane_pool::LeaseOutcome::Cancelled
+            } else {
+                crosslane_pool::LeaseOutcome::Local
+            });
+        }
         let trailing = stop_filter.finish();
         if failed.is_none() && !trailing.is_empty() {
+            let visible = KiroEvent::AssistantResponse { content: trailing };
             let output = stream_event(
                 &protocol,
                 &mut claude,
-                &KiroEvent::AssistantResponse { content: trailing },
+                &visible,
                 created,
                 &context.model,
                 context.thinking_output_format,
                 &context.openai_tools,
             );
+            progress.stage(&visible, &output, false);
             for data in prepend_pending_initial(&mut pending_initial, output) {
                 yield Ok::<Bytes, Infallible>(Bytes::from(data));
             }
+            progress.sent(&context.lease, !downstream_cancel.is_cancelled());
         }
         accumulated_text.push_str(&decoded.text);
         decoded.text = accumulated_text;
@@ -2559,36 +2773,46 @@ pub fn response(
                 yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, message, None)));
             }
         }
-        if failed.is_none() {
-            // Custom tools are buffered individually so their JSON wrapper
-            // can be removed. Flush them even when ordinary function calls
-            // stream immediately, using the same predicate as ingestion.
-            if buffer_tool_calls
-                || context.openai_tools.values().any(|identity| identity.kind == "custom")
-            {
-                for tool in decoded.tools.values() {
-                    let event = KiroEvent::ToolUse {
-                        id: tool.id.clone(),
-                        name: tool.name.clone(),
-                        input_delta: tool.input.clone(),
-                        stop: true,
-                    };
-                    if !should_buffer_tool_event(&event, buffer_tool_calls, &context.openai_tools) {
-                        continue;
-                    }
-                    for data in stream_event(
-                        &protocol,
-                        &mut claude,
-                        &event,
-                        created,
-                        &context.model,
-                        context.thinking_output_format,
-                        &context.openai_tools,
-                    ) {
-                        yield Ok::<Bytes, Infallible>(Bytes::from(data));
-                    }
+        // Custom tools are buffered individually so their JSON wrapper
+        // can be removed. Use the same predicate as ingestion.
+        if failed.is_none() && (buffer_tool_calls
+            || context.openai_tools.values().any(|identity| identity.kind == "custom"))
+        {
+            for tool in decoded.tools.values() {
+                let event = KiroEvent::ToolUse {
+                    id: tool.id.clone(),
+                    name: tool.name.clone(),
+                    input_delta: tool.input.clone(),
+                    stop: true,
+                };
+                if !should_buffer_tool_event(&event, buffer_tool_calls, &context.openai_tools) {
+                    continue;
                 }
+                let new_tool = !claude.tool_indices.contains_key(&tool.id);
+                let output = stream_event(
+                    &protocol,
+                    &mut claude,
+                    &event,
+                    created,
+                    &context.model,
+                    context.thinking_output_format,
+                    &context.openai_tools,
+                );
+                progress.stage(&event, &output, new_tool);
+                for data in output {
+                    yield Ok::<Bytes, Infallible>(Bytes::from(data));
+                }
+                progress.sent(&context.lease, !downstream_cancel.is_cancelled());
             }
+        }
+        if let Some(feedback) = pending_terminal {
+            if downstream_cancel.is_cancelled() {
+                context.lease.finish(crosslane_pool::LeaseOutcome::Cancelled);
+            } else {
+                feedback.finish(&context.lease, failed.is_none() && progress.answered);
+            }
+        }
+        if failed.is_none() {
             #[cfg(feature = "crs")]
             if matches!(protocol, StreamProtocol::Claude)
                 && decoded.tools.is_empty()
@@ -2634,24 +2858,24 @@ pub fn response(
             failed,
             stream_failure,
             &payload,
+            reported,
         )
         .await;
-    };
+    });
     // A bounded bridge supplies backpressure and ensures a client that stops
     // reading cannot hold an account lease forever.
     let (sender, receiver) = tokio::sync::mpsc::channel(16);
     #[cfg(feature = "crs")]
     let stats_attempt = crate::stats::RequestStatsAttempt::current();
     let bridge = async move {
-        futures::pin_mut!(stream);
-        #[cfg(feature = "crs")]
         let mut forwarding = true;
         loop {
-            #[cfg(feature = "crs")]
             let item = if forwarding {
                 tokio::select! {
                     biased;
                     _ = sender.closed() => {
+                        // A legacy stream also owns a shared connection. Stop
+                        // idle reads promptly while letting refreshes settle.
                         bridge_cancel.cancel();
                         forwarding = false;
                         continue;
@@ -2663,12 +2887,9 @@ pub fn response(
                 // of dropping the observed usage along with the client body.
                 stream.next().await
             };
-            #[cfg(not(feature = "crs"))]
-            let item = stream.next().await;
             let Some(item) = item else {
                 break;
             };
-            #[cfg(feature = "crs")]
             if !forwarding {
                 continue;
             }
@@ -2682,13 +2903,11 @@ pub fn response(
                         user_agent = %bridge_user_agent,
                         "client disconnected before stream completed"
                     );
-                    #[cfg(feature = "crs")]
-                    {
+                    if graceful_cancel {
                         bridge_cancel.cancel();
                         forwarding = false;
                         continue;
                     }
-                    #[cfg(not(feature = "crs"))]
                     break;
                 }
                 Err(_) => {
@@ -2698,13 +2917,11 @@ pub fn response(
                         user_agent = %bridge_user_agent,
                         "client stream write timed out"
                     );
-                    #[cfg(feature = "crs")]
-                    {
+                    if graceful_cancel {
                         bridge_cancel.cancel();
                         forwarding = false;
                         continue;
                     }
-                    #[cfg(not(feature = "crs"))]
                     break;
                 }
             }
@@ -2712,7 +2929,7 @@ pub fn response(
     };
     #[cfg(feature = "crs")]
     let bridge = crate::stats::RequestStatsAttempt::scope(stats_attempt, bridge);
-    tokio::spawn(bridge);
+    tokio::spawn(request_budget.scope(bridge));
     let receiver = futures::stream::unfold(receiver, |mut receiver| async move {
         receiver.recv().await.map(|item| (item, receiver))
     });
@@ -2731,8 +2948,8 @@ pub fn response(
 #[cfg(test)]
 mod tests {
     use super::{
-        guard_tool_result_output, retry_mapped_model, GuardedFrame, GuardedOutput,
-        GUARDED_OUTPUT_LIMIT_ERROR,
+        guard_tool_result_output, retry_mapped_model, GuardedFrame, GuardedOutput, KiroEvent,
+        StreamProgress, GUARDED_OUTPUT_LIMIT_ERROR,
     };
     use super::{json, sse, Value};
     use crosslane_core::config::{Config, ModelMappingRule};
@@ -2741,6 +2958,53 @@ mod tests {
         sse(
             &json!({"type":"content_block_delta","index":index,"delta":{"type":"thinking_delta","thinking":text}}),
         )
+    }
+
+    #[test]
+    fn progress_waits_for_guard_release_and_ignores_empty_or_unrendered_events() {
+        let mut progress = StreamProgress::default();
+        let frames = [thinking(0, "visible")];
+        for event in [
+            KiroEvent::AssistantResponse {
+                content: " ".into(),
+            },
+            KiroEvent::Reasoning {
+                content: String::new(),
+                signature: Some("signature".into()),
+                redacted_content: None,
+            },
+            KiroEvent::ToolUse {
+                id: "call".into(),
+                name: "already sent".into(),
+                input_delta: String::new(),
+                stop: true,
+            },
+            KiroEvent::Usage { usage: json!({}) },
+        ] {
+            progress.stage(&event, &frames, false);
+            assert!(!progress.release(true));
+        }
+        let summary = KiroEvent::TaggedSummary {
+            content: "visible".into(),
+        };
+        progress.stage(&summary, &[], false);
+        assert!(!progress.release(true));
+        progress.stage(&summary, &frames, false);
+        assert!(!progress.release(false));
+        assert!(progress.release(true));
+        assert!(!progress.answered);
+        assert!(!progress.release(true));
+        progress.stage(
+            &KiroEvent::AssistantResponse {
+                content: "answer".into(),
+            },
+            &frames,
+            false,
+        );
+        assert!(!progress.release(false));
+        assert!(!progress.answered);
+        assert!(progress.release(true));
+        assert!(progress.answered);
     }
 
     fn thinking_text(frame: &str) -> String {

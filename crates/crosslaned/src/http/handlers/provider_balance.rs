@@ -13,7 +13,9 @@ use axum::response::Response;
 use crosslane_core::config::{Config, ProxyServiceConfig, ServiceAccountTags};
 use crosslane_core::provider::{ProviderId, ProviderProtocol};
 use crosslane_pool::{account_credit_state, AccountCreditState, AccountHealth};
-use crosslane_translate::model::{model_glob_matches, resolve_model_alias};
+use crosslane_translate::model::{
+    mapping_matches, model_glob_matches, resolve_model_alias, ModelMappingContext,
+};
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use serde_json::Value;
 
@@ -78,6 +80,23 @@ fn has_mapping(
     model: &str,
 ) -> bool {
     config.model_mapping.iter().any(|rule| {
+        if rule.target_account_group.is_some() {
+            return config
+                .pool
+                .untagged
+                .as_ref()
+                .is_some_and(|cfg| cfg.executing())
+                && mapping_matches(
+                    rule,
+                    model,
+                    ModelMappingContext {
+                        provider_id: "kiro",
+                        service_id: Some(&service.id),
+                        api_key_id: key.map(|key| key.id.as_str()),
+                        remaining_percent: None,
+                    },
+                );
+        }
         rule.enabled
             && rule.source_models.iter().any(|pattern| {
                 model_glob_matches(pattern, model)
@@ -105,6 +124,7 @@ fn has_mapping(
 pub(super) async fn plan(
     service: &ServiceHttpState,
     key: Option<&AuthenticatedApiKey>,
+    headers: &axum::http::HeaderMap,
     body: &Bytes,
     protocol: ProviderProtocol,
     format: ErrorFormat,
@@ -119,9 +139,36 @@ pub(super) async fn plan(
     let body = &normalized_body;
     let config = service.app.config.current();
     let pool = service.current_service();
+    let original_only = super::kiro_route::requires_original(headers)
+        && config
+            .pool
+            .untagged
+            .as_ref()
+            .is_some_and(|policy| policy.executing());
     let pinned = |pool: &ProxyServiceConfig| {
-        select_provider_route(&config, pool, key, body, format).map(RoutePlan::pinned)
+        select_provider_route(&config, pool, key, body, format, original_only)
+            .map(RoutePlan::pinned)
     };
+    // Sequential n=1 children must not re-enter automatic provider balancing
+    // after their parent has selected Kiro and disabled transfers.
+    if config
+        .pool
+        .untagged
+        .as_ref()
+        .is_some_and(|cfg| cfg.executing())
+        && !crosslane_pool::RequestBudget::default().can_transfer()
+    {
+        let route = select_provider_route(&config, &pool, key, body, format, original_only)?;
+        if route.provider_kind != "kiro" {
+            // A change to the default provider, or the removal/replacement of
+            // a mapping, cannot move one child outside its Kiro batch.
+            return Err(super::upstream_error(
+                super::ExecuteError::Pool(crosslane_pool::PoolError::RouteChanged),
+                format,
+            ));
+        }
+        return Ok(RoutePlan::pinned(route));
+    }
     let value = serde_json::from_slice::<Value>(body).ok();
     let Some(model) = value
         .as_ref()
@@ -224,7 +271,35 @@ pub(super) async fn plan(
         frozen.account_tag = Some(ServiceAccountTags::Many(Vec::new()));
         frozen.account_ids.clear();
         let mut kiro_ids = HashSet::new();
-        let snapshot = if provider.kind == "kiro" {
+        let snapshot = if provider.kind == "kiro"
+            && config
+                .pool
+                .untagged
+                .as_ref()
+                .is_some_and(|cfg| cfg.executing())
+        {
+            // Reflect effective on-shift capacity, including native non-Claude
+            // and explicitly tagged accounts, without reserving a position.
+            let account_pool = service.app.pool();
+            kiro_ids = account_pool
+                .matching_account_ids(|account| pool.includes_account(account))
+                .await;
+            frozen
+                .account_ids
+                .extend(kiro_ids.iter().map(|id| format!("kiro/{id}")));
+            let route = crosslane_pool::RouteRequest {
+                source: model.to_owned(),
+                exact_model: true,
+                service: pool.id.clone(),
+                key: key.map(|key| key.id.clone()).unwrap_or_default(),
+                ..Default::default()
+            };
+            route.bind_policy(&config);
+            let preview = account_pool.preview_route(model, &kiro_ids, &route).await;
+            preview
+                .visible
+                .then_some((preview.model, preview.capacity, preview.active))
+        } else if provider.kind == "kiro" {
             let account_pool = service.app.pool();
             let mut available = Vec::new();
             let mut matching = Vec::new();
@@ -292,6 +367,7 @@ pub(super) async fn plan(
             upstream_model: wire,
             mapping_rule: None,
             lock_kiro_mapping: provider.kind == "kiro",
+            kiro_mapping_source: None,
             enable_model_fallback: false,
             web_search_operation: false,
             failover_timeout_ms: provider.routing.failover_timeout_ms,
@@ -337,6 +413,9 @@ pub(super) fn failover_status(status: StatusCode) -> bool {
 }
 
 fn retryable(error: &ApiError) -> bool {
+    if matches!(error.error_code, "route_changed" | "route_unavailable") {
+        return false;
+    }
     if matches!(
         error.error_stage,
         "authentication"
@@ -379,6 +458,7 @@ where
     if !plan.automatic {
         return dispatch(plan.routes.remove(0).0).await;
     }
+    let budget = crosslane_pool::RequestBudget::default();
     let mut last_error = None;
     while !plan.routes.is_empty() {
         let loads = plan
@@ -492,7 +572,7 @@ where
                     context,
                 ));
             }
-            Err(error) if retryable(&error) => {
+            Err(error) if !budget.committed() && retryable(&error) => {
                 #[cfg(feature = "crs")]
                 if let Some(accounting) = &accounting {
                     accounting.0.reject();
@@ -617,6 +697,7 @@ mod tests {
                 None,
                 &Bytes::from_static(br#"{"model":"claude-sonnet-4-6"}"#),
                 ErrorFormat::Claude,
+                false,
             )
             .unwrap_or_else(|_| panic!("test route"));
             route.automatic = true;
@@ -842,6 +923,7 @@ mod tests {
                 None,
                 &Bytes::from_static(br#"{"model":"claude-sonnet-4-6"}"#),
                 ErrorFormat::OpenAi,
+                false,
             )
             .unwrap_or_else(|_| panic!("test route"));
             route.automatic = true;

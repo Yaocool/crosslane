@@ -1714,10 +1714,53 @@ pub struct ModelCache {
 
 #[derive(Default)]
 struct ModelCacheState {
-    models: Vec<ModelInfo>,
+    catalog: Arc<ModelCatalog>,
     // None is undiscovered. A successful empty catalog also has a timestamp.
     updated_at_ms: Option<u64>,
     refreshing: bool,
+    next_scan: u64,
+    superseded_through: u64,
+    // Only partial writes newer than the last full scan need individual fences.
+    partial: HashMap<String, u64>,
+}
+
+/// A timer or admin scan finishing cannot release another caller's list slot.
+pub(crate) struct ScopedRefresh(Arc<ModelCache>);
+
+impl Drop for ScopedRefresh {
+    fn drop(&mut self) {
+        lock(&self.0.state).refreshing = false;
+    }
+}
+
+/// Refresh the lookup tables and model metadata together. Readers retain
+/// one version while resolving aliases, without holding the refresh lock.
+#[derive(Default)]
+struct ModelCatalog {
+    models: Vec<ModelInfo>,
+    ids: Vec<String>,
+    exact: HashMap<String, usize>,
+}
+
+impl ModelCatalog {
+    fn new(models: Vec<ModelInfo>) -> Self {
+        let mut exact = HashMap::with_capacity(models.len());
+        let mut ids = Vec::with_capacity(models.len());
+        for (index, model) in models.iter().enumerate() {
+            // Match the first eq_ignore_ascii_case hit, including duplicate IDs.
+            exact
+                .entry(model.model_id.to_ascii_lowercase())
+                .or_insert(index);
+            ids.push(model.model_id.clone());
+        }
+        Self { models, ids, exact }
+    }
+
+    fn exact(&self, id: &str) -> Option<&ModelInfo> {
+        self.exact
+            .get(&id.to_ascii_lowercase())
+            .map(|&i| &self.models[i])
+    }
 }
 
 impl ModelCache {
@@ -1726,44 +1769,112 @@ impl ModelCache {
         let fresh = state
             .updated_at_ms
             .is_some_and(|at| now_ms().saturating_sub(at) <= ttl_ms);
-        (state.models.clone(), fresh)
+        let catalog = Arc::clone(&state.catalog);
+        drop(state);
+        (catalog.models.clone(), fresh)
     }
 
-    pub fn begin_refresh(&self) -> bool {
+    pub(crate) fn resolve(&self, model: &str) -> Option<ModelInfo> {
+        let catalog = Arc::clone(&lock(&self.state).catalog);
+        catalog
+            .exact(model.trim())
+            .or_else(|| {
+                let resolved =
+                    crosslane_translate::model::resolve_dynamic_model(model, &catalog.ids)?;
+                catalog.exact(&resolved)
+            })
+            .cloned()
+    }
+
+    /// Use only the exact approved pair, never a neighboring family version.
+    pub(crate) fn rate_multipliers(&self, source: &str, target: &str) -> [Option<f64>; 2] {
+        let catalog = Arc::clone(&lock(&self.state).catalog);
+        [source, target].map(|id| catalog.exact(id).and_then(|m| m.rate_multiplier))
+    }
+
+    pub(crate) fn begin_refresh(self: &Arc<Self>) -> Option<ScopedRefresh> {
         let mut state = lock(&self.state);
         if state.refreshing {
-            false
+            None
         } else {
             state.refreshing = true;
-            true
+            Some(ScopedRefresh(Arc::clone(self)))
         }
     }
 
+    pub(crate) fn start_scan(&self) -> u64 {
+        let mut state = lock(&self.state);
+        state.next_scan += 1;
+        state.next_scan
+    }
+
+    /// A completed per-account result may still be buffered behind another
+    /// member's network request. Retiring its owner invalidates that sweep.
+    pub(crate) fn invalidate_scans(&self) {
+        let mut state = lock(&self.state);
+        state.superseded_through = state.next_scan;
+        state.partial.clear();
+        state.updated_at_ms = None;
+    }
+
+    #[cfg(test)]
     pub fn finish_refresh(&self, models: Vec<ModelInfo>) {
-        let mut state = lock(&self.state);
-        state.models = models;
-        state.updated_at_ms = Some(now_ms());
-        state.refreshing = false;
+        self.publish(self.start_scan(), models, false);
     }
 
-    pub fn abort_refresh(&self) {
-        lock(&self.state).refreshing = false;
-    }
-
-    pub fn merge_refresh(&self, models: Vec<ModelInfo>) {
+    /// A slow scan can still contribute unrelated models, but cannot undo
+    /// newer metadata (including prices) or resurrect a removed full catalog.
+    pub(crate) fn publish(&self, scan: u64, mut models: Vec<ModelInfo>, merge: bool) {
         let mut state = lock(&self.state);
-        if !models.is_empty() {
-            let mut merged = std::mem::take(&mut state.models)
-                .into_iter()
-                .map(|model| (model.model_id.clone(), model))
-                .collect::<BTreeMap<_, _>>();
-            for model in models {
-                merged.insert(model.model_id.clone(), model);
-            }
-            state.models = merged.into_values().collect();
-            state.updated_at_ms = Some(now_ms());
+        if scan <= state.superseded_through {
+            return;
         }
-        state.refreshing = false;
+        if merge {
+            models.retain(|model| {
+                let stamp = state
+                    .partial
+                    .entry(model.model_id.to_ascii_lowercase())
+                    .or_default();
+                if *stamp > scan {
+                    return false;
+                }
+                *stamp = scan;
+                true
+            });
+            if models.is_empty() {
+                return;
+            }
+            // Preserve the first upstream hit for untouched case variants.
+            // Only replace IDs contributed by this scan.
+            let mut previous = Arc::try_unwrap(std::mem::take(&mut state.catalog))
+                .map_or_else(|shared| shared.models.clone(), |owned| owned.models);
+            previous.retain(|model| {
+                state.partial.get(&model.model_id.to_ascii_lowercase()) != Some(&scan)
+            });
+            previous.append(&mut models);
+            models = previous;
+        } else {
+            state.superseded_through = scan;
+            state.partial.retain(|_, stamp| *stamp > scan);
+            if !state.partial.is_empty() {
+                let newer = |model: &ModelInfo| {
+                    state
+                        .partial
+                        .contains_key(&model.model_id.to_ascii_lowercase())
+                };
+                models.retain(|model| !newer(model));
+                models.extend(
+                    state
+                        .catalog
+                        .models
+                        .iter()
+                        .filter(|model| newer(model))
+                        .cloned(),
+                );
+            }
+        }
+        state.catalog = Arc::new(ModelCatalog::new(models));
+        state.updated_at_ms = Some(now_ms());
     }
 }
 
@@ -1791,6 +1902,95 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_scoped_owner_releases_its_slot_and_late_scans_cannot_restore_deleted_models() {
+        let cache = Arc::new(ModelCache::default());
+        let guard = cache.begin_refresh().unwrap();
+        let old_full = cache.start_scan();
+        let old_partial = cache.start_scan();
+        let old = || {
+            serde_json::from_value::<ModelInfo>(serde_json::json!({"modelId":"obsolete"})).unwrap()
+        };
+        cache.finish_refresh(Vec::new());
+        cache.publish(old_partial, vec![old()], true);
+        cache.publish(old_full, vec![old()], false);
+        assert!(cache.get(u64::MAX).0.is_empty());
+        assert!(cache.begin_refresh().is_none());
+        drop(guard);
+        assert!(cache.begin_refresh().is_some());
+    }
+
+    #[test]
+    fn indexed_catalog_preserves_resolution_and_updates_exact_prices_atomically() {
+        let cache = ModelCache::default();
+        let info = |id: &str, rate: f64| ModelInfo {
+            model_id: id.into(),
+            model_name: id.into(),
+            description: String::new(),
+            rate_multiplier: Some(rate),
+            token_limits: None,
+            additional_model_request_fields_schema: Some(serde_json::json!({"id":id})),
+        };
+        let models = vec![
+            info("claude-sonnet-5", 1.),
+            info("CLAUDE-SONNET-5", 2.),
+            info("claude-sonnet-5.5", 3.),
+            info("gpt-5.6-sol", 4.),
+        ];
+        cache.finish_refresh(models.clone());
+        let ids = models
+            .iter()
+            .map(|item| item.model_id.clone())
+            .collect::<Vec<_>>();
+        for requested in [
+            "CLAUDE-SONNET-5",
+            "sonnet5",
+            "anthropic.claude-5-5-sonnet",
+            "claude-sonnet-6",
+            "unknown",
+        ] {
+            let old =
+                crosslane_translate::model::resolve_dynamic_model(requested, &ids).and_then(|id| {
+                    models
+                        .iter()
+                        .find(|item| item.model_id.eq_ignore_ascii_case(&id))
+                });
+            assert_eq!(
+                cache
+                    .resolve(requested)
+                    .map(|item| (item.model_id, item.rate_multiplier)),
+                old.map(|item| (item.model_id.clone(), item.rate_multiplier)),
+                "{requested}",
+            );
+        }
+        // A valid generation alias must never authorize a price by similarity.
+        assert_eq!(
+            cache.rate_multipliers("sonnet5", "GPT-5.6-SOL"),
+            [None, Some(4.)]
+        );
+        let previous = Arc::clone(&lock(&cache.state).catalog);
+        cache.publish(cache.start_scan(), vec![info("gpt-5.6-sol", 5.)], true);
+        assert_eq!(
+            cache.rate_multipliers("claude-sonnet-5", "gpt-5.6-sol"),
+            [Some(1.), Some(5.)]
+        );
+        assert_eq!(
+            cache.rate_multipliers("claude-sonnet-5.5", "gpt-5.6-sol"),
+            [Some(3.), Some(5.)]
+        );
+        assert_eq!(
+            previous.exact("gpt-5.6-sol").unwrap().rate_multiplier,
+            Some(4.)
+        );
+        cache.finish_refresh(Vec::new());
+        assert!(cache.resolve("sonnet5").is_none());
+        assert_eq!(
+            cache.rate_multipliers("claude-sonnet-5.5", "gpt-5.6-sol"),
+            [None, None]
+        );
+        assert!(cache.get(u64::MAX).1);
+    }
 
     pub(super) fn request(id: &str, timestamp: i64, status: u16) -> RequestLog {
         RequestLog {

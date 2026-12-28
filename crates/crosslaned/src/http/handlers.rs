@@ -14,9 +14,7 @@ use crosslane_core::provider::{ProviderId, ProviderModel, ProviderProtocol};
 use crosslane_kiro::{EventStreamDecoder, KiroError, KiroEvent, KiroResponse};
 use crosslane_pool::{AccountLease, PoolError};
 use crosslane_translate::error::{is_context_length_error, log_model};
-use crosslane_translate::model::{
-    map_model_for_provider, resolve_dynamic_model, ModelMappingContext, ModelRoute,
-};
+use crosslane_translate::model::resolve_dynamic_model;
 use crosslane_translate::{
     apply_context_management_edits, claude_loaded_tools, claude_pending_server_tool_uses,
     claude_to_kiro, compact_trigger_tokens, compaction_summary_payload, error_envelope,
@@ -328,6 +326,7 @@ struct CompactionRun {
 
 #[derive(Clone)]
 struct CompactionRequest<'a> {
+    route: crosslane_pool::RouteRequest,
     trace_id: &'a str,
     client_context: Option<&'a ClientContext>,
     key_id: Option<&'a str>,
@@ -351,8 +350,10 @@ pub use entrypoints::{claude_messages, openai_chat};
 
 mod chat;
 mod hosted_web;
+mod kiro_route;
 mod provider_balance;
 mod provider_gateway;
+pub(super) mod reported_usage;
 mod request;
 mod usage_envelope;
 
@@ -400,6 +401,7 @@ use compaction::{
 
 #[derive(Debug, Default)]
 struct RequestLogContext {
+    original: Option<Box<kiro_route::Original>>,
     provider_id: String,
     account_id: String,
     account_name: String,
@@ -409,7 +411,6 @@ struct RequestLogContext {
     model_path: Vec<String>,
     model_mapping_rule: Option<String>,
     attempts: Vec<UpstreamAttemptLog>,
-    #[cfg(feature = "crs")]
     confirmed_usage: Option<crosslane_kiro::UsageInfo>,
 }
 
@@ -565,18 +566,14 @@ pub async fn count_tokens(State(service): State<ServiceHttpState>, request: Requ
             &service.service,
             &body,
         );
-        let authenticated_key = authenticate(
-            &state,
-            &service.allowed_api_key_ids,
-            &headers,
-            ErrorFormat::Claude,
-        )
-        .map_err(|error| error.with_provider_id_if_empty(&provider_hint))?;
+        let authenticated_key = authenticate(&service, &headers, ErrorFormat::Claude)
+            .map_err(|error| error.with_provider_id_if_empty(&provider_hint))?;
         enforce_claude_user_agent(&service, &headers, authenticated_key.as_ref())
             .map_err(|error| error.with_provider_id_if_empty(&provider_hint))?;
         let plan = provider_balance::plan(
             &service,
             authenticated_key.as_ref(),
+            &headers,
             &body,
             ProviderProtocol::ClaudeMessages,
             ErrorFormat::Claude,
@@ -672,9 +669,7 @@ async fn count_tokens_route(
     let automatic = provider_route.automatic;
     let lock_kiro_mapping = provider_route.lock_kiro_mapping;
     let locked_original_model = provider_route.original_model.clone();
-    let locked_upstream_model = provider_route.upstream_model.clone();
-    let locked_mapping_name = provider_route.mapping_rule.clone();
-    let body = provider_route.body;
+    let body = provider_route.body.clone();
     tracing::debug!(
         trace_id = %trace_id,
         protocol = "claude_count_tokens",
@@ -741,6 +736,37 @@ async fn count_tokens_route(
     let compaction_normalization = normalize_compaction_boundary(&mut request);
     let boundary_applied = compaction_normalization.boundary_applied;
     crosslane_translate::validate_claude_count(&request).map_err(claude_validation_error)?;
+    let config = state.config.current();
+    let account_ids = match &provider_route.account_ids {
+        Some(ids) => Arc::clone(ids),
+        None => service.account_ids().await,
+    };
+    let current = service.current_service();
+    let scope = kiro_route::Scope {
+        state: &state,
+        config: &config,
+        service: &current,
+        key: authenticated_key.as_ref(),
+        accounts: &account_ids,
+        format: ErrorFormat::Claude,
+    };
+    let kiro_route::Plan {
+        mapping: route,
+        request: mut policy,
+    } = scope
+        .plan(
+            &provider_route,
+            &request.model,
+            ProviderProtocol::ClaudeMessages,
+            request.stream,
+            &headers,
+            &client_context,
+            boundary_applied || replay_applied.is_some(),
+        )
+        .await?;
+    scope
+        .admit(&_admission_guard, &route.mapped, &policy)
+        .await?;
     // Counting must include the real bytes of every attachment in the
     // pre-edit request. Generation can avoid fetching history that will
     // be cleared, but the count endpoint promises both original and
@@ -762,7 +788,6 @@ async fn count_tokens_route(
         server_compaction_replayed = replay_applied.is_some(),
         "client token-count request validated"
     );
-    let config = state.config.current();
     let claude_code = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
@@ -789,45 +814,66 @@ async fn count_tokens_route(
             ErrorFormat::Claude,
         ));
     }
-    let route = if lock_kiro_mapping {
-        ModelRoute {
-            original: locked_original_model,
-            mapped: locked_upstream_model,
-            rule: locked_mapping_name,
-            rule_index: None,
+    if client_compaction || original_client_compaction {
+        policy.class.clear();
+        policy.target = None;
+    }
+    let mut transferred = false;
+    let authorization_model = if config
+        .pool
+        .untagged
+        .as_ref()
+        .is_some_and(|policy| policy.executing())
+    {
+        let pool = state.pool();
+        let mut preview = pool
+            .preview_route(&route.mapped, &account_ids, &policy)
+            .await;
+        if preview.absent
+            && !policy.exact_model
+            && !automatic
+            && !lock_kiro_mapping
+            && !config.features.default_model_id.is_empty()
+        {
+            preview = pool
+                .preview_route(&config.features.default_model_id, &account_ids, &policy)
+                .await;
         }
+        if !preview.visible && !preview.transferred {
+            return Err(upstream_error(
+                ExecuteError::Pool(PoolError::Unavailable(preview.reason)),
+                ErrorFormat::Claude,
+            ));
+        }
+        if !_admission_guard.classify(
+            &config,
+            preview.group == Some(crosslane_core::config::AccountGroup::Claude),
+        ) {
+            return Err(ApiError::overloaded(ErrorFormat::Claude));
+        }
+        transferred = preview.transferred;
+        preview.model
     } else {
-        map_model_for_provider(
-            &request.model,
-            &config.model_mapping,
-            ModelMappingContext {
-                provider_id: "kiro",
-                service_id: Some(&service.service.id),
-                api_key_id: key_id.as_deref(),
-                remaining_percent: None,
+        let (cached_models, _) = state.models.get(config.models.cache_ttl_ms);
+        let authorization_models = if cached_models.is_empty() {
+            fallback_models(&config)
+        } else {
+            cached_models
+        };
+        let available_models = authorization_models
+            .iter()
+            .map(|model| model.model_id.clone())
+            .collect::<Vec<_>>();
+        resolve_kiro_authorization_model(
+            &route.mapped,
+            if automatic {
+                ""
+            } else {
+                &config.features.default_model_id
             },
-            "",
+            &available_models,
         )
     };
-    let (cached_models, _) = state.models.get(config.models.cache_ttl_ms);
-    let authorization_models = if cached_models.is_empty() {
-        fallback_models(&config)
-    } else {
-        cached_models
-    };
-    let available_models = authorization_models
-        .iter()
-        .map(|model| model.model_id.clone())
-        .collect::<Vec<_>>();
-    let authorization_model = resolve_kiro_authorization_model(
-        &route.mapped,
-        if automatic {
-            ""
-        } else {
-            &config.features.default_model_id
-        },
-        &available_models,
-    );
     provider_gateway::ensure_model_enabled(&config, &route.mapped, ErrorFormat::Claude)?;
     provider_gateway::ensure_model_enabled(&config, &authorization_model, ErrorFormat::Claude)?;
     provider_gateway::authorize_model(
@@ -899,14 +945,22 @@ async fn count_tokens_route(
         path: path.clone(),
         user_agent: user_agent.clone(),
         provider_id: "kiro".into(),
-        model: route.mapped.clone(),
-        original_model: request.model.clone(),
+        model: if transferred {
+            authorization_model.clone()
+        } else {
+            route.mapped.clone()
+        },
+        original_model: locked_original_model.clone(),
         kiro_model: authorization_model.clone(),
         account_id: String::new(),
         account_name: String::new(),
         endpoint: "local-tokenizer".into(),
-        model_path: vec![request.model.clone(), authorization_model],
-        model_mapping_rule: route.rule.clone(),
+        model_path: vec![locked_original_model, authorization_model],
+        model_mapping_rule: if transferred {
+            policy.failover.clone()
+        } else {
+            route.rule.clone()
+        },
         attempts: Vec::new(),
         duration_ms: started.elapsed().as_millis() as u64,
         status: 200,
@@ -950,7 +1004,7 @@ pub async fn models(State(service): State<ServiceHttpState>, request: Request) -
     let protocol = model_list_protocol(&headers);
     let format = protocol.error_format();
     let result = async {
-        let authenticated = authenticate(&state, &service.allowed_api_key_ids, &headers, format)?;
+        let authenticated = authenticate(&service, &headers, format)?;
         // Model discovery shares one URL across protocols, so User-Agent is
         // content negotiation here rather than an admission requirement.
         let query = match protocol {
@@ -972,6 +1026,14 @@ pub async fn models(State(service): State<ServiceHttpState>, request: Request) -
             .matching_account_ids(|account| current_service.includes_account(account))
             .await;
         let config = state.config.current();
+        let scope = kiro_route::Scope {
+            state: &state,
+            config: &config,
+            service: &current_service,
+            key: authenticated.as_ref(),
+            accounts: &account_ids,
+            format,
+        };
         let effective_providers = config.effective_providers();
         let service_allowed = config.allowed_providers_for_service(&current_service);
         let key_allowed = authenticated
@@ -1009,7 +1071,9 @@ pub async fn models(State(service): State<ServiceHttpState>, request: Request) -
                     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string(), format)
                 })?;
                 if provider.kind == "kiro" {
-                    let scoped = kiro_models_for_service(&state, &account_ids).await;
+                    let scoped = scope
+                        .discovery(kiro_models_for_service(&state, &account_ids).await)
+                        .await;
                     models.extend(crate::providers::kiro_provider_models(&id, scoped));
                 } else if let Some(runtime) = state.providers.copilot(&id).await {
                     match runtime.models_for_service(&current_service, false).await {
@@ -1069,7 +1133,9 @@ pub async fn models(State(service): State<ServiceHttpState>, request: Request) -
             }
             return provider_model_list(models, allowed.len() > 1, protocol, query.as_ref());
         }
-        let models = kiro_models_for_service(&state, &account_ids).await;
+        let models = scope
+            .discovery(kiro_models_for_service(&state, &account_ids).await)
+            .await;
         let mut models = filter_kiro_models_for_key(models, authenticated.as_ref());
         models.retain(|model| !state.config.current().is_model_disabled(&model.model_id));
         model_list(models, protocol, query.as_ref())
@@ -1107,10 +1173,14 @@ async fn kiro_models_for_service(
     let (cached, fresh) = state.models.get(config.models.cache_ttl_ms);
     let (has_enabled_accounts, scoped_catalog_ready) =
         service_catalog_status(state, account_ids, &cached).await;
-    if has_enabled_accounts && (!fresh || !scoped_catalog_ready) && state.models.begin_refresh() {
+    let refresh = (has_enabled_accounts && (!fresh || !scoped_catalog_ready))
+        .then(|| state.models.begin_refresh())
+        .flatten();
+    if let Some(guard) = refresh {
         let refresh_state = Arc::clone(state);
         let refresh_account_ids = account_ids.clone();
         tokio::spawn(async move {
+            let _guard = guard;
             if let Err(error) =
                 crate::tasks::refresh_models_scoped(&refresh_state, &refresh_account_ids).await
             {
@@ -1659,12 +1729,7 @@ pub async fn event_logging(State(service): State<ServiceHttpState>, request: Req
     let headers = request.headers();
     let user_agent = logged_user_agent(headers);
     let started = Instant::now();
-    match authenticate(
-        &service.app,
-        &service.allowed_api_key_ids,
-        headers,
-        ErrorFormat::OpenAi,
-    ) {
+    match authenticate(&service, headers, ErrorFormat::OpenAi) {
         Ok(_) => Json(json!({"status":"ok"})).into_response(),
         Err(error) => {
             let default_provider = service
@@ -1810,11 +1875,13 @@ fn claude_web_tool_names(request: &ClaudeRequest) -> std::collections::HashMap<S
 }
 
 fn authenticate(
-    state: &Arc<AppState>,
-    allowed_api_key_ids: &HashSet<String>,
+    service: &ServiceHttpState,
     headers: &HeaderMap,
     format: ErrorFormat,
 ) -> Result<Option<AuthenticatedApiKey>, ApiError> {
+    let state = &service.app;
+    let config = state.config.current();
+    let allowed_api_key_ids = &service.allowed_api_key_ids;
     let presented = headers
         .get("x-api-key")
         .or_else(|| headers.get("anthropic-api-key"))
@@ -1825,21 +1892,55 @@ fn authenticate(
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.strip_prefix("Bearer "))
         });
-    let key_id = state.meter.authenticate(presented).map_err(|_| {
+    let unauthorized = || {
         let mut error = ApiError::new(StatusCode::UNAUTHORIZED, "invalid API key", format);
         error.authenticate = true;
         error.suppress_model_stats = true;
         error
-    })?;
+    };
+    let key_id = state
+        .meter
+        .authenticate(presented)
+        .map_err(|_| unauthorized())?;
     if !allowed_api_key_ids.is_empty()
         && key_id
             .as_ref()
             .is_none_or(|key| !allowed_api_key_ids.contains(&key.id))
     {
-        let mut error = ApiError::new(StatusCode::UNAUTHORIZED, "invalid API key", format);
-        error.authenticate = true;
-        error.suppress_model_stats = true;
-        return Err(error);
+        return Err(unauthorized());
+    }
+    if config
+        .pool
+        .untagged
+        .as_ref()
+        .is_some_and(|policy| policy.executing())
+    {
+        // Config publication and meter-index replacement are separate. Never
+        // attach the new policy to a credential accepted by an older index.
+        if let Some(key) = &key_id {
+            let valid = config.api_key.iter().any(|entry| {
+                entry.id.as_deref() == Some(key.id.as_str())
+                    && entry.enabled
+                    && entry.allowed_models == key.allowed_models
+                    && entry.allowed_providers == key.allowed_providers
+                    && entry.skip_user_agent_check == key.skip_user_agent_check
+                    && presented
+                        .is_some_and(|token| crate::meter::constant_time_eq(&entry.key, token))
+            });
+            if !valid {
+                return Err(unauthorized());
+            }
+        }
+        // Capture the ACL at authentication, before attachment hydration or
+        // any further await can race service edits and same-ID key rotation.
+        crosslane_pool::RouteRequest {
+            service: service.service.id.clone(),
+            key: key_id
+                .as_ref()
+                .map_or_else(String::new, |key| key.id.clone()),
+            ..Default::default()
+        }
+        .bind_policy(&config);
     }
     Ok(key_id)
 }

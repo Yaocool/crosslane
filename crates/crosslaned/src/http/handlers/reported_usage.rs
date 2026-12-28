@@ -1,34 +1,70 @@
-//! Completed non-streaming rounds keep their reported usage on a later error.
-//! No prompt/output estimates or partially collected event streams enter this ledger.
+//! Confirmed usage from Kiro. Never mix estimates with billing on a
+//! failed, refused or cancelled request. A repeated frame is cumulative
+//! within one round, independent generations add their actual amounts.
 
 use crosslane_kiro::{KiroEvent, UsageInfo};
 
 use super::super::response::DecodedResponse;
 
+// Cancellation tests need to stop the buffered request after metering and
+// before EOF. Neither user-visible output nor a sleep proves that boundary.
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::http) static OBSERVED_USAGE: std::sync::Arc<tokio::sync::Notify>;
+}
+
 #[derive(Default)]
-pub(in crate::http) struct ConfirmedNonstreamUsage {
+pub(in crate::http) struct ReportedUsage {
     usage: UsageInfo,
+    current: Option<Box<DecodedResponse>>,
     endpoint: String,
 }
 
-impl ConfirmedNonstreamUsage {
-    pub(in crate::http) fn observe_completed_round(
-        &mut self,
-        events: &[KiroEvent],
-        endpoint: &str,
-    ) {
-        self.endpoint = endpoint.to_owned();
-        let mut reported = DecodedResponse::default();
-        for event in events {
-            if matches!(
-                event,
-                KiroEvent::Usage { .. } | KiroEvent::MessageMetadata { .. }
-            ) {
-                // Reuse the normal cumulative-per-round parser; repeated
-                // metadata frames must not be charged as separate rounds.
-                let _ = reported.push(event.clone());
+fn reported(usage: &UsageInfo) -> bool {
+    usage.input_tokens > 0
+        || usage.output_tokens > 0
+        || usage.credits > 0.0
+        || usage.cache_read_tokens > 0
+        || usage.cache_write_tokens > 0
+        || usage.reasoning_tokens > 0
+}
+
+impl ReportedUsage {
+    pub(in crate::http) fn begin_round(&mut self, endpoint: &str) {
+        self.flush();
+        self.endpoint.clear();
+        self.endpoint.push_str(endpoint);
+    }
+
+    pub(in crate::http) fn observe(&mut self, event: &KiroEvent) {
+        if matches!(
+            event,
+            KiroEvent::Usage { .. } | KiroEvent::MessageMetadata { .. }
+        ) {
+            let _ = self
+                .current
+                .get_or_insert_with(Default::default)
+                .push(event.clone());
+            #[cfg(test)]
+            if self.has_usage() {
+                let _ = OBSERVED_USAGE.try_with(|observed| observed.notify_one());
             }
         }
+    }
+
+    pub(in crate::http) fn has_usage(&self) -> bool {
+        reported(&self.usage) || self.current.as_ref().is_some_and(|d| reported(&d.usage))
+    }
+
+    // Legacy Claude error settlement accounts for completed rounds only.
+    pub(super) fn discard_partial(&mut self) {
+        self.current = None;
+    }
+
+    fn flush(&mut self) {
+        let Some(reported) = self.current.take() else {
+            return;
+        };
         let usage = reported.usage;
         self.usage.input_tokens = self.usage.input_tokens.saturating_add(usage.input_tokens);
         self.usage.output_tokens = self.usage.output_tokens.saturating_add(usage.output_tokens);
@@ -53,14 +89,17 @@ impl ConfirmedNonstreamUsage {
         &self.endpoint
     }
 
-    pub(in crate::http) fn into_reported(self) -> Option<UsageInfo> {
-        (self.usage.input_tokens > 0
-            || self.usage.output_tokens > 0
-            || self.usage.credits > 0.0
-            || self.usage.cache_read_tokens > 0
-            || self.usage.cache_write_tokens > 0
-            || self.usage.reasoning_tokens > 0)
-            .then_some(self.usage)
+    pub(in crate::http) fn into_reported(mut self) -> Option<UsageInfo> {
+        self.flush();
+        reported(&self.usage).then_some(self.usage)
+    }
+
+    #[cfg(test)]
+    fn observe_completed_round(&mut self, events: &[KiroEvent], endpoint: &str) {
+        self.begin_round(endpoint);
+        for event in events {
+            self.observe(event);
+        }
     }
 }
 
@@ -75,7 +114,7 @@ mod tests {
             usage: json!({"inputTokens":10,"outputTokens":0,
             "creditsConsumed":0.125,"cacheReadInputTokens":3}),
         };
-        let mut ledger = ConfirmedNonstreamUsage::default();
+        let mut ledger = ReportedUsage::default();
         ledger.observe_completed_round(&[event.clone(), event], "AmazonQ");
         ledger.observe_completed_round(
             &[KiroEvent::MessageMetadata {
@@ -93,7 +132,7 @@ mod tests {
 
     #[test]
     fn context_percent_and_content_do_not_fabricate_reported_usage() {
-        let mut ledger = ConfirmedNonstreamUsage::default();
+        let mut ledger = ReportedUsage::default();
         ledger.observe_completed_round(
             &[
                 KiroEvent::Other {

@@ -8,7 +8,8 @@ use crosslane_core::config::{Config, ProxyServiceConfig};
 use crosslane_core::provider::{ProviderId, ProviderModel, ProviderProtocol};
 use crosslane_provider::{ProviderError, ProviderErrorKind, ProviderRequest, ProviderResponseBody};
 use crosslane_translate::model::{
-    map_model_for_provider, resolve_model_with_family_fallback, ModelMappingContext, ModelRoute,
+    first_mapping, map_model_for_provider, map_model_with_groups,
+    resolve_model_with_family_fallback, ModelMappingContext, ModelRoute,
 };
 use futures::StreamExt;
 use serde_json::Value;
@@ -28,6 +29,9 @@ pub(super) struct SelectedProviderRoute {
     /// A provider-aware rule already selected this Kiro model. The legacy
     /// executor must not draw or apply the rule a second time.
     pub lock_kiro_mapping: bool,
+    /// The Kiro side of a mixed rule has already drawn its local target.
+    /// Keep its unqualified source for authorization across policy reloads.
+    pub kiro_mapping_source: Option<String>,
     pub enable_model_fallback: bool,
     /// An actual search owns its Kiro continuation and must fail without fallback.
     pub web_search_operation: bool,
@@ -74,6 +78,7 @@ pub(super) fn select_provider_route(
     authenticated_key: Option<&AuthenticatedApiKey>,
     body: &Bytes,
     format: ErrorFormat,
+    original_only: bool,
 ) -> Result<SelectedProviderRoute, ApiError> {
     let default_provider = config.default_provider_for_service(service);
     let mut value: Value = serde_json::from_slice(body).map_err(|_| {
@@ -119,6 +124,27 @@ pub(super) fn select_provider_route(
         explicit.unwrap_or((default_provider, original_model.as_str()));
     ensure_model_enabled(config, unqualified_model, format)?;
     authorize_provider(config, service, authenticated_key, initial_provider, format)?;
+    // The second provider parser below is for configured mapping targets.
+    // A nested client prefix must never turn an unknown source into a model
+    // authorized for conditional failover or an explicit group mapping.
+    if initial_provider == "kiro"
+        && explicit.is_some()
+        && config
+            .pool
+            .untagged
+            .as_ref()
+            .is_some_and(|cfg| cfg.executing())
+        && unqualified_model
+            .split_once('/')
+            .is_some_and(|(prefix, _)| providers.iter().any(|candidate| candidate.id == prefix))
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Only one provider prefix is allowed for Kiro models",
+            format,
+        )
+        .with_provider_id(initial_provider));
+    }
     let provider = providers
         .iter()
         .find(|provider| provider.id == initial_provider)
@@ -164,18 +190,24 @@ pub(super) fn select_provider_route(
             })
     });
     // New provider adapters use the shared provider-aware engine here.
-    let route = if provider.kind == "kiro" && has_cross_provider_rule {
-        let candidate = map_model_for_provider(
-            unqualified_model,
-            &config.model_mapping,
-            ModelMappingContext {
-                provider_id: initial_provider,
-                service_id: Some(&service.id),
-                api_key_id: authenticated_key.map(|key| key.id.as_str()),
-                remaining_percent: None,
-            },
-            "",
-        );
+    let context = ModelMappingContext {
+        provider_id: initial_provider,
+        service_id: Some(&service.id),
+        api_key_id: authenticated_key.map(|key| key.id.as_str()),
+        remaining_percent: None,
+    };
+    let grouped = provider.kind == "kiro"
+        && has_cross_provider_rule
+        && config
+            .pool
+            .untagged
+            .as_ref()
+            .is_some_and(|cfg| cfg.executing())
+        && first_mapping(unqualified_model, &config.model_mapping, context, true)
+            .is_some_and(|index| config.model_mapping[index].target_account_group.is_some());
+    let mut route = if provider.kind == "kiro" && has_cross_provider_rule && !grouped {
+        let mut candidate =
+            map_model_with_groups(unqualified_model, &config.model_mapping, context, "", false);
         let crosses_provider = candidate.mapped.split_once('/').is_some_and(|(target, _)| {
             target != initial_provider && providers.iter().any(|provider| provider.id == target)
         });
@@ -193,6 +225,15 @@ pub(super) fn select_provider_route(
                 })
         });
         if crosses_provider || rule_can_cross_provider {
+            if let Some(index) = candidate.rule_index.filter(|_| original_only) {
+                let target = super::kiro_route::original_target(
+                    config,
+                    &config.model_mapping[index],
+                    unqualified_model,
+                    format,
+                )?;
+                candidate.mapped = target.strip_prefix("kiro/").unwrap_or(target).to_owned();
+            }
             candidate
         } else {
             ModelRoute {
@@ -213,15 +254,51 @@ pub(super) fn select_provider_route(
         map_model_for_provider(
             unqualified_model,
             &config.model_mapping,
-            ModelMappingContext {
-                provider_id: initial_provider,
-                service_id: Some(&service.id),
-                api_key_id: authenticated_key.map(|key| key.id.as_str()),
-                remaining_percent: None,
-            },
+            context,
             &provider.routing.default_model_id,
         )
     };
+    // The n=1 children of a Kiro chat batch re-enter this selector for
+    // authentication. A mixed-provider rule is consumed here, before the
+    // ordinary Kiro mapping code can freeze its draw.
+    if let Some(rule) = route.rule_index.map(|index| &config.model_mapping[index]) {
+        if rule.kind == "loadbalance"
+            && has_cross_provider_rule
+            && config
+                .pool
+                .untagged
+                .as_ref()
+                .is_some_and(|cfg| cfg.executing())
+        {
+            let root = crosslane_pool::RequestBudget::default();
+            let frozen = root.freeze_mapping(rule, &route.mapped);
+            let weights = rule
+                .weights
+                .as_ref()
+                .filter(|w| w.len() == rule.target_models.len());
+            let valid = frozen == route.mapped
+                || rule
+                    .target_models
+                    .iter()
+                    .enumerate()
+                    .any(|(index, target)| {
+                        let local = target
+                            .split_once('/')
+                            .filter(|(prefix, _)| *prefix == initial_provider)
+                            .map_or(target.as_str(), |(_, id)| id);
+                        local == frozen
+                            && (rule.target_models.len() == 1
+                                || weights.is_none_or(|w| w[index] > 0))
+                    });
+            if !valid || (original_only && frozen != route.mapped) {
+                return Err(super::upstream_error(
+                    super::ExecuteError::Pool(crosslane_pool::PoolError::RouteChanged),
+                    format,
+                ));
+            }
+            route.mapped = frozen;
+        }
+    }
     let mut selected_provider = initial_provider;
     let mut upstream_model = route.mapped.as_str();
     if let Some((target_provider, target_model)) = route.mapped.split_once('/') {
@@ -313,10 +390,12 @@ pub(super) fn select_provider_route(
                 .with_provider_id(selected_provider)
         })?,
         provider_kind: selected.kind.clone(),
-        original_model,
         upstream_model: upstream_model.to_owned(),
         mapping_rule: route.rule,
         lock_kiro_mapping,
+        kiro_mapping_source: (lock_kiro_mapping && selected_provider == initial_provider)
+            .then_some(route.original),
+        original_model,
         enable_model_fallback: selected.routing.enable_model_fallback,
         web_search_operation: false,
         failover_timeout_ms: selected.routing.failover_timeout_ms,
@@ -480,6 +559,9 @@ pub(super) async fn execute_provider(
     client_context: crosslane_core::client_context::ClientContext,
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
+    if !admission_guard.classify(&service.app.config.current(), false) {
+        return Err(ApiError::overloaded(format).with_provider_id(route.provider_id.as_str()));
+    }
     let omit_chat_usage = protocol == ProviderProtocol::OpenAiChat
         && super::super::chat_usage::requested_omission(&route.body);
     let api_key_id = authenticated_key.as_ref().map(|key| key.id.clone());
@@ -506,6 +588,16 @@ pub(super) async fn execute_provider(
             .with_provider_id(&error_provider)
         })?;
     if route.provider_kind == "copilot" && !route.automatic {
+        let config = service.app.config.current();
+        if config
+            .pool
+            .untagged
+            .as_ref()
+            .is_some_and(|cfg| cfg.executing())
+            && super::kiro_route::requires_original(&headers)
+        {
+            route.enable_model_fallback = false;
+        }
         let models = adapter.models(false).await.map_err(|error| {
             provider_api_error(
                 error,
@@ -1722,6 +1814,7 @@ mod tests {
             Some(&key),
             &Bytes::from_static(br#"{"model":"copilot/team-fast"}"#),
             ErrorFormat::OpenAi,
+            false,
         )
         .unwrap_or_else(|_| panic!("provider route should resolve"));
         assert_eq!(route.provider_id.as_str(), "copilot");
@@ -1743,6 +1836,7 @@ mod tests {
             Some(&key),
             &Bytes::from_static(br#"{"model":"copilot/gpt-test"}"#),
             ErrorFormat::OpenAi,
+            false,
         )
         .is_err());
     }
@@ -1763,6 +1857,7 @@ mod tests {
             Some(&key),
             &Bytes::from_static(br#"{"model":"team-sonnet"}"#),
             ErrorFormat::Claude,
+            false,
         )
         .unwrap_or_else(|_| panic!("Kiro authorization must wait for final model resolution"));
         assert_eq!(route.upstream_model, "team-sonnet");
@@ -1805,6 +1900,7 @@ mod tests {
             Some(&key),
             &Bytes::from_static(br#"{"model":"team-copilot"}"#),
             ErrorFormat::OpenAi,
+            false,
         ) {
             Ok(route) => route,
             Err(_) => panic!("explicitly allowed cross-provider route should resolve"),
@@ -1822,8 +1918,41 @@ mod tests {
             Some(&denied),
             &Bytes::from_static(br#"{"model":"team-copilot"}"#),
             ErrorFormat::OpenAi,
+            false,
         )
         .is_err());
+    }
+
+    #[test]
+    fn strict_mixed_mapping_cannot_draw_a_different_model_or_force_a_disabled_target() {
+        let mut config = config();
+        config.provider[0].routing.allow_cross_provider_fallback = true;
+        config
+            .model_mapping
+            .push(crosslane_core::config::ModelMappingRule {
+                name: "mixed".into(),
+                kind: "loadbalance".into(),
+                source_models: vec!["claude-sonnet-4-6".into()],
+                target_models: vec!["kiro/claude-sonnet-4.6".into(), "copilot/gpt-test".into()],
+                providers: vec!["kiro".into()],
+                weights: Some(vec![1, u32::MAX]),
+                ..Default::default()
+            });
+        let select = |config: &Config| {
+            select_provider_route(
+                config,
+                &service(),
+                None,
+                &Bytes::from_static(br#"{"model":"kiro/claude-sonnet-4-6"}"#),
+                ErrorFormat::OpenAi,
+                true,
+            )
+        };
+        let route = select(&config).unwrap_or_else(|_| panic!("configured equivalent model"));
+        assert_eq!(route.provider_id.as_str(), "kiro");
+        assert_eq!(route.upstream_model, "claude-sonnet-4.6");
+        config.model_mapping.last_mut().unwrap().weights = Some(vec![0, 1]);
+        assert!(select(&config).is_err());
     }
 
     #[test]
@@ -1854,8 +1983,9 @@ mod tests {
             &config,
             &service,
             Some(&key),
-            &Bytes::from_static(br#"{"model":"team-mixed"}"#),
+            &Bytes::from_static(br#"{"model":"kiro/team-mixed"}"#),
             ErrorFormat::OpenAi,
+            false,
         )
         .unwrap_or_else(|_| panic!("the local weighted target should resolve"));
 
@@ -1863,6 +1993,60 @@ mod tests {
         assert_eq!(route.upstream_model, "claude-sonnet-test");
         assert!(route.lock_kiro_mapping);
         assert_eq!(route.mapping_rule.as_deref(), Some("mixed"));
+        assert_eq!(route.kiro_mapping_source.as_deref(), Some("team-mixed"));
+    }
+
+    #[tokio::test]
+    async fn mixed_provider_draw_is_frozen_across_internal_children() {
+        use crosslane_core::config::{ModelMappingRule, UntaggedConfig, UntaggedMode};
+        let mut config = config();
+        config.pool.untagged = Some(UntaggedConfig {
+            mode: UntaggedMode::Enforce,
+            ..Default::default()
+        });
+        config.provider[0].routing.allow_cross_provider_fallback = true;
+        config.model_mapping.push(ModelMappingRule {
+            name: "mixed".into(),
+            kind: "loadbalance".into(),
+            source_models: vec!["team-mixed".into()],
+            target_models: vec!["kiro/claude-sonnet-test".into(), "copilot/gpt-test".into()],
+            providers: vec!["kiro".into()],
+            weights: Some(vec![1, 0]),
+            ..Default::default()
+        });
+        let service = service();
+        let draw = |config: &Config, n| {
+            let body = serde_json::json!({"model":"kiro/team-mixed","n":n});
+            select_provider_route(
+                config,
+                &service,
+                None,
+                &Bytes::from(body.to_string()),
+                ErrorFormat::OpenAi,
+                false,
+            )
+        };
+        let root = crosslane_pool::RequestBudget::new();
+        root.clone()
+            .scope(async {
+                let first = draw(&config, 2).unwrap_or_else(|_| panic!("initial Kiro target"));
+                assert_eq!(first.provider_kind, "kiro");
+                root.disable_transfer();
+                config.model_mapping[0].weights = Some(vec![1, 1]);
+                for _ in 0..8 {
+                    let child =
+                        draw(&config, 1).unwrap_or_else(|_| panic!("expected the same target"));
+                    assert_eq!(child.provider_kind, "kiro");
+                    assert_eq!(child.upstream_model, first.upstream_model);
+                }
+                config.model_mapping[0].weights = Some(vec![0, 1]);
+                assert!(
+                    matches!(draw(&config, 1), Err(error) if error.error_code == "route_changed")
+                );
+            })
+            .await;
+        let independent = draw(&config, 1).unwrap_or_else(|_| panic!("independent request"));
+        assert_eq!(independent.provider_kind, "copilot");
     }
 
     #[test]
@@ -1891,6 +2075,7 @@ mod tests {
             Some(&key),
             &Bytes::from_static(br#"{"model":"team-kiro"}"#),
             ErrorFormat::OpenAi,
+            false,
         )
         .unwrap_or_else(|_| panic!("cross-provider Kiro target should resolve"));
 
@@ -1898,6 +2083,7 @@ mod tests {
         assert_eq!(route.upstream_model, "claude-sonnet-test");
         assert!(route.lock_kiro_mapping);
         assert_eq!(route.mapping_rule.as_deref(), Some("copilot-to-kiro"));
+        assert!(route.kiro_mapping_source.is_none());
     }
 
     #[test]
@@ -1938,6 +2124,7 @@ mod tests {
             None,
             &Bytes::from_static(br#"{"model":"claude-sonnet-test"}"#),
             ErrorFormat::Claude,
+            false,
         )
         .unwrap_or_else(|_| panic!("legacy Kiro route"));
 

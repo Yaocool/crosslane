@@ -186,6 +186,7 @@ fn add_usage(total: &mut Value, value: &Value) {
 }
 
 struct CandidateRequest {
+    budget: crosslane_pool::RequestBudget,
     service: ServiceHttpState,
     path: String,
     headers: HeaderMap,
@@ -210,16 +211,18 @@ impl CandidateRequest {
                 .admission
                 .try_acquire()
                 .ok_or_else(|| ApiError::overloaded(ErrorFormat::OpenAi))?;
-            Box::pin(super::request::handle_openai(
-                self.service.clone(),
-                trace.clone(),
-                self.path.clone(),
-                self.headers.clone(),
-                self.body.clone(),
-                connection,
-                admission,
-            ))
-            .await
+            self.budget
+                .clone()
+                .scope(Box::pin(super::request::handle_openai(
+                    self.service.clone(),
+                    trace.clone(),
+                    self.path.clone(),
+                    self.headers.clone(),
+                    self.body.clone(),
+                    connection,
+                    admission,
+                )))
+                .await
         }
         .await;
         // Once the outer SSE response starts, errors no longer pass through
@@ -268,7 +271,12 @@ pub(super) fn multiple(
             .body_budget
             .reserve(body.len())
             .ok_or_else(|| ApiError::overloaded(ErrorFormat::OpenAi))?;
+        // The rewritten n=1 envelopes are children of one n>1 request.
+        // Do not let them independently transfer, even outside task locals.
+        let budget = crosslane_pool::RequestBudget::default();
+        budget.disable_transfer();
         let request = CandidateRequest {
+            budget,
             service,
             path,
             headers,

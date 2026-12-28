@@ -364,11 +364,12 @@ impl Drop for KiroEventDiagnostics<'_> {
     }
 }
 
-/// Same decoder/error contract as KiroClient::collect_events, with observations
+/// Same decoder/error contract as KiroClient::collect_events_until, with observations
 /// before errors abort collection. No response or request value is rewritten.
 pub(crate) async fn collect_events(
     response: reqwest::Response,
     diagnostics: &mut KiroEventDiagnostics<'_>,
+    mut observe: impl FnMut(&KiroEvent) -> bool,
 ) -> Result<Vec<KiroEvent>, KiroError> {
     let mut source = response.bytes_stream();
     let mut buffer = BytesMut::new();
@@ -382,16 +383,26 @@ pub(crate) async fn collect_events(
         buffer.extend_from_slice(&chunk);
         while let Some(event) = decoder.decode(&mut buffer).map_err(|error| {
             diagnostics.log_summary(None, "event_stream_decode_error");
-            transport_error(error)
+            KiroError::event_decode_error(error)
         })? {
+            let terminal = observe(&event);
             collect_event(event, diagnostics, &mut output)?;
+            if terminal {
+                diagnostics.log_summary(None, "terminal_metadata");
+                return Ok(output);
+            }
         }
     }
     while let Some(event) = decoder.decode_eof(&mut buffer).map_err(|error| {
         diagnostics.log_summary(None, "event_stream_eof_error");
-        transport_error(error)
+        KiroError::event_decode_error(error)
     })? {
+        let terminal = observe(&event);
         collect_event(event, diagnostics, &mut output)?;
+        if terminal {
+            diagnostics.log_summary(None, "terminal_metadata");
+            return Ok(output);
+        }
     }
     Ok(output)
 }
@@ -795,7 +806,10 @@ mod tests {
                 .await;
             let mut diagnostics = diagnostics();
             let observed =
-                collect_events(reqwest::get(&url).await.unwrap(), &mut diagnostics).await;
+                collect_events(reqwest::get(&url).await.unwrap(), &mut diagnostics, |_| {
+                    false
+                })
+                .await;
             match (original, observed) {
                 (Ok(original), Ok(observed)) => assert_eq!(observed, original),
                 (Err(original), Err(observed)) => {

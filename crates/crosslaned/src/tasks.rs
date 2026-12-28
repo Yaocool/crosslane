@@ -6,11 +6,13 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::state::AppState;
+
+mod catalog;
 
 const PROXY_SERVICE_RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -57,6 +59,8 @@ impl TaskRegistry {
             "stats_persist":{"interval_ms":config.tasks.stats_persist_interval_ms,"run":runs.get("stats_persist")},
             "daily_reset":{"interval_ms":86_400_000u64,"run":runs.get("daily_reset")},
             "model_cache_refresh":{"interval_ms":model_refresh_interval_ms(&config),"run":runs.get("model_cache_refresh")},
+            "pool_schedule":{"interval_ms":1_000u64,"run":runs.get("pool_schedule")},
+            "kiro_catalog":{"interval_ms":catalog::interval_ms(&config),"run":runs.get("kiro_catalog")},
             "proxy_service_reconcile":{"interval_ms":PROXY_SERVICE_RECONCILE_INTERVAL.as_millis() as u64,"run":runs.get("proxy_service_reconcile")},
             "health_recheck":{"interval_ms":config.pool.cooldown.quota_reset_ms,"run":runs.get("health_recheck")}
         })
@@ -79,6 +83,11 @@ impl TaskRegistry {
                 config.server.adaptive.check_interval_ms.max(1_000),
             ),
             ("model_cache_refresh", model_refresh_interval_ms(&config)),
+            ("pool_schedule", 1_000u64),
+            (
+                "kiro_catalog",
+                catalog::interval_ms(&config).unwrap_or(60_000),
+            ),
             (
                 "status_check",
                 config.tasks.status_check_interval_ms.max(10_000),
@@ -143,6 +152,8 @@ pub fn spawn(state: Arc<AppState>, shutdown: CancellationToken) {
     spawn_account_file_watcher(Arc::clone(&state), shutdown.clone());
     spawn_token_refresh(Arc::clone(&state), shutdown.clone());
     spawn_adaptive_admission(Arc::clone(&state), shutdown.clone());
+    catalog::spawn(Arc::clone(&state), shutdown.clone());
+    crate::alerts::scheduling::spawn(Arc::clone(&state), shutdown.clone());
     spawn_model_refresh(Arc::clone(&state), shutdown.clone());
     spawn_status_check(Arc::clone(&state), shutdown.clone());
     spawn_proxy_service_reconcile(Arc::clone(&state), shutdown.clone());
@@ -310,7 +321,7 @@ fn spawn_model_refresh(state: Arc<AppState>, shutdown: CancellationToken) {
         shutdown,
         |state, shutdown| async move {
             loop {
-                let result = refresh_models(&state).await;
+                let result = refresh_models_in(&state, None, None, true).await;
                 state.task_registry.record(
                     "model_cache_refresh",
                     result.unwrap_or_else(|error| error.to_string()),
@@ -528,7 +539,7 @@ fn spawn_persistence(state: Arc<AppState>, shutdown: CancellationToken) {
     );
 }
 
-fn spawn_supervised<F, Fut>(
+pub(crate) fn spawn_supervised<F, Fut>(
     name: &'static str,
     state: Arc<AppState>,
     shutdown: CancellationToken,
@@ -613,7 +624,12 @@ pub(crate) async fn flush_before_shutdown(state: &Arc<AppState>) {
         {
             warn!("timed out waiting for final provider accounting");
         }
-        tokio::join!(persist_usage(state), state.model_alerts.drain());
+        let pool = state.pool();
+        tokio::join!(
+            persist_usage(state),
+            state.model_alerts.drain(),
+            pool.checkpoint_schedule()
+        );
     };
     if tokio::time::timeout(FINAL_PERSIST_TIMEOUT, checkpoint)
         .await
@@ -638,7 +654,7 @@ pub(crate) async fn refresh_models_for(
     state: &Arc<AppState>,
     provider_filter: Option<&str>,
 ) -> anyhow::Result<String> {
-    refresh_models_in(state, provider_filter, None).await
+    refresh_models_in(state, provider_filter, None, false).await
 }
 
 /// Refresh only the Kiro models reachable through one proxy service's account
@@ -648,13 +664,21 @@ pub(crate) async fn refresh_models_scoped(
     state: &Arc<AppState>,
     account_ids: &HashSet<String>,
 ) -> anyhow::Result<String> {
-    refresh_models_in(state, Some("kiro"), Some(account_ids)).await
+    if let Some(interval) = catalog::interval_ms(&state.config.current()) {
+        let candidates = catalog::scoped_candidates(state, account_ids, interval).await;
+        if candidates.is_empty() {
+            return Ok("ok: kiro: scoped refresh deferred".into());
+        }
+        return refresh_models_in(state, Some("kiro"), Some(&candidates), false).await;
+    }
+    refresh_models_in(state, Some("kiro"), Some(account_ids), false).await
 }
 
 async fn refresh_models_in(
     state: &Arc<AppState>,
     provider_filter: Option<&str>,
     account_ids: Option<&HashSet<String>>,
+    background: bool,
 ) -> anyhow::Result<String> {
     let config = state.config.current();
     let provider_filter = provider_filter.filter(|provider| *provider != "all");
@@ -679,8 +703,12 @@ async fn refresh_models_in(
         } else if provider.kind == "kiro" {
             if !config.models.dynamic_discovery {
                 refreshed.push("kiro: discovery disabled".into());
+            } else if background && catalog::interval_ms(&config).is_some() {
+                // A slow adapter on another provider must not hold up the
+                // independent, bounded Kiro absence-confirmation schedule.
+                refreshed.push("kiro: scheduled independently".into());
             } else {
-                match refresh_kiro_models(state, account_ids).await {
+                match refresh_kiro_models(state, account_ids, None).await {
                     Ok(result) => refreshed.push(format!("kiro: {result}")),
                     Err(error) => failures.push(format!("kiro: {error}")),
                 }
@@ -728,68 +756,119 @@ async fn refresh_models_in(
 async fn refresh_kiro_models(
     state: &Arc<AppState>,
     account_ids: Option<&HashSet<String>>,
+    round: Option<u64>,
 ) -> anyhow::Result<String> {
     let pool = state.pool();
+    let revision = state.catalog_refresh.revision();
+    let scan = state.models.start_scan();
     let snapshot = pool.snapshot().await;
     let partial = account_ids.is_some_and(|ids| {
         snapshot
             .iter()
             .any(|account| account.enabled && !ids.contains(&account.id))
     });
-    let accounts = snapshot
+    let mut accounts = snapshot
         .into_iter()
-        .filter(|account| {
+        .enumerate()
+        .filter(|(_, account)| {
             account.enabled
                 && account_ids.is_none_or(|allowed_ids| allowed_ids.contains(&account.id))
         })
         .collect::<Vec<_>>();
     if accounts.is_empty() {
-        state.models.abort_refresh();
         anyhow::bail!("no enabled account");
     }
-    let mut indices = HashMap::new();
-    let mut discovered = Vec::new();
+    let mut discovered = DiscoveredModels::default();
     let mut failures = Vec::new();
-    for account in accounts {
-        match state.discover_account_models(&pool, &account).await {
-            Ok(models) => {
-                extend_discovered_models(&mut discovered, &mut indices, models);
+    let config = state.config.current();
+    let scheduled = config.pool.untagged.is_some();
+    if scheduled {
+        let urgent = pool.catalog_urgent_ids();
+        accounts.sort_by_cached_key(|(_, account)| {
+            catalog::priority(&config, &pool, account, urgent.contains(&account.id))
+        });
+    }
+    let parallelism = if scheduled { 8 } else { 1 };
+    let mut results = futures::stream::iter(accounts)
+        .take_while(|_| std::future::ready(state.catalog_refresh.revision() == revision))
+        .map(|(index, account)| {
+            let pool = &pool;
+            async move {
+                let result = state
+                    .discover_account_models_in(pool, &account, round)
+                    .await;
+                (index, account.id, result)
             }
-            Err(error) => failures.push(format!("{}: {error}", account.id)),
+        })
+        .buffer_unordered(parallelism);
+    while let Some((index, account_id, result)) = results.next().await {
+        match result {
+            Ok(models) => discovered.add(index, models),
+            Err(error) => failures.push(format!("{account_id}: {error}")),
         }
     }
+    let discovered = discovered.finish();
     if discovered.is_empty() && !failures.is_empty() {
-        state.models.abort_refresh();
         anyhow::bail!("model discovery failed: {}", failures.join("; "));
     }
     let count = discovered.len();
     // A scoped refresh only saw one service's accounts, so merge to keep models
     // discovered through accounts outside that scope.
-    if partial {
-        state.models.merge_refresh(discovered);
-    } else {
-        state.models.finish_refresh(discovered);
+    let merge = partial || (scheduled && !failures.is_empty());
+    anyhow::ensure!(
+        state.publish_model_catalog(revision, scan, discovered, merge),
+        "discarded model discovery from a superseded configuration"
+    );
+    if scheduled {
+        // Publish capacity, proof and handoff changes as part of the same
+        // completed sweep. An immediate admin read must not mix the new
+        // directory with the previous second's staffing or backup approval.
+        pool.reconcile_schedule().await;
     }
     Ok(format!("ok: {count} models, {} failures", failures.len()))
 }
 
-fn extend_discovered_models(
-    discovered: &mut Vec<crosslane_kiro::ModelInfo>,
-    indices: &mut HashMap<String, usize>,
-    models: Vec<crosslane_kiro::ModelInfo>,
-) {
-    for model in models {
-        if let Some(&index) = indices.get(&model.model_id) {
-            // A static catalog can arrive first. Keep discovery order and
-            // first metadata, but let an exact-ID match fill a missing schema.
-            let schema = &mut discovered[index].additional_model_request_fields_schema;
-            if schema.is_none() {
-                *schema = model.additional_model_request_fields_schema;
+type DiscoveryOrder = (usize, usize);
+
+/// Keep just one copy per real ID, even when hundreds of accounts serve it.
+/// Priority and network completion order cannot change metadata precedence.
+#[derive(Default)]
+struct DiscoveredModels {
+    models: HashMap<String, (DiscoveryOrder, crosslane_kiro::ModelInfo)>,
+    schemas: HashMap<String, (DiscoveryOrder, serde_json::Value)>,
+}
+
+impl DiscoveredModels {
+    fn add(&mut self, account: usize, models: Vec<crosslane_kiro::ModelInfo>) {
+        for (index, mut model) in models.into_iter().enumerate() {
+            let order = (account, index);
+            let id = &model.model_id;
+            // An earlier static catalog may not provide a schema. Pick the
+            // first complete schema independently, and only for this exact ID.
+            if let Some(schema) = model.additional_model_request_fields_schema.take() {
+                if self.schemas.get(id).is_none_or(|(old, _)| order < *old) {
+                    self.schemas.insert(id.clone(), (order, schema));
+                }
             }
-        } else {
-            indices.insert(model.model_id.clone(), discovered.len());
-            discovered.push(model);
+            if self.models.get(id).is_none_or(|(old, _)| order < *old) {
+                self.models.insert(id.clone(), (order, model));
+            }
         }
+    }
+
+    fn finish(mut self) -> Vec<crosslane_kiro::ModelInfo> {
+        let mut entries = self.models.into_values().collect::<Vec<_>>();
+        entries.sort_unstable_by_key(|(order, _)| *order);
+        entries
+            .into_iter()
+            .map(|(_, mut model)| {
+                model.additional_model_request_fields_schema = self
+                    .schemas
+                    .remove(&model.model_id)
+                    .map(|(_, schema)| schema);
+                model
+            })
+            .collect()
     }
 }
 
@@ -827,11 +906,32 @@ pub(crate) async fn refresh_account_usage(
     pool: &crosslane_pool::AccountPool,
     account_id: &str,
 ) -> anyhow::Result<bool> {
+    Ok(observe_account_usage(state, pool, account_id)
+        .await?
+        .is_some())
+}
+
+struct UsageObservation {
+    runtime: Arc<crosslane_pool::AccountState>,
+    account: crosslane_core::account::Account,
+    revision: u64,
+    quota_revision: u64,
+    reported_usage: bool,
+}
+
+async fn observe_account_usage(
+    state: &Arc<AppState>,
+    pool: &crosslane_pool::AccountPool,
+    account_id: &str,
+) -> anyhow::Result<Option<UsageObservation>> {
     let runtime = pool
         .get(account_id)
         .await
         .ok_or_else(|| anyhow::anyhow!("account not found: {account_id}"))?;
+    let revision = state.catalog_refresh.revision();
+    let quota_revision = runtime.quota_revision();
     let account = runtime.account.read().await.clone();
+    let generation = state.begin_usage_check();
     let limits = state.kiro().get_usage_limits(&account).await?;
     let usage = limits.normalized_usage(crate::meter::now_secs());
     let subscription = limits.normalized_subscription();
@@ -841,15 +941,18 @@ pub(crate) async fn refresh_account_usage(
         .map(|identity| identity.user_id.trim())
         .filter(|user_id| !user_id.is_empty())
         .map(str::to_owned);
-    if let (Some(bound), Some(received)) = (
-        account.upstream_user_id.as_deref(),
-        upstream_user_id.as_deref(),
-    ) {
-        anyhow::ensure!(
-            bound == received,
-            "Kiro identity changed for account {account_id}; refusing to replace the stored binding"
-        );
+    if usage.is_none() && subscription.is_none() && upstream_user_id.is_none() {
+        return Ok(None);
     }
+    // The outbound call may have overlapped token rotation, deletion, or an
+    // import under the same local ID. Serialize only the final publication.
+    let _mutation = state.lock_runtime_accounts().await;
+    anyhow::ensure!(
+        pool.get(account_id)
+            .await
+            .is_some_and(|now| Arc::ptr_eq(&runtime, &now)),
+        "discarded usage response for a replaced account"
+    );
     let duplicate_identity = if let Some(user_id) = upstream_user_id.as_deref() {
         pool.snapshot().await.into_iter().find(|existing| {
             existing.id != account.id
@@ -858,38 +961,59 @@ pub(crate) async fn refresh_account_usage(
     } else {
         None
     };
-    let upstream_user_id = if let Some(existing) = duplicate_identity {
+    let mut current = runtime.account.write().await;
+    anyhow::ensure!(
+        runtime.quota_revision() == quota_revision
+            && state
+                .authoritative_usage(account_id)
+                .is_none_or(|previous| previous.generation < generation),
+        "discarded usage response superseded by newer quota feedback"
+    );
+    anyhow::ensure!(
+        state.catalog_refresh.accepts(revision, &account, &current),
+        "discarded usage response for a superseded credential or profile"
+    );
+    if let (Some(bound), Some(received)) = (
+        current.upstream_user_id.as_deref(),
+        upstream_user_id.as_deref(),
+    ) {
+        if bound.trim() != received {
+            drop(current);
+            pool.reconcile_identity(&account, received);
+            anyhow::bail!("Kiro identity changed for account {account_id}; refusing to replace the stored binding");
+        }
+    }
+    if let Some(existing) = duplicate_identity {
         warn!(
             account_id,
             existing_account_id = %existing.id,
-            existing_account_name = %existing.display_name(),
             "Kiro user ID is already bound to another account; not updating identity binding"
         );
-        None
-    } else {
-        upstream_user_id
-    };
-    if usage.is_none() && subscription.is_none() && upstream_user_id.is_none() {
-        return Ok(false);
+    } else if upstream_user_id.is_some() {
+        current.upstream_user_id.clone_from(&upstream_user_id);
     }
-    let authoritative_usage = usage.clone();
-    let mut account = runtime.account.write().await;
-    if let Some(user_id) = upstream_user_id {
-        account.upstream_user_id = Some(user_id);
-    }
+    let reported_usage = usage.is_some();
     if let Some(usage) = usage {
-        account.credit_exhausted =
+        current.credit_exhausted =
             crosslane_pool::usage_credit_exhausted(&usage, &state.runtime_config_snapshot().pool);
-        account.usage = Some(usage);
+        current.usage = Some(usage.clone());
+        state.publish_authoritative_usage(account_id, usage, generation);
     }
     if let Some(subscription) = subscription {
-        account.subscription = Some(subscription);
+        current.subscription = Some(subscription);
     }
-    drop(account);
-    if let Some(usage) = authoritative_usage {
-        state.record_authoritative_usage(account_id, usage);
+    let snapshot = current.clone();
+    drop(current);
+    if let Some(received) = upstream_user_id {
+        pool.reconcile_identity(&snapshot, &received);
     }
-    Ok(true)
+    Ok(Some(UsageObservation {
+        runtime,
+        account: snapshot,
+        revision,
+        quota_revision,
+        reported_usage,
+    }))
 }
 
 async fn health_recheck(state: &Arc<AppState>) -> anyhow::Result<String> {
@@ -904,30 +1028,32 @@ async fn health_recheck(state: &Arc<AppState>) -> anyhow::Result<String> {
         if !account.credit_exhausted && !exhausted {
             continue;
         }
-        let usage_recovered = refresh_account_usage(state, &pool, &account.id)
-            .await
-            .ok()
-            .filter(|updated| *updated)
-            .is_some()
-            && pool.get(&account.id).await.is_some_and(|runtime| {
-                runtime
-                    .account
-                    .try_read()
-                    .map(|account| !account.credit_exhausted)
-                    .unwrap_or(false)
-            });
-        if !usage_recovered {
+        let Ok(Some(observation)) = observe_account_usage(state, &pool, &account.id).await else {
+            continue;
+        };
+        // The usage response may have bound the UID for the first time.
+        // Subscription or identity information alone cannot prove recovery.
+        let account = &observation.account;
+        if !observation.reported_usage || !account.enabled || account.credit_exhausted {
             continue;
         }
         if state.config.current().models.dynamic_discovery
-            && state
-                .discover_account_models(&pool, &account)
-                .await
-                .is_err()
+            && state.discover_account_models(&pool, account).await.is_err()
         {
             continue;
         }
-        if pool.reset_health(&account.id).await {
+        if pool
+            .recover_quota_if(
+                &observation.runtime,
+                observation.quota_revision,
+                |current| {
+                    state
+                        .catalog_refresh
+                        .accepts(observation.revision, account, current)
+                },
+            )
+            .await
+        {
             recovered += 1;
         }
     }
@@ -1029,18 +1155,13 @@ mod tests {
 
     #[test]
     fn discovered_models_keep_upstream_order_and_first_metadata() {
-        let mut discovered = Vec::new();
-        let mut indices = HashMap::new();
-        extend_discovered_models(
-            &mut discovered,
-            &mut indices,
-            vec![model("model-b", "B first"), model("model-a", "A")],
-        );
-        extend_discovered_models(
-            &mut discovered,
-            &mut indices,
+        let mut discovered = DiscoveredModels::default();
+        discovered.add(
+            1,
             vec![model("model-b", "B duplicate"), model("model-c", "C")],
         );
+        discovered.add(0, vec![model("model-b", "B first"), model("model-a", "A")]);
+        let discovered = discovered.finish();
 
         assert_eq!(
             discovered
@@ -1063,11 +1184,11 @@ mod tests {
             vec![fallback.clone(), live.clone()],
             vec![live.clone(), fallback.clone()],
         ] {
-            let mut discovered = Vec::new();
-            let mut indices = HashMap::new();
-            for item in models {
-                extend_discovered_models(&mut discovered, &mut indices, vec![item]);
+            let mut discovered = DiscoveredModels::default();
+            for (index, item) in models.into_iter().enumerate().rev() {
+                discovered.add(index, vec![item]);
             }
+            let discovered = discovered.finish();
             assert_eq!(discovered.len(), 1);
             assert_eq!(
                 discovered[0].additional_model_request_fields_schema,

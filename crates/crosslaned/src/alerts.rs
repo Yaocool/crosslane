@@ -1,6 +1,7 @@
 //! Incident-based operator alerts.
 
 mod models;
+pub(crate) mod scheduling;
 pub(crate) use models::{model_error_response, model_unavailable, ModelAlerts};
 
 use std::sync::Arc;

@@ -7,6 +7,7 @@ use crosslane_core::account::Account;
 use crosslane_kiro::KiroError;
 use crosslane_pool::{
     account_credit_state, AccountCreditState, AccountHealth, AccountLease, AccountPool, PoolError,
+    RouteRequest,
 };
 use tokio::time::Instant;
 
@@ -155,8 +156,30 @@ pub(in crate::http) async fn reacquire_summary_account(
     account_id: &str,
     model: &str,
     estimate: f64,
+    route: &RouteRequest,
 ) -> Option<AccountLease> {
     let preferred = [account_id.to_owned()];
+    if pool_config
+        .untagged
+        .as_ref()
+        .is_some_and(|config| config.executing())
+        || route.root.remaining().is_some()
+    {
+        // The scheduler already knows the next recovery instant. Never add
+        // the legacy 250ms polling loop to a shared local-wait deadline.
+        let mut retry = route.clone();
+        retry.retry = true;
+        return pool
+            .acquire_routed(
+                model,
+                estimate,
+                &preferred.into(),
+                &Default::default(),
+                &retry,
+            )
+            .await
+            .ok();
+    }
     loop {
         match pool.acquire(model, estimate, &preferred).await {
             Ok(lease) => return Some(lease),
@@ -435,17 +458,19 @@ mod tests {
         let (pool, config) = recovery_pool();
         pool.record_error("summary-account").await;
         let runtime = pool.get("summary-account").await.unwrap();
+        let route = RouteRequest::default();
         let deadline = Instant::now() + Duration::from_millis(20);
         assert!(tokio::time::timeout_at(
             deadline,
-            reacquire_summary_account(&pool, &config, "summary-account", "", 1.0),
+            reacquire_summary_account(&pool, &config, "summary-account", "", 1.0, &route),
         )
         .await
         .is_err());
         assert_eq!(runtime.active(), 0);
         assert_eq!(runtime.health(), AccountHealth::Cooling);
         {
-            let pending = reacquire_summary_account(&pool, &config, "summary-account", "", 1.0);
+            let pending =
+                reacquire_summary_account(&pool, &config, "summary-account", "", 1.0, &route);
             tokio::pin!(pending);
             tokio::select! {
                 _ = &mut pending => panic!("a cooling account must not be acquired"),
@@ -473,7 +498,14 @@ mod tests {
             }
             let result = tokio::time::timeout(
                 Duration::from_millis(100),
-                reacquire_summary_account(&pool, &config, "summary-account", "", 1.0),
+                reacquire_summary_account(
+                    &pool,
+                    &config,
+                    "summary-account",
+                    "",
+                    1.0,
+                    &RouteRequest::default(),
+                ),
             )
             .await
             .expect("ineligible accounts must stop rather than wait out the recovery budget");

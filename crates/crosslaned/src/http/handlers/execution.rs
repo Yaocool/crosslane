@@ -16,7 +16,10 @@ use super::{
 };
 
 mod dispatch;
+mod meter;
+use super::reported_usage::ReportedUsage;
 use crosslane_translate::{RedactionSession, WebSearchDomainFilter};
+use meter::PendingUsage;
 
 pub(super) use dispatch::{execute_upstream, prepare_upstream};
 
@@ -75,8 +78,7 @@ pub(super) fn dispatch_error(
             model_path: model_path.to_vec(),
             model_mapping_rule,
             attempts,
-            #[cfg(feature = "crs")]
-            confirmed_usage: None,
+            ..RequestLogContext::default()
         },
         error,
     }))
@@ -221,9 +223,7 @@ pub(super) async fn collect_nonstream_rounds(
     tool_names: &super::super::tool_names::ClientToolNames,
     tool_name_trace: &super::super::tool_names::ToolNameTrace<'_>,
     cache: &mut NonstreamCache,
-    #[cfg(feature = "crs")] mut confirmed_usage: Option<
-        &mut super::super::crs::ConfirmedNonstreamUsage,
-    >,
+    mut confirmed_usage: Option<&mut ReportedUsage>,
 ) -> Result<(DecodedResponse, String, u64), ExecuteError> {
     let config = state.config.current();
     let max_tool_search_rounds = config.features.tool_search_max_rounds.clamp(1, 8);
@@ -273,23 +273,63 @@ pub(super) async fn collect_nonstream_rounds(
                 diagnostic_round,
             )
         };
-        #[cfg(feature = "crs")]
-        let events = super::super::crs::collect_kiro_events(response, &mut event_diagnostics)
-            .await
-            .map_err(ExecuteError::Upstream)?;
-        #[cfg(not(feature = "crs"))]
-        let events = state
-            .kiro()
-            .collect_events(response)
-            .await
-            .map_err(ExecuteError::Upstream)?;
-        #[cfg(feature = "crs")]
+        let mut feedback = crate::transport::RoundFeedback::default();
         if let Some(usage) = confirmed_usage.as_deref_mut() {
-            usage.observe_completed_round(&events, &endpoint);
+            usage.begin_round(&endpoint);
         }
-        // The collected body has reached EOF. Free its connection slot before
-        // an empty-response retry or server-tool continuation opens another one.
+        let observe = |event: &KiroEvent| {
+            feedback.observe(event, lease);
+            if let Some(usage) = confirmed_usage.as_deref_mut() {
+                usage.observe(event);
+            }
+            feedback.failed_terminal()
+        };
+        #[cfg(feature = "crs")]
+        let events =
+            super::super::crs::collect_kiro_events(response, &mut event_diagnostics, observe).await;
+        #[cfg(not(feature = "crs"))]
+        let events = state.kiro().collect_events_until(response, observe).await;
+        // The body has been consumed (or the failed transport closed). Drop
+        // the stream permit before releasing an account or starting a retry.
         drop(upstream_permit);
+        let wire_model = &payload
+            .conversation_state
+            .current_message
+            .user_input_message
+            .model_id;
+        feedback
+            .notify_if_unavailable(state, lease, wire_model)
+            .await;
+        let events = events.map_err(|error| {
+            if !lease.policy_active() {
+                if let Some(usage) = confirmed_usage.as_deref_mut() {
+                    usage.discard_partial();
+                }
+            }
+            feedback.error(lease, &error);
+            ExecuteError::Upstream(error)
+        })?;
+        if feedback.failed_terminal() || feedback.refused() {
+            // Native Claude represents the same refusal as a normal terminal
+            // message, while other protocols can reject it during filtering.
+            // Publish the upstream decision before either path can return.
+            feedback.finish(lease, false);
+        }
+        if feedback.failed_terminal() {
+            return Err(ExecuteError::Upstream(KiroError {
+                status: None,
+                endpoint: "event-stream".into(),
+                message: feedback.terminal_message().into(),
+            }));
+        }
+        #[cfg(not(feature = "crs"))]
+        if feedback.refused() {
+            return Err(ExecuteError::Upstream(KiroError {
+                status: Some(400),
+                endpoint: endpoint.clone(),
+                message: "upstream content filtered".into(),
+            }));
+        }
         let event_count = events.len();
         let mut visible_restorer =
             super::super::visible_restore::VisibleTextRestorer::new(redaction.clone());
@@ -316,6 +356,7 @@ pub(super) async fn collect_nonstream_rounds(
                         event,
                     )
                     .map_err(|message| {
+                        feedback.finish(lease, false);
                         #[cfg(feature = "crs")]
                         event_diagnostics.log_summary(Some(&decoded), "filter_failure");
                         ExecuteError::Upstream(KiroError {
@@ -344,6 +385,7 @@ pub(super) async fn collect_nonstream_rounds(
             for event in trailing_events {
                 if push_nonstream_event(&mut decoded, &mut stop_filter, &mut visible_text, event)
                     .map_err(|message| {
+                        feedback.finish(lease, false);
                         #[cfg(feature = "crs")]
                         event_diagnostics.log_summary(Some(&decoded), "filter_failure");
                         ExecuteError::Upstream(KiroError {
@@ -366,10 +408,14 @@ pub(super) async fn collect_nonstream_rounds(
             // alias, and before any proxy-managed server-tool continuation.
             tool_names
                 .validate_decoded(&decoded, tool_name_trace)
-                .map_err(|_| ExecuteError::ToolNameMismatch)?;
+                .map_err(|_| {
+                    feedback.finish(lease, false);
+                    ExecuteError::ToolNameMismatch
+                })?;
         }
         if decoded.stop_sequence.is_none() {
             if let Err(message) = decoded.finalize_tool_inputs() {
+                feedback.finish(lease, false);
                 // A malformed no-tools continuation is already failing; make
                 // sure its error cannot disclose an undeclared upstream alias.
                 tool_names
@@ -381,6 +427,26 @@ pub(super) async fn collect_nonstream_rounds(
                     message,
                 }));
             }
+        }
+        // Buffered clients cannot use individual wire fragments. Record
+        // completion after decoding, filtering, stopping and validating the
+        // response, without manufacturing streaming TTFT from internal work.
+        let has_text = !decoded.text.trim().is_empty();
+        let internal_tools_only = !has_text
+            && !decoded.tools.is_empty()
+            && decoded.tools.values().all(|tool| {
+                (web_search_max_rounds > 0 && tool.name == "web_search")
+                    || tool_search.is_some_and(|catalog| catalog.is_search_tool(&tool.name))
+                    || (!client_has_tools && round < config.features.auto_continue_rounds.min(30))
+            });
+        if internal_tools_only && decoded.stop_reason.as_deref() != Some("refusal") {
+            feedback.finish_internal_tool(lease);
+        } else {
+            feedback.finish(
+                lease,
+                decoded.stop_reason.as_deref() != Some("refusal")
+                    && (has_text || !decoded.tools.is_empty()),
+            );
         }
         let estimated_input_tokens = if let Some(full) = cache.ledger.input_estimate(&cache.plan) {
             full
@@ -436,12 +502,17 @@ pub(super) async fn collect_nonstream_rounds(
                 >= u64::from(maximum)
         });
 
-        let empty_disposition = empty_tool_result_disposition(
+        let mut empty_disposition = empty_tool_result_disposition(
             &payload,
             &decoded,
             output_exhausted,
             empty_tool_result_retries,
         );
+        if (lease.transferred() || feedback.upstream_work())
+            && matches!(empty_disposition, EmptyToolResultDisposition::Retry)
+        {
+            empty_disposition = EmptyToolResultDisposition::Fail;
+        }
         #[cfg(feature = "crs")]
         event_diagnostics.log_summary(
             Some(&decoded),
@@ -517,7 +588,8 @@ pub(super) async fn collect_nonstream_rounds(
                             .prompt_cache
                             .snapshot_profile(&account.id, next_profile.as_ref());
                         upstream = state
-                            .generate_runtime_isolated_with_client(
+                            .generate_runtime_isolated_with_client_leased(
+                                lease,
                                 &client,
                                 &account,
                                 &frozen_payload,
@@ -611,7 +683,7 @@ pub(super) async fn collect_nonstream_rounds(
                     .prompt_cache
                     .snapshot_profile(&account.id, next_profile.as_ref());
                 upstream = state
-                    .generate(&account, &payload)
+                    .retry_leased(lease, &account, &payload)
                     .await
                     .map_err(ExecuteError::Upstream)?;
                 if cache.ledger.is_initial() {
@@ -1004,7 +1076,7 @@ pub(super) async fn collect_nonstream_rounds(
             }
             let account = lease.account().await;
             upstream = state
-                .generate(&account, &payload)
+                .generate_leased(lease, &account, &payload)
                 .await
                 .map_err(ExecuteError::Upstream)?;
             search_round += 1;
@@ -1149,7 +1221,7 @@ pub(super) async fn collect_nonstream_rounds(
             }
             let account = lease.account().await;
             upstream = state
-                .generate(&account, &payload)
+                .generate_leased(lease, &account, &payload)
                 .await
                 .map_err(ExecuteError::Upstream)?;
             continue;
@@ -1251,7 +1323,7 @@ pub(super) async fn collect_nonstream_rounds(
         }
         let account = lease.account().await;
         upstream = state
-            .generate(&account, &payload)
+            .generate_leased(lease, &account, &payload)
             .await
             .map_err(ExecuteError::Upstream)?;
         round += 1;
@@ -1304,23 +1376,22 @@ pub(in crate::http) async fn execute_kiro_web_search(
         RedactionSession::with_enabled(state.config.current().features.enable_request_redaction)
     });
     let account = lease.account().await;
-    let account_id = account.id;
     let rejected_access_token = account.credentials.access_token;
-    match execute_kiro_web_search_once(state, lease, query, &redaction).await {
-        Err(error) if error.is_auth() => {
+    match execute_kiro_web_search_once(state, lease, query, &redaction, false).await {
+        Err(error)
+            if error.is_auth()
+                && (!lease.protected() || !crate::transport::access_restricted(&error.message)) =>
+        {
             state
-                .refresh_account_token_after_auth_failure(
-                    &state.pool(),
-                    &account_id,
-                    &rejected_access_token,
-                )
+                .refresh_rejected_token(lease, &rejected_access_token)
                 .await
+                .map_err(|_| KiroError::stream_slot_timeout(0))?
                 .map_err(|refresh| KiroError {
                     status: error.status,
                     endpoint: "MCP web_search".into(),
                     message: format!("web search authentication recovery failed: {refresh}"),
                 })?;
-            execute_kiro_web_search_once(state, lease, query, &redaction).await
+            execute_kiro_web_search_once(state, lease, query, &redaction, true).await
         }
         result => result,
     }
@@ -1331,11 +1402,29 @@ pub(super) async fn execute_kiro_web_search_once(
     lease: &AccountLease,
     query: &str,
     redaction: &RedactionSession,
+    retry: bool,
 ) -> Result<crosslane_translate::WebSearchResults, KiroError> {
-    let account = ensure_web_search_profile_arn(state, lease).await?;
+    let profile = ensure_web_search_profile_arn(state, lease);
+    tokio::pin!(profile);
+    let account = match futures::poll!(&mut profile) {
+        std::task::Poll::Ready(result) => result?,
+        std::task::Poll::Pending => {
+            // A profile lookup can use network I/O. It must not occupy an
+            // account while waiting or reset the outer request deadline.
+            let _wait = lease
+                .wait_for_stream()
+                .map_err(crate::transport::admission_error)?;
+            lease.finish(crosslane_pool::LeaseOutcome::Local);
+            lease
+                .route()
+                .root
+                .run_wait(profile)
+                .await
+                .map_err(crate::transport::admission_error)??
+        }
+    };
     state
-        .kiro()
-        .web_search_with_redaction(&account, query, redaction)
+        .web_search_leased(lease, &account, query, redaction, retry)
         .await
 }
 
@@ -1359,7 +1448,8 @@ pub(super) async fn ensure_web_search_profile_arn(
             message: "web search account disappeared during profile discovery".into(),
         })?;
         let mut current = account_state.account.write().await;
-        if current.credentials.access_token != account.credentials.access_token
+        if !crosslane_pool::RefreshedCredentials::same_owner(&account, &current)
+            || current.credentials.access_token != account.credentials.access_token
             || current.credentials.region != account.credentials.region
             || current.profile_arn != account.profile_arn
         {
@@ -1577,19 +1667,44 @@ pub(super) fn merge_round_usage(
         .saturating_add(addition.reasoning_tokens);
 }
 
-fn record_model_result<T>(
-    state: &AppState,
-    account: &str,
+async fn record_model_result(
+    state: &Arc<AppState>,
+    lease: &AccountLease,
     model: &str,
-    result: &Result<T, ExecuteError>,
+    trace: &super::super::tool_names::ToolNameTrace<'_>,
+    user_agent: &str,
+    result: &Result<(DecodedResponse, String, u64), ExecuteError>,
 ) {
+    if let Ok((decoded, _, _)) = result {
+        super::super::stream::record_generation_success(state, lease, model, decoded).await;
+        return;
+    }
+    // A locally rejected tool frame may have aborted decoding before its
+    // normal terminal callback. finish is idempotent for a spent lease.
+    lease.finish(crosslane_pool::LeaseOutcome::Failure);
+    if !lease.current_grant().await {
+        return;
+    }
     match result {
-        Ok(_) => state.model_alerts.success("kiro", account, model),
+        Err(ExecuteError::Upstream(error))
+            if error.endpoint == "event-stream" && error.is_quota() =>
+        {
+            super::super::stream::record_quota_failure(
+                state,
+                lease,
+                trace.trace_id,
+                trace.request_id,
+                user_agent,
+            )
+            .await;
+        }
         Err(ExecuteError::Upstream(error))
             if error.endpoint != "model-policy"
                 && crate::alerts::model_unavailable(&error.message) =>
         {
-            state.model_alerts.unavailable("kiro", account, model);
+            state
+                .model_alerts
+                .unavailable("kiro", &lease.account_id(), model);
         }
         _ => {}
     }
@@ -1598,8 +1713,8 @@ fn record_model_result<T>(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn nonstream_claude(
     state: Arc<AppState>,
-    mut lease: AccountLease,
-    mut reservation: CreditReservation,
+    lease: AccountLease,
+    reservation: CreditReservation,
     upstream: KiroResponse,
     payload: crosslane_translate::KiroPayload,
     trace_id: String,
@@ -1662,14 +1777,22 @@ pub(super) async fn nonstream_claude(
         streaming: false,
     };
     #[cfg(feature = "crs")]
-    let mut confirmed_usage = super::super::crs::ConfirmedNonstreamUsage::default();
-    #[cfg(feature = "crs")]
     let redaction = upstream.redaction_session().clone();
+    let mut pending = PendingUsage::new(
+        lease,
+        reservation,
+        cfg!(feature = "crs"),
+        &mapped_model,
+        &request.model,
+        &kiro_model,
+        &path,
+    );
+    let (lease, reservation, confirmed_usage) = pending.parts();
     let collected = collect_nonstream_rounds(
         &state,
         &trace_id,
-        &lease,
-        &mut reservation,
+        lease,
+        reservation,
         upstream,
         payload,
         compact,
@@ -1688,11 +1811,18 @@ pub(super) async fn nonstream_claude(
         &tool_names,
         &tool_name_trace,
         &mut cache,
-        #[cfg(feature = "crs")]
-        Some(&mut confirmed_usage),
+        confirmed_usage,
     )
     .await;
-    record_model_result(&state, &lease.account_id(), &kiro_model, &collected);
+    record_model_result(
+        &state,
+        lease,
+        &kiro_model,
+        &tool_name_trace,
+        &user_agent,
+        &collected,
+    )
+    .await;
     let (mut decoded, endpoint, current_round_output_tokens) = match collected {
         Ok(value) => value,
         Err(error) => {
@@ -1702,56 +1832,9 @@ pub(super) async fn nonstream_claude(
                 &model_path,
                 model_mapping_rule.as_deref(),
             );
-            #[cfg(feature = "crs")]
-            let error = {
-                let mut error = error;
-                let endpoint = confirmed_usage.last_endpoint().to_owned();
-                if let Some(usage) = confirmed_usage.into_reported() {
-                    let account = lease.account().await;
-                    let context = &mut error.log_context;
-                    if context.provider_id.is_empty() {
-                        context.provider_id = "kiro".into();
-                    }
-                    if context.account_id.is_empty() {
-                        context.account_id = account.id.clone();
-                        context.account_name = account.display_name().to_owned();
-                    }
-                    if context.endpoint.is_empty() {
-                        context.endpoint = endpoint;
-                    }
-                    if context.attempts.is_empty() {
-                        context.attempts = attempts;
-                    }
-                    let reported = DecodedResponse {
-                        usage: usage.clone(),
-                        ..DecodedResponse::default()
-                    };
-                    let mut record = usage_record(
-                        &mapped_model,
-                        &request.model,
-                        &kiro_model,
-                        &path,
-                        &reported,
-                        usage.credits,
-                    );
-                    record.token_usage_source = "server".into();
-                    lease.settle_credits(usage.credits).await;
-                    // Settlement mutates the ledger before persistence. A
-                    // persistence failure must not settle the same usage twice
-                    // or replace the original supplier error.
-                    if let Err(settlement_error) = reservation.settle(record).await {
-                        tracing::error!(
-                            trace_id,
-                            request_id,
-                            error = %settlement_error,
-                            "failed to persist confirmed nonstream error usage"
-                        );
-                    }
-                    error.log_context.confirmed_usage = Some(usage);
-                }
-                error
-            };
-            return Err(error);
+            return Err(pending
+                .settle_error(error, attempts, &trace_id, &request_id)
+                .await);
         }
     };
     if let Some(stats) = &decoded.automatic_compaction {
@@ -1773,17 +1856,8 @@ pub(super) async fn nonstream_claude(
     let account_name = lease.account().await.display_name().to_owned();
     cache.ledger.mark_cumulative(&mut decoded);
     finish_nonstream_cache(&state, &trace_id, &account_id, &mut cache, &mut decoded);
-    let credits = credits(&state, &kiro_model, &decoded);
-    lease.settle_credits(credits).await;
-    reservation
-        .settle(usage_record(
-            &mapped_model,
-            &request.model,
-            &kiro_model,
-            &path,
-            &decoded,
-            credits,
-        ))
+    let credits = pending
+        .settle_response(&state, &mut decoded)
         .await
         .map_err(|error| meter_error(error, ErrorFormat::Claude))?;
     let response = decoded
@@ -1863,8 +1937,8 @@ pub(super) async fn nonstream_claude(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn nonstream_openai(
     state: Arc<AppState>,
-    mut lease: AccountLease,
-    mut reservation: CreditReservation,
+    lease: AccountLease,
+    reservation: CreditReservation,
     upstream: KiroResponse,
     payload: crosslane_translate::KiroPayload,
     trace_id: String,
@@ -1909,11 +1983,21 @@ pub(super) async fn nonstream_openai(
         path: &path,
         streaming: false,
     };
+    let mut pending = PendingUsage::new(
+        lease,
+        reservation,
+        false,
+        &mapped_model,
+        &request.model,
+        &kiro_model,
+        &path,
+    );
+    let (lease, reservation, confirmed_usage) = pending.parts();
     let collected = collect_nonstream_rounds(
         &state,
         &trace_id,
-        &lease,
-        &mut reservation,
+        lease,
+        reservation,
         upstream,
         payload,
         false,
@@ -1932,19 +2016,32 @@ pub(super) async fn nonstream_openai(
         &tool_names,
         &tool_name_trace,
         &mut cache,
-        #[cfg(feature = "crs")]
-        None,
+        confirmed_usage,
     )
     .await;
-    record_model_result(&state, &lease.account_id(), &kiro_model, &collected);
-    let (mut decoded, endpoint, current_round_output_tokens) = collected.map_err(|error| {
-        upstream_error(error, ErrorFormat::OpenAi).with_kiro_route(
-            &mapped_model,
-            &kiro_model,
-            &model_path,
-            model_mapping_rule.as_deref(),
-        )
-    })?;
+    record_model_result(
+        &state,
+        lease,
+        &kiro_model,
+        &tool_name_trace,
+        &user_agent,
+        &collected,
+    )
+    .await;
+    let (mut decoded, endpoint, current_round_output_tokens) = match collected {
+        Ok(value) => value,
+        Err(error) => {
+            let error = upstream_error(error, ErrorFormat::OpenAi).with_kiro_route(
+                &mapped_model,
+                &kiro_model,
+                &model_path,
+                model_mapping_rule.as_deref(),
+            );
+            return Err(pending
+                .settle_error(error, attempts, &trace_id, &request_id)
+                .await);
+        }
+    };
     tool_names
         .restore_decoded(&mut decoded, &tool_name_trace)
         .map_err(|_| ApiError::tool_name_mismatch(ErrorFormat::OpenAi))?;
@@ -1952,17 +2049,8 @@ pub(super) async fn nonstream_openai(
     let account_name = lease.account().await.display_name().to_owned();
     cache.ledger.mark_cumulative(&mut decoded);
     finish_nonstream_cache(&state, &trace_id, &account_id, &mut cache, &mut decoded);
-    let credits = credits(&state, &kiro_model, &decoded);
-    lease.settle_credits(credits).await;
-    reservation
-        .settle(usage_record(
-            &mapped_model,
-            &request.model,
-            &kiro_model,
-            &path,
-            &decoded,
-            credits,
-        ))
+    let credits = pending
+        .settle_response(&state, &mut decoded)
         .await
         .map_err(|error| meter_error(error, ErrorFormat::OpenAi))?;
     let mut log = request_log(
@@ -2150,6 +2238,8 @@ pub(super) fn request_log(
     diagnostics.upstream_status = Some(200);
     diagnostics.credits_source = if decoded.usage.credits > 0.0 {
         "server"
+    } else if credits == 0.0 && decoded.stop_reason.as_deref() == Some("refusal") {
+        ""
     } else {
         "estimated"
     }

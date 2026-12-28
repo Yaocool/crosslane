@@ -1068,12 +1068,25 @@ use accounts::{
 struct PoolParams {
     #[serde(default = "default_pool_model")]
     model: String,
+    #[serde(default, alias = "service")]
+    service_id: Option<String>,
+    #[serde(default, alias = "api_key")]
+    api_key_id: Option<String>,
+    #[serde(default)]
+    input_model: Option<String>,
+    #[serde(default)]
+    target_account_group: Option<crosslane_core::config::AccountGroup>,
+    #[serde(default)]
+    mapping: Option<String>,
+    #[serde(default)]
+    failover: Option<String>,
 }
 
 #[derive(serde::Serialize)]
 struct PoolAccountView {
     #[serde(flatten)]
     score: crosslane_pool::ScoreExplanation,
+    ready: bool,
     account_name: String,
 }
 
@@ -1081,43 +1094,253 @@ fn default_pool_model() -> String {
     "minimax-m2.5".into()
 }
 
-async fn handle_pool(state: &Arc<AppState>, params: serde_json::Value) -> Handled {
-    let params: PoolParams = if params.is_null() {
-        PoolParams {
-            model: default_pool_model(),
-        }
-    } else {
-        parse_params(params)?
+/// One scope and one weighted choice for every row. A list of per-account
+/// previews cannot establish the absence of a model from the whole group.
+struct KiroInspection {
+    accounts: Vec<Account>,
+    route: crosslane_pool::RouteRequest,
+    mapping: crosslane_translate::model::ModelRoute,
+    preview: crosslane_pool::RoutePreview,
+    scores: Vec<crosslane_pool::ScoreExplanation>,
+    used_default: bool,
+    scoped: bool,
+}
+
+fn inspection_scope<'a>(
+    config: &'a Config,
+    params: &PoolParams,
+) -> Result<(Option<&'a ProxyServiceConfig>, Option<&'a ApiKeyConfig>), RpcError> {
+    let service = params
+        .service_id
+        .as_deref()
+        .map(|selector| {
+            index_by_id_or_name(&config.proxy_service, selector, |s| {
+                (Some(&s.id), Some(&s.name))
+            })
+            .map(|i| &config.proxy_service[i])
+            .filter(|s| s.enabled && config.allowed_providers_for_service(s).contains(&"kiro"))
+            .ok_or_else(|| RpcError::bad_params("unknown or disabled Kiro service"))
+        })
+        .transpose()?;
+    let selector = match (params.api_key_id.as_deref(), service) {
+        (Some(selector), _) => Some(selector),
+        (None, Some(service)) => match service.api_key_ids.as_slice() {
+            [only] => Some(only.as_str()),
+            _ => return Err(RpcError::bad_params("specify --api-key for this service")),
+        },
+        _ => None,
     };
+    let key = selector
+        .map(|selector| {
+            index_by_id_or_name(&config.api_key, selector, |key| {
+                (key.id.as_deref(), Some(&key.name))
+            })
+            .map(|i| &config.api_key[i])
+            .filter(|key| {
+                key.enabled
+                    && config.allowed_providers_for_key(key).contains(&"kiro")
+                    && key
+                        .id
+                        .as_ref()
+                        .is_some_and(|id| service.is_none_or(|s| s.api_key_ids.contains(id)))
+            })
+            // A mistakenly supplied secret must never become an RPC error.
+            .ok_or_else(|| RpcError::bad_params("unknown or unauthorized API key for Kiro"))
+        })
+        .transpose()?;
+    Ok((service, key))
+}
+
+async fn inspect_kiro(
+    state: &Arc<AppState>,
+    config: &Config,
+    params: &PoolParams,
+) -> Result<KiroInspection, RpcError> {
+    let input = params
+        .input_model
+        .as_deref()
+        .unwrap_or(&params.model)
+        .trim();
+    let local = input.strip_prefix("kiro/").unwrap_or(input);
+    if local.is_empty() || config.unqualified_model(local) != local {
+        return Err(RpcError::bad_params("expected one Kiro model ID"));
+    }
+    let (service, key) = inspection_scope(config, params)?;
     let pool = state.pool();
-    let account_names = pool
+    let accounts: Vec<_> = pool
         .snapshot()
         .await
         .into_iter()
-        .map(|account| (account.id.clone(), account.display_name().to_owned()))
-        .collect::<HashMap<_, _>>();
-    let disabled = state.config.current().is_model_disabled(&params.model);
-    let scores = pool
-        .explain(&params.model)
-        .await
-        .into_iter()
-        .map(|mut score| {
-            if disabled {
+        .filter(|a| service.is_none_or(|s| s.includes_account(a)))
+        .collect();
+    let ids = accounts.iter().map(|a| a.id.clone()).collect();
+    let active = config
+        .pool
+        .untagged
+        .as_ref()
+        .is_some_and(|cfg| cfg.executing());
+    let simulate = !active && (params.mapping.is_some() || params.failover.is_some());
+    let target = params.mapping.as_ref().map(|_| params.model.trim());
+    let generic = ProxyServiceConfig::default();
+    let resolved = state
+        .inspect_kiro_route(
+            config,
+            service.unwrap_or(&generic),
+            key,
+            &ids,
+            input,
+            target,
+            simulate,
+        )
+        .await;
+    let (mapping, route, denied) = match resolved {
+        Ok((map, route)) => {
+            let mismatch = params
+                .mapping
+                .as_ref()
+                .is_some_and(|v| route.mapping.as_ref() != Some(v))
+                || params
+                    .target_account_group
+                    .is_some_and(|g| route.group != Some(g))
+                || params
+                    .failover
+                    .as_ref()
+                    .is_some_and(|v| route.failover.as_ref() != Some(v));
+            (map, route, mismatch.then_some("policy_changed"))
+        }
+        Err(reason) => (
+            crosslane_translate::model::ModelRoute {
+                original: local.to_owned(),
+                mapped: local.to_owned(),
+                rule: None,
+                rule_index: None,
+            },
+            crosslane_pool::RouteRequest {
+                source: local.to_owned(),
+                service: service.map(|s| s.id.clone()).unwrap_or_default(),
+                key: key.and_then(|k| k.id.clone()).unwrap_or_default(),
+                ..Default::default()
+            },
+            Some(reason),
+        ),
+    };
+    let (mut preview, mut scores) = pool.explain_route(&mapping.mapped, &ids, &route).await;
+    let denied = denied.or_else(|| {
+        (config.unqualified_model(&mapping.mapped) != mapping.mapped).then_some("cross_provider")
+    });
+    let default = config.features.default_model_id.trim();
+    let used_default = denied.is_none()
+        && active
+        && preview.absent
+        && route.group.is_none()
+        && route.failover.is_none()
+        && !default.is_empty()
+        && default != mapping.mapped;
+    if used_default {
+        (preview, scores) = pool.explain_route(default, &ids, &route).await;
+    }
+    if let Some(reason) = denied {
+        preview = crosslane_pool::RoutePreview {
+            reason: reason.to_owned(),
+            ..Default::default()
+        };
+        for score in &mut scores {
+            score.eligible = false;
+            score.reason = reason.to_owned();
+            score.score = f64::INFINITY;
+        }
+    } else if preview.transferred {
+        // A single path is selected. Do not add spare primary slots to
+        // available backup capacity when both are currently compatible.
+        for score in &mut scores {
+            if score.eligible && score.reason != "transfer_available" {
                 score.eligible = false;
-                score.reason = "model_disabled".into();
+                score.reason = "primary_not_selected".into();
+                score.score = f64::INFINITY;
             }
-            PoolAccountView {
-                account_name: account_names
-                    .get(&score.account_id)
-                    .cloned()
-                    .unwrap_or_default(),
-                score,
+        }
+    }
+    Ok(KiroInspection {
+        accounts,
+        route,
+        mapping,
+        preview,
+        scores,
+        used_default,
+        scoped: service.is_some() || key.is_some(),
+    })
+}
+
+async fn handle_pool(state: &Arc<AppState>, params: serde_json::Value) -> Handled {
+    let params: PoolParams = parse_params(if params.is_null() {
+        serde_json::json!({})
+    } else {
+        params
+    })?;
+    let config = state.config.current();
+    let pool = state.pool();
+    let KiroInspection {
+        accounts,
+        route,
+        mapping,
+        preview,
+        scores,
+        used_default,
+        scoped,
+    } = inspect_kiro(state, &config, &params).await?;
+    let account_names = accounts
+        .iter()
+        .map(|a| (a.id.as_str(), a.display_name()))
+        .collect::<HashMap<_, _>>();
+    let mut schedule = pool.schedule_snapshot(&preview.model);
+    if scoped {
+        // Global rotation plans and fault scopes can contain identities or
+        // rule names from other services. Return only scoped account facts.
+        if let Some(view) = &mut schedule {
+            let mut rows = view["accounts"].take();
+            if let Some(rows) = rows.as_array_mut() {
+                rows.retain(|row| {
+                    row["account_id"]
+                        .as_str()
+                        .is_some_and(|id| account_names.contains_key(id))
+                });
             }
+            *view = serde_json::json!({"mode":view["mode"], "accounts":rows, "scoped":true});
+        }
+    }
+    let scores = scores
+        .into_iter()
+        .map(|score| PoolAccountView {
+            ready: score.eligible && score.reason != "at_capacity",
+            account_name: if scoped || schedule.is_some() {
+                String::new()
+            } else {
+                account_names
+                    .get(score.account_id.as_str())
+                    .copied()
+                    .unwrap_or_default()
+                    .to_owned()
+            },
+            score,
         })
         .collect::<Vec<_>>();
-    let pool_config = state.runtime_config_snapshot().pool;
+    let pool_config = &config.pool;
+    let ready = scores.iter().filter(|s| s.ready).count();
+    let simulated = schedule.as_ref().is_some_and(|s| s["mode"] == "observe");
     to_value(serde_json::json!({
+        "scheduling_schema":4,
+        "schedule":schedule,
+        "preview": preview,
+        "simulated":simulated,
+        "ready_accounts":ready,
         "model": params.model,
+        "mapped_model":mapping.mapped,
+        "mapping_rule":if preview.transferred { &route.failover } else { &mapping.rule },
+        "target_account_group":preview.group.or(route.group),
+        "failover":route.failover,
+        "service_id":route.service,
+        "api_key_id":route.key,
+        "used_default":used_default,
         "queued": pool.queued(),
         "accounts": scores,
         "scoring": {
@@ -1353,45 +1576,22 @@ async fn handle_models(state: &Arc<AppState>) -> Handled {
     to_value(output)
 }
 
-#[derive(serde::Deserialize)]
-struct ModelResolveParams {
-    model: String,
-    api_key: Option<String>,
-}
-
 async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) -> Handled {
-    let params: ModelResolveParams = parse_params(params)?;
-    let input_model = params.model.trim();
-    if input_model.is_empty() {
+    if !params["model"].is_string() {
         return Err(RpcError::bad_params("model must not be empty"));
     }
+    let params: PoolParams = parse_params(params)?;
     let config = state.config.current();
-    let api_key_id = params
-        .api_key
-        .as_deref()
-        .map(|selector| {
-            index_by_id_or_name(&config.api_key, selector, |key| {
-                (key.id.as_deref(), Some(key.name.as_str()))
-            })
-            .and_then(|index| config.api_key.get(index))
-            .and_then(|key| key.id.clone())
-            .ok_or_else(|| RpcError::bad_params(format!("API key not found: {selector}")))
-        })
-        .transpose()?;
-    let initial_route = crosslane_translate::model::map_model(
-        input_model,
-        &config.model_mapping,
-        api_key_id.as_deref(),
-        None,
-        "",
-    );
-    let pool = state.pool();
-    let mut accounts = pool
-        .snapshot()
-        .await
-        .into_iter()
-        .filter(|account| account.enabled)
-        .collect::<Vec<_>>();
+    let KiroInspection {
+        mut accounts,
+        route: policy,
+        mapping: initial_route,
+        preview,
+        scores,
+        used_default: initial_default,
+        scoped,
+    } = inspect_kiro(state, &config, &params).await?;
+    accounts.retain(|account| account.enabled);
     accounts.sort_by(|left, right| {
         compare_account_identity(
             left.display_name(),
@@ -1400,28 +1600,75 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
             &right.id,
         )
     });
-    if accounts.is_empty() {
+    let managed = config.pool.untagged.as_ref().is_some_and(|p| p.executing());
+    if accounts.is_empty() && !managed && !scoped {
         return Err(RpcError::bad_params(
             "no enabled account for model resolution",
         ));
     }
-
+    let pool = state.pool();
+    let by_id = scores
+        .iter()
+        .map(|row| (row.account_id.as_str(), row))
+        .collect::<HashMap<_, _>>();
+    let key = config
+        .api_key
+        .iter()
+        .find(|key| key.id.as_deref() == Some(&policy.key));
     let mut results = Vec::with_capacity(accounts.len());
     for account in accounts {
-        let account_name = account.display_name().to_owned();
+        let account_name = if scoped || managed {
+            String::new()
+        } else {
+            account.display_name().to_owned()
+        };
         let health = effective_account_health(&pool, &account, &config.pool).await;
-        let schedulable = health == "available";
-        let remaining = account
-            .usage
-            .as_ref()
-            .and_then(|usage| remaining_credit_percent(usage, &config.pool));
-        let route = crosslane_translate::model::map_model(
-            input_model,
-            &config.model_mapping,
-            api_key_id.as_deref(),
-            remaining,
-            "",
-        );
+        let score = by_id.get(account.id.as_str()).copied();
+        let protected = managed
+            && (policy.group.is_some()
+                || policy.failover.is_some()
+                || config.pool.schedules(&account.tags));
+        let mut schedulable = if managed {
+            score.is_some_and(|row| row.eligible && row.reason != "at_capacity")
+        } else {
+            health == "available"
+        };
+        let context = crosslane_translate::model::ModelMappingContext {
+            provider_id: "kiro",
+            service_id: (!policy.service.is_empty()).then_some(&policy.service),
+            api_key_id: (!policy.key.is_empty()).then_some(&policy.key),
+            remaining_percent: account
+                .usage
+                .as_ref()
+                .and_then(|u| remaining_credit_percent(u, &config.pool)),
+        };
+        // Only an account-dependent rule can supersede the initial draw.
+        let credit_rule = if policy.group.is_none() && policy.failover.is_none() {
+            crosslane_translate::model::first_mapping(
+                &policy.source,
+                &config.model_mapping,
+                context,
+                false,
+            )
+            .map(|i| &config.model_mapping[i])
+            .filter(|r| r.max_remaining_credit_percent.is_some())
+        } else {
+            None
+        };
+        let mut route = initial_route.clone();
+        if let Some(rule) = credit_rule {
+            route = crosslane_translate::model::map_model_with_groups(
+                &policy.source,
+                std::slice::from_ref(rule),
+                context,
+                "",
+                false,
+            );
+            route.mapped = policy.root.freeze_mapping(rule, &route.mapped);
+        } else if preview.transferred {
+            route.mapped.clone_from(&preview.model);
+            route.rule.clone_from(&policy.failover);
+        }
         let runtime = pool.get(&account.id).await;
         let cached_runtime = if let Some(runtime) = runtime.as_ref() {
             runtime.has_model_cache().await.then_some(runtime)
@@ -1431,6 +1678,8 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
         let cache_loaded = cached_runtime.is_some();
         let (available_models, model_source) = if let Some(runtime) = cached_runtime {
             (runtime.supported_models().await, "account_cache")
+        } else if protected {
+            (Vec::new(), "verified_catalog")
         } else {
             (
                 crosslane_kiro::static_models_for_account(&account)
@@ -1440,34 +1689,54 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
                 "static_catalog",
             )
         };
-        let mut resolved_model =
-            crosslane_translate::model::resolve_dynamic_model(&route.mapped, &available_models);
-        let mut used_default = false;
-        if resolved_model.is_none()
-            && cache_loaded
-            && !config.features.default_model_id.trim().is_empty()
-        {
-            resolved_model = crosslane_translate::model::resolve_dynamic_model(
-                &config.features.default_model_id,
-                &available_models,
-            );
-            used_default = resolved_model.is_some();
-        }
-        let mut error = resolved_model.is_none().then(|| {
-            if config.features.default_model_id.trim().is_empty() || !cache_loaded {
-                format!(
-                    "model '{}' is not present in this account's {model_source}",
-                    route.mapped
-                )
+        let mut used_default = initial_default && credit_rule.is_none();
+        let mut error = None;
+        let mut resolved_model = if protected {
+            if !schedulable {
+                error = Some(
+                    score
+                        .map_or(preview.reason.as_str(), |row| row.reason.as_str())
+                        .to_owned(),
+                );
+                None
+            } else if let Some(rule) = credit_rule {
+                // Match the real quota remap's same-identity reacquisition.
+                let mut remap = policy.clone();
+                remap.legacy_mapping = Some(rule.name.clone());
+                remap.legacy_credit = context.remaining_percent;
+                let result = pool
+                    .preview_route(
+                        &route.mapped,
+                        &std::collections::HashSet::from([account.id.clone()]),
+                        &remap,
+                    )
+                    .await;
+                if result.eligible == 0 || result.reason != "available" {
+                    error = Some(result.reason);
+                    None
+                } else {
+                    Some(result.model)
+                }
             } else {
-                format!(
-                    "model '{}' and default model '{}' are not present in this account's model cache",
-                    route.mapped, config.features.default_model_id
-                )
+                Some(preview.model.clone())
             }
-        });
+        } else {
+            let mut model =
+                crosslane_translate::model::resolve_dynamic_model(&route.mapped, &available_models);
+            if model.is_none()
+                && cache_loaded
+                && !config.features.default_model_id.trim().is_empty()
+            {
+                model = crosslane_translate::model::resolve_dynamic_model(
+                    &config.features.default_model_id,
+                    &available_models,
+                );
+                used_default = model.is_some();
+            }
+            model
+        };
         if [
-            Some(input_model),
+            Some(policy.source.as_str()),
             Some(route.mapped.as_str()),
             resolved_model.as_deref(),
         ]
@@ -1476,46 +1745,95 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
         .any(|model| config.is_model_disabled(model))
         {
             resolved_model = None;
-            error = Some("model_disabled: model is globally disabled".into());
+            error = Some("model_disabled".to_owned());
+        } else if matches!(
+            preview.reason.as_str(),
+            "model_unauthorized" | "cross_provider" | "policy_changed"
+        ) || resolved_model.as_deref().is_some_and(|id| {
+            key.is_some_and(|key| {
+                !key.allowed_models.is_empty()
+                    && !key.allowed_models.iter().any(|pattern| {
+                        crosslane_translate::model::model_glob_matches(pattern, id)
+                            || crosslane_translate::model::model_glob_matches(
+                                pattern,
+                                &format!("kiro/{id}"),
+                            )
+                    })
+            })
+        }) {
+            resolved_model = None;
+            error = Some("model_unauthorized".to_owned());
+        }
+        if resolved_model.is_none() {
+            if managed || scoped {
+                schedulable = false;
+            }
+            error.get_or_insert_with(|| "model_unavailable".to_owned());
         }
         results.push(ModelResolutionAccount {
             account_id: account.id,
             account_name,
             health,
             schedulable,
-            mapped_model: route.mapped,
-            mapping_rule: route.rule,
+            mapped_model: if preview.transferred && schedulable {
+                preview.model.clone()
+            } else {
+                route.mapped
+            },
+            mapping_rule: if preview.transferred && schedulable {
+                policy.failover.clone()
+            } else {
+                route.rule
+            },
             resolved_model,
-            used_default,
+            used_default: used_default && schedulable,
             model_source: model_source.into(),
             available_model_count: available_models.len(),
             error,
         });
     }
-
     let possible_models = results
         .iter()
-        .filter(|account| account.schedulable)
-        .filter_map(|account| account.resolved_model.clone())
-        .collect::<std::collections::BTreeSet<_>>()
+        .filter(|a| a.schedulable)
+        .filter_map(|a| a.resolved_model.clone())
+        .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
     let resolved_model = (possible_models.len() == 1).then(|| possible_models[0].clone());
     let matched_accounts = results
         .iter()
-        .filter(|account| account.schedulable && account.resolved_model.is_some())
+        .filter(|a| a.schedulable && a.resolved_model.is_some())
         .count();
-    let schedulable_accounts = results.iter().filter(|account| account.schedulable).count();
-    to_value(ModelResolutionResult {
-        input_model: input_model.into(),
-        mapped_model: initial_route.mapped,
-        mapping_rule: initial_route.rule,
+    let total_accounts = results.iter().filter(|a| a.schedulable).count();
+    let mut output = to_value(ModelResolutionResult {
+        input_model: params.model,
+        mapped_model: if preview.transferred {
+            preview.model.clone()
+        } else {
+            initial_route.mapped
+        },
+        mapping_rule: if preview.transferred {
+            policy.failover.clone()
+        } else {
+            initial_route.rule
+        },
         resolved_model,
         possible_models,
         matched_accounts,
-        total_accounts: schedulable_accounts,
+        total_accounts,
         accounts: results,
-    })
+    })?;
+    if managed || scoped {
+        output["available"] = (matched_accounts > 0).into();
+        output["service_id"] = policy.service.into();
+        output["api_key_id"] = policy.key.into();
+        output["target_account_group"] = serde_json::json!(preview.group.or(policy.group));
+        output["failover"] = serde_json::json!(policy.failover);
+        if managed {
+            output["preview"] = serde_json::json!(preview);
+        }
+    }
+    Ok(output)
 }
 
 fn sort_models_for_display(models: &mut [crosslane_kiro::ModelInfo]) {

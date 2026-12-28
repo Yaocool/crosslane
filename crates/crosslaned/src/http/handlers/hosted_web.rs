@@ -13,6 +13,7 @@ use axum::Json;
 use bytes::BytesMut;
 use crosslane_core::client_context::ClientContext;
 use crosslane_core::provider::ProviderId;
+use crosslane_pool::{RequestBudget, RouteRequest};
 use crosslane_translate::responses::{is_responses_web_search, RESPONSES_WEB_SEARCH_TOOL};
 use crosslane_translate::{responses_to_openai, ResponsesRequest, WebSearchResults};
 use futures::StreamExt;
@@ -242,7 +243,12 @@ pub(super) fn handle(
             )
         });
         let (sender, receiver) = mpsc::channel(32);
-        let operation = execute(
+        // For SSE, execute is polled by the response body after the outer
+        // request middleware has returned. Keep the same task-local budget for
+        // every generation, hosted tool and continuation. Box the multi-round
+        // operation before moving it into the task-local future: it contains
+        // another HTTP exchange and must not be copied onto the worker stack.
+        let operation = RequestBudget::default().scope(Box::pin(execute(
             service,
             trace,
             path,
@@ -255,7 +261,7 @@ pub(super) fn handle(
             body,
             declaration,
             streaming.then_some(sender),
-        );
+        )));
         if streaming {
             let operation = async move {
                 operation.await.map_err(|mut error| {
@@ -326,6 +332,7 @@ async fn execute(
             connection.clone(),
             admission.clone(),
             &mut context,
+            Some(sender.is_some()),
         ))
         .await
         .map_err(|error| {
@@ -504,7 +511,7 @@ async fn execute(
                 sender.send(json!({"type":"response.output_item.added","output_index":index,"item":item})).await.map_err(|_| invalid("client disconnected"))?;
                 sender.send(json!({"type":"response.web_search_call.searching","output_index":index,"item_id":id})).await.map_err(|_| invalid("client disconnected"))?;
             }
-            let results = search(&service, key.as_ref(), &declaration, query)
+            let results = search(&service, &route, key.as_ref(), &declaration, query)
                 .await
                 .map_err(|error| unsupported_search(&error.message))?;
             store_replay(
@@ -548,6 +555,7 @@ async fn execute(
 
 async fn search(
     service: &ServiceHttpState,
+    route: &SelectedProviderRoute,
     key: Option<&AuthenticatedApiKey>,
     declaration: &Value,
     query: &str,
@@ -576,6 +584,10 @@ async fn search(
         .pool()
         .matching_account_ids(|account| {
             scoped.includes_provider_account(&backend, &account.id, &account.tags)
+                && route
+                    .account_ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&account.id))
         })
         .await;
     let mut ordered_ids = ids.iter().cloned().collect::<Vec<_>>();
@@ -598,10 +610,31 @@ async fn search(
         return cache.get(&cache_key).filter(|(time, _)| time.elapsed() < Duration::from_secs(300)).map(|(_, results)| results.clone())
             .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "No cached web search result is available; request external_web_access:true for a live search", ErrorFormat::OpenAi));
     }
+    let root = RequestBudget::default();
+    let model = if config
+        .pool
+        .untagged
+        .as_ref()
+        .is_some_and(|cfg| cfg.executing())
+    {
+        root.locked_model()
+            .unwrap_or_else(|| route.upstream_model.clone())
+    } else {
+        String::new()
+    };
+    let search_route = RouteRequest {
+        service: service.service.id.clone(),
+        key: key.map_or_else(String::new, |key| key.id.clone()),
+        source: route.original_model.clone(),
+        auxiliary: true,
+        exact_model: !model.is_empty(),
+        root,
+        ..RouteRequest::default()
+    };
     let lease = service
         .app
         .pool()
-        .acquire_scoped_excluding("", 0.0, &ids, &HashSet::new())
+        .acquire_routed(&model, 0.0, &ids, &HashSet::new(), &search_route)
         .await
         .map_err(|error| {
             ApiError::new(

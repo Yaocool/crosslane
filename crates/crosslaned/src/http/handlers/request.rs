@@ -1,3 +1,4 @@
+use super::kiro_route;
 use super::{
     apply_context_management_edits, authenticate, claude_loaded_tools,
     claude_pending_server_tool_uses, claude_to_kiro, claude_validation_error,
@@ -20,7 +21,6 @@ use super::{
     StreamProtocol, TranslationOptions, UpstreamExecution, Url, Uuid, Value,
 };
 use crosslane_core::provider::ProviderProtocol;
-use crosslane_translate::model::{map_model_for_provider, ModelMappingContext, ModelRoute};
 use crosslane_translate::{
     error::log_model, responses_to_openai, ResponsesRequest, WebSearchDomainFilter,
 };
@@ -82,18 +82,14 @@ async fn handle_claude_with_context(
         &service.service,
         &body,
     );
-    let authenticated_key = authenticate(
-        &state,
-        &service.allowed_api_key_ids,
-        &headers,
-        ErrorFormat::Claude,
-    )
-    .map_err(|error| error.with_provider_id_if_empty(&provider_hint))?;
+    let authenticated_key = authenticate(&service, &headers, ErrorFormat::Claude)
+        .map_err(|error| error.with_provider_id_if_empty(&provider_hint))?;
     enforce_claude_user_agent(&service, &headers, authenticated_key.as_ref())
         .map_err(|error| error.with_provider_id_if_empty(&provider_hint))?;
     let plan = super::provider_balance::plan(
         &service,
         authenticated_key.as_ref(),
+        &headers,
         &body,
         ProviderProtocol::ClaudeMessages,
         ErrorFormat::Claude,
@@ -198,6 +194,38 @@ async fn handle_claude_route(
         provider_route.enable_model_fallback = false;
         provider_route.web_search_operation = true;
     }
+    let (class, can_reselect) = kiro_route::classify(
+        &service,
+        &provider_route,
+        authenticated_key.as_ref(),
+        ProviderProtocol::ClaudeMessages,
+        &headers,
+        client_context,
+        Some(&body),
+    );
+    drop(body);
+    let original = if can_reselect {
+        match Box::pin(handle_claude_route_inner(
+            service.clone(),
+            trace_id.clone(),
+            path.clone(),
+            headers.clone(),
+            provider_route.clone(),
+            authenticated_key.clone(),
+            connection_guard.clone(),
+            admission_guard.clone(),
+            client_context,
+            class.clone(),
+            None,
+        ))
+        .await
+        {
+            Err(error) if error.log_context.original.is_some() => error.log_context.original,
+            result => return result,
+        }
+    } else {
+        None
+    };
     let response = Box::pin(handle_claude_route_inner(
         service,
         trace_id,
@@ -208,6 +236,8 @@ async fn handle_claude_route(
         connection_guard,
         admission_guard,
         client_context,
+        class,
+        original,
     ))
     .await;
     if search_request {
@@ -234,6 +264,8 @@ async fn handle_claude_route_inner(
     connection_guard: crate::state::AdmissionGuard,
     admission_guard: crate::state::AdmissionGuard,
     client_context: &crosslane_core::client_context::ClientContext,
+    class: String,
+    original: Option<Box<kiro_route::Original>>,
 ) -> Result<Response, ApiError> {
     let state = Arc::clone(&service.app);
     let started = Instant::now();
@@ -291,10 +323,11 @@ async fn handle_claude_route_inner(
     }
     let lock_kiro_mapping = provider_route.lock_kiro_mapping;
     let locked_original_model = provider_route.original_model.clone();
-    let locked_upstream_model = provider_route.upstream_model.clone();
-    let locked_mapping_name = provider_route.mapping_rule.clone();
-    let account_ids = provider_route.account_ids.clone();
-    let body = provider_route.body;
+    let account_ids = original
+        .as_ref()
+        .map(|retry| Arc::clone(&retry.accounts))
+        .or_else(|| provider_route.account_ids.clone());
+    let body = provider_route.body.clone();
     // Only the Kiro path consults the pool, so resolve the service's account
     // scope after the non-Kiro providers have returned.
     let account_ids = match account_ids {
@@ -352,6 +385,42 @@ async fn handle_claude_route_inner(
         .is_some_and(is_claude_user_agent);
     let context_input_estimate = estimate_context_management_input_tokens(&request);
     let context_edit_stats = apply_context_management_edits(&mut request, context_input_estimate);
+    // Native requests cannot occupy reserved Claude capacity while
+    // downloading attachments. The lease rechecks the actual group later.
+    let config = state.config.current();
+    let current = service.current_service();
+    let scope = kiro_route::Scope {
+        state: &state,
+        config: &config,
+        service: &current,
+        key: authenticated_key.as_ref(),
+        accounts: &account_ids,
+        format: ErrorFormat::Claude,
+    };
+    let kiro_route::Plan {
+        mapping: route,
+        request: mut policy,
+    } = if let Some(original) = original {
+        original.plan
+    } else {
+        scope
+            .plan_classified(
+                &provider_route,
+                &request.model,
+                class,
+                request.stream,
+                &headers,
+                client_context,
+                replay_applied.is_some() || compact_boundary_applied,
+            )
+            .await?
+    };
+    policy.prefer_long_shift |= request.messages.len() > 1
+        || !request.tools.is_empty()
+        || request.max_tokens >= super::DEFAULT_OUTPUT_TOKEN_ESTIMATE;
+    scope
+        .admit(&admission_guard, &route.mapped, &policy)
+        .await?;
     let attachment_guards = hydrate_claude_attachments(&state, &mut request).await?;
     // Hydration rewrites URL sources into base64 sources and can infer a
     // document title. Validate the effective wire input again so a remote
@@ -397,7 +466,6 @@ async fn handle_claude_route_inner(
             "replayed a verified compaction checkpoint omitted by the client"
         );
     }
-    let config = state.config.current();
     let original_tool_count = request.tools.len();
     let client_compaction =
         claude_code && crosslane_translate::prepare_claude_code_compaction(&mut request);
@@ -408,6 +476,9 @@ async fn handle_claude_route_inner(
         client_compaction,
     );
     if client_compaction {
+        policy.class.clear();
+        policy.target = None;
+        policy.prefer_long_shift = true;
         tracing::info!(
             event = "proxy.compaction.client_summary_prepared",
             trace_id = %trace_id,
@@ -474,27 +545,15 @@ async fn handle_claude_route_inner(
         .unwrap_or(0);
     let max_tool_search_operations = config.features.tool_search_max_operations.clamp(1, 256);
     let web_tool_names = claude_web_tool_names(&request);
-    let route = if lock_kiro_mapping {
-        ModelRoute {
-            original: locked_original_model,
-            mapped: locked_upstream_model,
-            rule: locked_mapping_name,
-            rule_index: None,
-        }
-    } else {
-        map_model_for_provider(
-            &request.model,
-            &config.model_mapping,
-            ModelMappingContext {
-                provider_id: "kiro",
-                service_id: Some(&service.service.id),
-                api_key_id: key_id.as_deref(),
-                remaining_percent: None,
-            },
-            "",
-        )
-    };
-    let locked_mapping_rule = lock_kiro_mapping.then_some(route.rule.as_deref()).flatten();
+    if policy.group.is_some() || policy.failover.is_some() {
+        request.model.clone_from(&locked_original_model);
+    }
+    drop(provider_route);
+
+    let allow_model_fallback = allow_model_fallback && !policy.exact_model;
+    let locked_mapping_rule = (lock_kiro_mapping || policy.group.is_some())
+        .then_some(route.rule.as_deref())
+        .flatten();
     let mut options = TranslationOptions::new(route.mapped.clone(), "AI_EDITOR");
     options.enable_request_redaction = config.features.enable_request_redaction;
     options.enhance_system_prompt = config.features.enhance_system_prompt && !client_compaction;
@@ -576,6 +635,8 @@ async fn handle_claude_route_inner(
         && config.context.auto_compact_on_overflow
         && !client_compaction
     {
+        policy.root.disable_transfer();
+        policy.target = None;
         // Admission is a byte budget. Account-dependent model resolution below
         // remains responsible for deciding the actual token window.
         let maximum = context_maximum(&state, true, &route.mapped);
@@ -595,6 +656,7 @@ async fn handle_claude_route_inner(
         let run = run_compaction(
             &state,
             CompactionRequest {
+                route: policy.clone(),
                 trace_id: &trace_id,
                 client_context: Some(client_context),
                 key_id: key_id.as_deref(),
@@ -763,11 +825,23 @@ async fn handle_claude_route_inner(
             Some(
                 state
                     .pool()
-                    .acquire_scoped_excluding(
-                        "",
+                    .acquire_routed(
+                        if policy.group.is_some()
+                            || policy.failover.is_some()
+                            || config
+                                .pool
+                                .untagged
+                                .as_ref()
+                                .is_some_and(|cfg| cfg.executing())
+                        {
+                            &route.mapped
+                        } else {
+                            ""
+                        },
                         0.0,
                         &account_ids,
                         &std::collections::HashSet::new(),
+                        &policy,
                     )
                     .await
                     .map_err(|error| {
@@ -777,6 +851,14 @@ async fn handle_claude_route_inner(
         } else {
             None
         };
+        if search_lease.as_ref().is_some_and(|lease| {
+            !admission_guard.classify(
+                &config,
+                lease.group() == Some(crosslane_core::config::AccountGroup::Claude),
+            )
+        }) {
+            return Err(ApiError::overloaded(ErrorFormat::Claude));
+        }
         let mut resumed_web_search_uses = 0u32;
         for tool_use in pending_web_searches {
             let query = tool_use
@@ -894,9 +976,11 @@ async fn handle_claude_route_inner(
     // Account-dependent rules, weighted choices, aliases, and default-model
     // resolution must finish before token-window compaction or rejection.
     let preflight_started = Instant::now();
-    let selected = prepare_upstream(
+    let mut selected = prepare_upstream(
         &state,
         &account_ids,
+        &policy,
+        &admission_guard,
         &trace_id,
         &route.mapped,
         &request.model,
@@ -912,9 +996,49 @@ async fn handle_claude_route_inner(
         &payload,
     )
     .await
-    .map_err(|error| upstream_error(error, ErrorFormat::Claude))?;
+    .map_err(|error| {
+        kiro_route::preflight_error(error, ErrorFormat::Claude, &policy, &route, &account_ids)
+    })?;
     let preflight_finished = Instant::now();
+    // Account-scoped credit rules can replace the initial mapping. Preserve
+    // their authorization across summary work and subsequent reacquisition.
+    policy.clone_from(selected.lease.route());
     let resolved_model = selected.kiro_model.clone();
+    let transferred = selected.lease.transferred();
+    // Compaction can release the initial permit. Keep its exact target and
+    // group when reacquiring, including an approved default or credit rule.
+    let initial_group = selected.lease.group();
+    let initial_rule = selected.model_mapping_rule.clone();
+    let dispatch_model = if initial_group.is_some() && !transferred {
+        resolved_model.as_str()
+    } else {
+        &route.mapped
+    };
+    let locked_mapping_rule = if initial_group.is_some() {
+        initial_rule.as_deref().or(locked_mapping_rule)
+    } else {
+        locked_mapping_rule
+    };
+    if transferred {
+        options.model_id.clone_from(&resolved_model);
+        options.additional_model_request_fields_schema = state
+            .resolved_model_info(&resolved_model)
+            .and_then(|info| info.additional_model_request_fields_schema);
+        selected.payload = claude_to_kiro(&request, &options);
+        prepare_kiro_payload(
+            &mut selected.payload,
+            "request-preparation",
+            "conditional Claude transfer",
+        )
+        .map_err(|error| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error.message,
+                ErrorFormat::Claude,
+            )
+        })?;
+        state.prepare_model_request(&mut selected.payload);
+    }
     payload = selected.payload.clone();
     let mut prepared = Some(selected);
     let thinking_allowed = state
@@ -974,7 +1098,29 @@ async fn handle_claude_route_inner(
         config.context.auto_compact_on_overflow || client_compaction,
         compaction_decision,
     );
+    if transferred
+        && (compaction_decision.is_some()
+            || !kiro_route::transfer_fits(
+                &state,
+                &resolved_model,
+                input_tokens,
+                Some(request.max_tokens),
+            ))
+    {
+        return Err(kiro_route::before_send(
+            upstream_error(
+                ExecuteError::Pool(crosslane_pool::PoolError::RouteChanged),
+                ErrorFormat::Claude,
+            ),
+            &policy,
+            &route,
+            &account_ids,
+        ));
+    }
     if let Some(decision) = compaction_decision {
+        policy.target = None;
+        policy.group = initial_group.or(policy.group);
+        policy.root.disable_transfer();
         // The summary may use this same single-concurrency account. Release
         // its slot first; dispatch rechecks any new target after compaction.
         drop(prepared.take());
@@ -998,6 +1144,7 @@ async fn handle_claude_route_inner(
         let run = run_compaction(
             &state,
             CompactionRequest {
+                route: policy.clone(),
                 trace_id: &trace_id,
                 client_context: Some(client_context),
                 key_id: key_id.as_deref(),
@@ -1084,8 +1231,19 @@ async fn handle_claude_route_inner(
         &payload,
     )
     .await?;
-    let mut estimate = estimated_credits(input_tokens, request.max_tokens, &config.pool);
-    let reservation = reserve_credits(&state, key_id.as_deref(), estimate, ErrorFormat::Claude)?;
+    let base_estimate = estimated_credits(input_tokens, request.max_tokens, &config.pool);
+    let mut estimate = kiro_route::transfer_estimate(&config, &policy, transferred, base_estimate);
+    let reservation = reserve_credits(&state, key_id.as_deref(), estimate, ErrorFormat::Claude)
+        .map_err(|error| {
+            kiro_route::reservation_error(
+                error,
+                prepared.as_ref().map(|p| &p.lease),
+                estimate > base_estimate,
+                &policy,
+                &route,
+                &account_ids,
+            )
+        })?;
     tracing::info!(
         event = "proxy.request.prepared",
         trace_id = %trace_id,
@@ -1115,8 +1273,10 @@ async fn handle_claude_route_inner(
     let first_execution = execute_upstream(
         &state,
         &account_ids,
+        &policy,
+        Some(&admission_guard),
         &trace_id,
-        &route.mapped,
+        dispatch_model,
         &request.model,
         key_id.as_deref(),
         &allowed_models,
@@ -1139,6 +1299,20 @@ async fn handle_claude_route_inner(
     .await;
     let (execution, reservation) = match first_execution {
         Ok(execution) => (execution, reservation),
+        Err(error) if transferred => {
+            // Compaction and switched-model retries after submission would
+            // replay the request. Only a definitely unsent attempt may return.
+            let unsent = matches!(
+                error,
+                ExecuteError::Pool(crosslane_pool::PoolError::RouteChanged)
+            );
+            let error = upstream_error(error, ErrorFormat::Claude);
+            return Err(if unsent {
+                kiro_route::before_send(error, &policy, &route, &account_ids)
+            } else {
+                error
+            });
+        }
         Err(error) if config.context.auto_compact_on_overflow || client_compaction => {
             let retry_plan = match &error {
                 ExecuteError::ContextLimit(limit) => {
@@ -1162,6 +1336,9 @@ async fn handle_claude_route_inner(
             let Some((decision, previous_attempts, upstream_rejected)) = retry_plan else {
                 return Err(upstream_error(error, ErrorFormat::Claude));
             };
+            policy.group = initial_group.or(policy.group);
+            policy.target = None;
+            policy.root.disable_transfer();
             drop(reservation);
             let summary_model = if config.context.compaction_summary_model.trim().is_empty() {
                 route.mapped.as_str()
@@ -1174,6 +1351,7 @@ async fn handle_claude_route_inner(
                     artifact,
                     &decision,
                     Some(&CompactionRequest {
+                        route: policy.clone(),
                         trace_id: &trace_id,
                         client_context: Some(client_context),
                         key_id: key_id.as_deref(),
@@ -1194,6 +1372,7 @@ async fn handle_claude_route_inner(
                 run_compaction(
                     &state,
                     CompactionRequest {
+                        route: policy.clone(),
                         trace_id: &trace_id,
                         client_context: Some(client_context),
                         key_id: key_id.as_deref(),
@@ -1281,11 +1460,14 @@ async fn handle_claude_route_inner(
                 upstream_overflow_retry = upstream_rejected,
                 "request context replanned for automatic overflow retry"
             );
+            policy.retry = upstream_rejected;
             let retry_execution = execute_upstream(
                 &state,
                 &account_ids,
+                &policy,
+                Some(&admission_guard),
                 &trace_id,
-                &route.mapped,
+                dispatch_model,
                 &request.model,
                 key_id.as_deref(),
                 &allowed_models,
@@ -1569,13 +1751,8 @@ async fn handle_openai_with_context(
         &service.service,
         &body,
     );
-    let authenticated_key = authenticate(
-        &state,
-        &service.allowed_api_key_ids,
-        &headers,
-        ErrorFormat::OpenAi,
-    )
-    .map_err(|error| error.with_provider_id_if_empty(&provider_hint))?;
+    let authenticated_key = authenticate(&service, &headers, ErrorFormat::OpenAi)
+        .map_err(|error| error.with_provider_id_if_empty(&provider_hint))?;
     enforce_codex_user_agent(&service, &headers, authenticated_key.as_ref())
         .map_err(|error| error.with_provider_id_if_empty(&provider_hint))?;
     let protocol = if is_responses_path(&path) {
@@ -1586,6 +1763,7 @@ async fn handle_openai_with_context(
     let plan = super::provider_balance::plan(
         &service,
         authenticated_key.as_ref(),
+        &headers,
         &body,
         protocol,
         ErrorFormat::OpenAi,
@@ -1634,6 +1812,7 @@ async fn handle_openai_with_context(
                     connection,
                     admission,
                     &mut context,
+                    None,
                 ))
                 .await;
                 result
@@ -1656,11 +1835,86 @@ pub(super) async fn handle_openai_route(
     path: String,
     headers: HeaderMap,
     original_body: Bytes,
+    provider_route: SelectedProviderRoute,
+    authenticated_key: Option<crate::meter::AuthenticatedApiKey>,
+    connection_guard: crate::state::AdmissionGuard,
+    admission_guard: crate::state::AdmissionGuard,
+    client_context: &mut crosslane_core::client_context::ClientContext,
+    hosted_streaming: Option<bool>,
+) -> Result<Response, ApiError> {
+    // Do not hold a second guard for batched chat. Sequential candidates
+    // release the parent's only admission slot before entering independently.
+    let protocol = if is_responses_path(&path) {
+        ProviderProtocol::OpenAiResponses
+    } else {
+        ProviderProtocol::OpenAiChat
+    };
+    let (class, can_reselect) = kiro_route::classify(
+        &service,
+        &provider_route,
+        authenticated_key.as_ref(),
+        protocol,
+        &headers,
+        client_context,
+        None,
+    );
+    let original = if can_reselect {
+        match Box::pin(handle_openai_route_inner(
+            service.clone(),
+            trace_id.clone(),
+            path.clone(),
+            headers.clone(),
+            original_body.clone(),
+            provider_route.clone(),
+            authenticated_key.clone(),
+            connection_guard.clone(),
+            admission_guard.clone(),
+            client_context,
+            hosted_streaming,
+            class.clone(),
+            None,
+        ))
+        .await
+        {
+            Err(error) if error.log_context.original.is_some() => error.log_context.original,
+            result => return result,
+        }
+    } else {
+        None
+    };
+    Box::pin(handle_openai_route_inner(
+        service,
+        trace_id,
+        path,
+        headers,
+        original_body,
+        provider_route,
+        authenticated_key,
+        connection_guard,
+        admission_guard,
+        client_context,
+        hosted_streaming,
+        class,
+        original,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_openai_route_inner(
+    service: ServiceHttpState,
+    trace_id: String,
+    path: String,
+    headers: HeaderMap,
+    original_body: Bytes,
     mut provider_route: SelectedProviderRoute,
     authenticated_key: Option<crate::meter::AuthenticatedApiKey>,
     connection_guard: crate::state::AdmissionGuard,
     admission_guard: crate::state::AdmissionGuard,
     client_context: &mut crosslane_core::client_context::ClientContext,
+    hosted_streaming: Option<bool>,
+    class: String,
+    original: Option<Box<kiro_route::Original>>,
 ) -> Result<Response, ApiError> {
     let state = Arc::clone(&service.app);
     let started = Instant::now();
@@ -1734,10 +1988,11 @@ pub(super) async fn handle_openai_route(
     }
     let lock_kiro_mapping = provider_route.lock_kiro_mapping;
     let locked_original_model = provider_route.original_model.clone();
-    let locked_upstream_model = provider_route.upstream_model.clone();
-    let locked_mapping_name = provider_route.mapping_rule.clone();
-    let account_ids = provider_route.account_ids.clone();
-    let body = provider_route.body;
+    let account_ids = original
+        .as_ref()
+        .map(|retry| Arc::clone(&retry.accounts))
+        .or_else(|| provider_route.account_ids.clone());
+    let body = provider_route.body.clone();
     // Only the Kiro path consults the pool, so resolve the service's account
     // scope after the non-Kiro providers have returned.
     let account_ids = match account_ids {
@@ -1879,6 +2134,44 @@ pub(super) async fn handle_openai_route(
         request.tools.retain(|tool| tool.r#type != "web_search");
     }
     let openai_tools = openai_tool_identities(&request);
+    // Omission must survive through response formatting and continuations,
+    // not just the initial Kiro payload. Only credit estimates use a default.
+    let max_tokens = request.output_token_limit();
+    let current = service.current_service();
+    let scope = kiro_route::Scope {
+        state: &state,
+        config: &config,
+        service: &current,
+        key: authenticated_key.as_ref(),
+        accounts: &account_ids,
+        format: ErrorFormat::OpenAi,
+    };
+    let kiro_route::Plan {
+        mapping: route,
+        request: mut policy,
+    } = if let Some(original) = original {
+        original.plan
+    } else {
+        scope
+            .plan_classified(
+                &provider_route,
+                &request.model,
+                class,
+                // Hosted search always uses SSE between internal calls.
+                // The quality window must match the actual client contract.
+                hosted_streaming.unwrap_or(request.stream),
+                &headers,
+                client_context,
+                false,
+            )
+            .await?
+    };
+    policy.prefer_long_shift |= request.messages.len() > 1
+        || !request.tools.is_empty()
+        || max_tokens.unwrap_or_default() >= super::DEFAULT_OUTPUT_TOKEN_ESTIMATE;
+    scope
+        .admit(&admission_guard, &route.mapped, &policy)
+        .await?;
     let image_guards = hydrate_openai_attachments(&state, &mut request).await?;
     validate_openai(&request).map_err(|error| {
         ApiError::new(
@@ -1887,30 +2180,15 @@ pub(super) async fn handle_openai_route(
             ErrorFormat::OpenAi,
         )
     })?;
-    // Omission must survive through response formatting and continuations,
-    // not just the initial Kiro payload. Only credit estimates use a default.
-    let max_tokens = request.output_token_limit();
-    let route = if lock_kiro_mapping {
-        ModelRoute {
-            original: locked_original_model,
-            mapped: locked_upstream_model,
-            rule: locked_mapping_name,
-            rule_index: None,
-        }
-    } else {
-        map_model_for_provider(
-            &request.model,
-            &config.model_mapping,
-            ModelMappingContext {
-                provider_id: "kiro",
-                service_id: Some(&service.service.id),
-                api_key_id: key_id.as_deref(),
-                remaining_percent: None,
-            },
-            "",
-        )
-    };
-    let locked_mapping_rule = lock_kiro_mapping.then_some(route.rule.as_deref()).flatten();
+    if policy.group.is_some() || policy.failover.is_some() {
+        request.model.clone_from(&locked_original_model);
+    }
+    drop(provider_route);
+
+    let allow_model_fallback = allow_model_fallback && !policy.exact_model;
+    let locked_mapping_rule = (lock_kiro_mapping || policy.group.is_some())
+        .then_some(route.rule.as_deref())
+        .flatten();
     let mut options = TranslationOptions::new(route.mapped.clone(), "AI_EDITOR");
     options.enable_request_redaction = config.features.enable_request_redaction;
     options.enhance_system_prompt = config.features.enhance_system_prompt;
@@ -1943,7 +2221,7 @@ pub(super) async fn handle_openai_route(
         .resolved_model_info(&route.mapped)
         .and_then(|model| model.additional_model_request_fields_schema);
     let mut payload = openai_to_kiro(&request, &options);
-    let thinking_allowed = state
+    let mut thinking_allowed = state
         .prepare_model_request(&mut payload)
         .policy_allows_thinking();
     prepare_kiro_payload(
@@ -1958,28 +2236,24 @@ pub(super) async fn handle_openai_route(
             ErrorFormat::OpenAi,
         )
     })?;
-    let mut metrics = payload_metrics(&state.tokenizer, &payload)
-        .await
-        .map_err(|error| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error,
-                ErrorFormat::OpenAi,
-            )
-        })?;
-    let mut input_tokens = metrics.input_tokens;
     let mut prepared = None;
     let automatic_truncation = responses_options
         .as_ref()
         .is_some_and(ResponsesOptions::automatic_truncation);
-    if automatic_truncation {
-        payload
-            .model_request_intent
-            .get_or_insert_default()
-            .automatic_history_truncation = true;
+    if automatic_truncation || policy.target.is_some() {
+        if automatic_truncation {
+            policy.target = None;
+            policy.root.disable_transfer();
+            payload
+                .model_request_intent
+                .get_or_insert_default()
+                .automatic_history_truncation = true;
+        }
         let mut selected = prepare_upstream(
             &state,
             &account_ids,
+            &policy,
+            &admission_guard,
             &trace_id,
             &route.mapped,
             &request.model,
@@ -1995,52 +2269,109 @@ pub(super) async fn handle_openai_route(
             &payload,
         )
         .await
-        .map_err(|error| upstream_error(error, ErrorFormat::OpenAi))?;
-        payload = selected.payload.clone();
-        let original_history = payload.conversation_state.history.len();
-        input_tokens = super::truncate_context_if_requested(
-            &state,
-            &mut payload,
-            input_tokens,
-            false,
-            &selected.kiro_model,
-        )
-        .await
-        .map_err(|message| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                message,
-                ErrorFormat::OpenAi,
-            )
+        .map_err(|error| {
+            kiro_route::preflight_error(error, ErrorFormat::OpenAi, &policy, &route, &account_ids)
         })?;
-        if original_history != payload.conversation_state.history.len() {
-            tracing::info!(
-                trace_id,
-                removed_messages = original_history - payload.conversation_state.history.len(),
-                input_tokens,
-                "Responses history truncated to the resolved model window"
-            );
-        }
-        selected.payload = payload.clone();
-        metrics = payload_metrics(&state.tokenizer, &payload)
-            .await
+        if selected.lease.transferred() {
+            options.model_id.clone_from(&selected.kiro_model);
+            options.additional_model_request_fields_schema = state
+                .resolved_model_info(&selected.kiro_model)
+                .and_then(|info| info.additional_model_request_fields_schema);
+            selected.payload = openai_to_kiro(&request, &options);
+            prepare_kiro_payload(
+                &mut selected.payload,
+                "request-preparation",
+                "conditional OpenAI transfer",
+            )
             .map_err(|error| {
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    error,
+                    error.message,
                     ErrorFormat::OpenAi,
                 )
             })?;
+            thinking_allowed = state
+                .prepare_model_request(&mut selected.payload)
+                .policy_allows_thinking();
+        }
         prepared = Some(selected);
     }
+    // Preflight may change the wire model. Measure its final payload once,
+    // re-counting only when automatic truncation actually removes history.
+    let accounting_error = |error: String| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error,
+            ErrorFormat::OpenAi,
+        )
+    };
+    let mut metrics = payload_metrics(
+        &state.tokenizer,
+        prepared
+            .as_ref()
+            .map_or(&payload, |selected| &selected.payload),
+    )
+    .await
+    .map_err(accounting_error)?;
+    if let Some(selected) = prepared.as_mut() {
+        if automatic_truncation {
+            let original_history = selected.payload.conversation_state.history.len();
+            let input_tokens = super::truncate_context_if_requested(
+                &state,
+                &mut selected.payload,
+                metrics.input_tokens,
+                false,
+                &selected.kiro_model,
+            )
+            .await
+            .map_err(accounting_error)?;
+            let retained = selected.payload.conversation_state.history.len();
+            if retained != original_history {
+                tracing::info!(
+                    trace_id,
+                    removed_messages = original_history - retained,
+                    input_tokens,
+                    "Responses history truncated to the resolved model window"
+                );
+                metrics = payload_metrics(&state.tokenizer, &selected.payload)
+                    .await
+                    .map_err(accounting_error)?;
+            }
+        }
+        if selected.lease.transferred()
+            && !kiro_route::transfer_fits(
+                &state,
+                &selected.kiro_model,
+                metrics.input_tokens,
+                max_tokens,
+            )
+        {
+            return Err(kiro_route::before_send(
+                upstream_error(
+                    ExecuteError::Pool(crosslane_pool::PoolError::RouteChanged),
+                    ErrorFormat::OpenAi,
+                ),
+                &policy,
+                &route,
+                &account_ids,
+            ));
+        }
+    }
+    let mut input_tokens = metrics.input_tokens;
+    let measured = prepared
+        .as_ref()
+        .map_or(&payload, |selected| &selected.payload);
+    let transferred = prepared
+        .as_ref()
+        .is_some_and(|selected| selected.lease.transferred());
     let tool_tokens = metrics.tool_tokens;
     let payload_bytes = metrics.bytes;
     let diagnostics = RequestDiagnostics {
         client_context: Some(client_context.clone()),
         original_tool_count: request.tools.len(),
-        loaded_tool_count: loaded_tool_count(&payload),
+        loaded_tool_count: loaded_tool_count(measured),
         deferred_tool_count: 0,
-        loaded_tool_bytes: loaded_tool_bytes(&payload),
+        loaded_tool_bytes: loaded_tool_bytes(measured),
         catalog_bytes: 0,
         tool_tokens,
         payload_bytes,
@@ -2050,18 +2381,29 @@ pub(super) async fn handle_openai_route(
         &state,
         tool_tokens,
         payload_bytes,
-        loaded_tool_count(&payload),
+        diagnostics.loaded_tool_count,
         false,
         ErrorFormat::OpenAi,
     )?;
     // The dispatcher validates against the account's actual model. Checking
     // the provisional mapping here can reject input that its final target fits.
-    let estimate = estimated_credits(
+    let base_estimate = estimated_credits(
         input_tokens,
         max_tokens.unwrap_or(super::DEFAULT_OUTPUT_TOKEN_ESTIMATE),
         &config.pool,
     );
-    let reservation = reserve_credits(&state, key_id.as_deref(), estimate, ErrorFormat::OpenAi)?;
+    let estimate = kiro_route::transfer_estimate(&config, &policy, transferred, base_estimate);
+    let reservation = reserve_credits(&state, key_id.as_deref(), estimate, ErrorFormat::OpenAi)
+        .map_err(|error| {
+            kiro_route::reservation_error(
+                error,
+                prepared.as_ref().map(|p| &p.lease),
+                estimate > base_estimate,
+                &policy,
+                &route,
+                &account_ids,
+            )
+        })?;
     tracing::info!(
         event = "proxy.request.prepared",
         trace_id = %trace_id,
@@ -2072,7 +2414,7 @@ pub(super) async fn handle_openai_route(
         original_tool_count = diagnostics.original_tool_count,
         tool_tokens,
         payload_bytes,
-        loaded_tool_count = loaded_tool_count(&payload),
+        loaded_tool_count = diagnostics.loaded_tool_count,
         loaded_tool_bytes = diagnostics.loaded_tool_bytes,
         max_tokens = ?max_tokens,
         estimated_credits = estimate,
@@ -2103,6 +2445,8 @@ pub(super) async fn handle_openai_route(
     } = execute_upstream(
         &state,
         &account_ids,
+        &policy,
+        Some(&admission_guard),
         &trace_id,
         &route.mapped,
         &request.model,
@@ -2125,7 +2469,19 @@ pub(super) async fn handle_openai_route(
         None,
     )
     .await
-    .map_err(|error| upstream_error(error, ErrorFormat::OpenAi))?;
+    .map_err(|error| {
+        let unsent = transferred
+            && matches!(
+                error,
+                ExecuteError::Pool(crosslane_pool::PoolError::RouteChanged)
+            );
+        let error = upstream_error(error, ErrorFormat::OpenAi);
+        if unsent {
+            kiro_route::before_send(error, &policy, &route, &account_ids)
+        } else {
+            error
+        }
+    })?;
     // OpenAI caching is implicit unless the client supplied cache_control.
     // A truncated history keeps only the tools/system prefix readable.
     let legacy_accounting = config.features.prompt_cache_accounting

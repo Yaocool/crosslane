@@ -282,9 +282,7 @@ where
         .await
         .map_err(RpcError::bad_params)?;
     save_account_store(state, &mut next, previous).await?;
-    let pool_accounts = next.all().to_vec();
-    state.replace_accounts(next);
-    state.pool().replace_accounts(pool_accounts).await;
+    state.install_account_store(next).await;
     drop(transaction);
     state.request_model_refresh();
     crate::alerts::sync_quota_incidents(state).await;
@@ -998,19 +996,38 @@ pub(super) async fn probe_account_inner(
     let mut options = crosslane_translate::TranslationOptions::new(model, "CLI");
     options.enable_request_redaction = state.config.current().features.enable_request_redaction;
     let payload = crosslane_translate::openai_to_kiro(&request, &options);
+    // Even a legacy probe can wait for a connection across hot activation.
+    // Use the same last pre-send policy check as a business request.
+    let lease = match pool.try_probe(&request.model, &account.id).await {
+        Ok(lease) => lease,
+        Err(error) => {
+            return serde_json::json!({"account_id":account.id,"ok":false,"skipped":true,"error":error.to_string()})
+        }
+    };
+    let mut feedback = crate::transport::RoundFeedback::default();
     let probe = async {
-        let response = state.kiro().generate(&account, &payload, None).await?;
+        let response = state.generate_leased(&lease, &account, &payload).await?;
         let (endpoint, response, _upstream_permit) = response.into_parts();
-        let events = state.kiro().collect_events(response).await?;
+        let events = state
+            .kiro()
+            .collect_events_until(response, |event| {
+                feedback.observe_event(event);
+                feedback.failed_terminal()
+            })
+            .await?;
         Ok::<_, crosslane_kiro::KiroError>((endpoint, events))
     }
     .await;
     let result = match probe {
         Ok((endpoint, events)) => {
-            let ok = events
-                .iter()
-                .any(|event| matches!(event, crosslane_kiro::KiroEvent::AssistantResponse { .. }));
-            if ok && account.enabled {
+            let has_text = events.iter().any(|event| {
+                matches!(event, crosslane_kiro::KiroEvent::AssistantResponse { content }
+                    if !content.trim().is_empty())
+            });
+            let outcome = feedback.conclusion(has_text);
+            let ok = outcome == crosslane_pool::LeaseOutcome::Success;
+            lease.finish(outcome);
+            if ok && account.enabled && lease.current_grant().await && lease.model_healthy() {
                 state
                     .model_alerts
                     .success("kiro", &account.id, &request.model);
@@ -1018,9 +1035,11 @@ pub(super) async fn probe_account_inner(
             serde_json::json!({"ok":ok, "endpoint":endpoint.name})
         }
         Err(error) => {
+            feedback.error(&lease, &error);
             if account.enabled
                 && error.endpoint != "model-policy"
                 && crate::alerts::model_unavailable(&error.message)
+                && lease.current_grant().await
             {
                 state
                     .model_alerts
@@ -1029,6 +1048,16 @@ pub(super) async fn probe_account_inner(
             serde_json::json!({"ok":false,"error":crosslane_translate::sanitize_error_message(&error.to_string())})
         }
     };
+    if account.enabled {
+        feedback
+            .notify_if_unavailable(state, &lease, &request.model)
+            .await;
+    }
+    if feedback.quota_exhausted() {
+        if let Err(error) = state.record_generation_quota(&lease).await {
+            tracing::error!(account_id = %account.id, %error, "failed to persist probe quota exhaustion");
+        }
+    }
     let ok = result["ok"].clone();
     serde_json::json!({"account_id":account.id,"models":models,"probe":result,"ok":ok})
 }

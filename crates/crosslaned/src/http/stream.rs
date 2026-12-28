@@ -36,7 +36,6 @@ use super::tool_names::{TOOL_NAME_MISMATCH_CODE, TOOL_NAME_MISMATCH_MESSAGE};
 use super::usage::{fallback_credits, fill_missing_usage, produced_output};
 
 const WEB_SEARCH_REPLAY_FAILURE_MESSAGE: &str = "failed to protect web-search replay data";
-#[cfg(feature = "crs")]
 const CLIENT_CANCELLED_ERROR: &str = "downstream cancelled before transport completion";
 
 #[derive(Clone)]
@@ -1436,6 +1435,7 @@ async fn finish_accounting(
     failure: Option<String>,
     stream_failure: Option<StreamFailureDiagnostics>,
     payload: &KiroPayload,
+    reported: super::handlers::reported_usage::ReportedUsage,
 ) {
     context.diagnostics.tool_search_rounds = decoded.tool_searches.len();
     context.diagnostics.tool_search_matches = decoded
@@ -1484,20 +1484,27 @@ async fn finish_accounting(
         context.diagnostics.upstream_status = Some(200);
     }
     if failure.is_none() {
-        context.state.model_alerts.success(
-            "kiro",
-            &context.lease.account_id(),
+        record_generation_success(
+            &context.state,
+            &context.lease,
             &context.kiro_model,
-        );
-        context
-            .state
-            .pool()
-            .record_success(&context.lease.account_id())
-            .await;
+            &decoded,
+        )
+        .await;
     }
     let produced_output = produced_output(&decoded);
-    fill_missing_usage(&context.state, &mut decoded, payload).await;
-    let credits = if failure.is_some() && !produced_output {
+    let confirmed_only = context.lease.policy_active()
+        && (failure.is_some() || decoded.stop_reason.as_deref() == Some("refusal"));
+    if confirmed_only {
+        // Partial text is not proof of a charge. Equally, an explicit
+        // metering event before the first visible byte must not be lost.
+        decoded.usage = reported.into_reported().unwrap_or_default();
+    } else {
+        fill_missing_usage(&context.state, &mut decoded, payload).await;
+    }
+    let credits = if confirmed_only {
+        decoded.usage.credits
+    } else if failure.is_some() && !produced_output {
         0.0
     } else if decoded.usage.credits > 0.0 {
         decoded.usage.credits
@@ -1511,12 +1518,23 @@ async fn finish_accounting(
     };
     context.lease.settle_credits(credits).await;
     decoded.log_usage_accounting(&context.trace_id);
-    context.diagnostics.token_usage_source = decoded.token_usage_source().into();
+    context.diagnostics.token_usage_source = if confirmed_only {
+        if decoded.usage.input_tokens > 0 || decoded.usage.output_tokens > 0 {
+            "server"
+        } else {
+            ""
+        }
+    } else {
+        decoded.token_usage_source()
+    }
+    .into();
     context.diagnostics.cache_usage_source = decoded.cache_usage_source().into();
     context.diagnostics.cache_read_tokens = decoded.usage.cache_read_tokens;
     context.diagnostics.cache_write_tokens = decoded.usage.cache_write_tokens;
     context.diagnostics.credits_source = if decoded.usage.credits > 0.0 {
         "server"
+    } else if confirmed_only {
+        ""
     } else {
         "estimated"
     }
@@ -1536,7 +1554,7 @@ async fn finish_accounting(
             cache_read_tokens: Some(decoded.usage.cache_read_tokens),
             cache_write_tokens: Some(decoded.usage.cache_write_tokens),
             reasoning_tokens: Some(decoded.usage.reasoning_tokens),
-            token_usage_source: decoded.token_usage_source().into(),
+            token_usage_source: context.diagnostics.token_usage_source.clone(),
             provider_billing: None,
             path: context.path.clone(),
         })
@@ -1554,7 +1572,6 @@ async fn finish_accounting(
         );
     }
     let status = failure_details.map_or(200, |details| {
-        #[cfg(feature = "crs")]
         if details.error_code == "client_cancelled" {
             return 499;
         }
@@ -1739,7 +1756,6 @@ fn classify_stream_failure(
             scope: StreamFailureScope::Proxy,
         };
     }
-    #[cfg(feature = "crs")]
     if message == CLIENT_CANCELLED_ERROR {
         return StreamFailureDetails {
             upstream_status: None,
@@ -1890,32 +1906,57 @@ async fn record_account_scoped_stream_failure(
     trace_id: &str,
     request_id: &str,
     user_agent: &str,
-    account_id: &str,
+    lease: &AccountLease,
     details: StreamFailureDetails,
 ) {
     if details.is_quota_error() {
-        state.pool().record_quota_error(account_id).await;
-        if state
-            .pool()
-            .get(account_id)
-            .await
-            .is_some_and(|runtime| runtime.health() == crosslane_pool::AccountHealth::Exhausted)
-        {
-            if let Err(error) = crate::tasks::persist_pool_accounts(state).await {
-                tracing::error!(
-                    trace_id,
-                    request_id,
-                    user_agent,
-                    account_id,
-                    %error,
-                    "failed to persist stream quota exhaustion"
-                );
-            }
-            crate::alerts::sync_account_quota(state, account_id).await;
-            crate::alerts::sync_service_quota(state).await;
-        }
-    } else if details.account_error() {
-        state.pool().record_error(account_id).await;
+        record_quota_failure(state, lease, trace_id, request_id, user_agent).await;
+    } else if !lease.protected() && details.account_error() {
+        state.pool().record_lease_error(lease).await;
+    }
+}
+
+/// HTTP 200 only starts a Kiro event stream. Clear cooldowns and alerts
+/// once the body has produced a valid answer or a usable tool call.
+pub(super) async fn record_generation_success(
+    state: &AppState,
+    lease: &AccountLease,
+    model: &str,
+    decoded: &DecodedResponse,
+) {
+    if decoded.stop_reason.as_deref() == Some("refusal")
+        || (decoded.text.trim().is_empty() && decoded.tools.is_empty())
+    {
+        return;
+    }
+    let healthy = if lease.protected() {
+        lease.model_healthy()
+    } else {
+        state.pool().record_lease_success(lease).await
+    };
+    if healthy {
+        state
+            .model_alerts
+            .success("kiro", &lease.account_id(), model);
+    }
+}
+
+pub(super) async fn record_quota_failure(
+    state: &Arc<AppState>,
+    lease: &AccountLease,
+    trace_id: &str,
+    request_id: &str,
+    user_agent: &str,
+) {
+    if let Err(error) = state.record_generation_quota(lease).await {
+        tracing::error!(
+            trace_id,
+            request_id,
+            user_agent,
+            account_id = %lease.account_id(),
+            %error,
+            "failed to persist upstream quota exhaustion"
+        );
     }
 }
 

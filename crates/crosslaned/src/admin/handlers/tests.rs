@@ -1086,15 +1086,18 @@ fn default_service_port_follows_the_effective_listener_port() {
 
 #[tokio::test]
 async fn creating_another_service_without_a_port_uses_the_previous_port_plus_one() {
+    use rand::Rng;
+
     let (_directory, state) = state_with(vec![]).await;
-    let port = (0..32)
+    // Other HTTP tests can consume the next ephemeral port between the two
+    // RPCs. Pick a pair below the usual ephemeral range and reserve the
+    // second port throughout the first listener's startup.
+    let (port, next_listener) = (0..32)
         .find_map(|_| {
-            let first = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
-            let port = first.local_addr().ok()?.port();
-            let next = port.checked_add(1)?;
-            let second = std::net::TcpListener::bind(("127.0.0.1", next)).ok()?;
-            drop((first, second));
-            Some(port)
+            let port = rand::thread_rng().gen_range(12_000_u16..30_000);
+            let _first = std::net::TcpListener::bind(("127.0.0.1", port)).ok()?;
+            let next = std::net::TcpListener::bind(("127.0.0.1", port + 1)).ok()?;
+            Some((port, next))
         })
         .expect("adjacent free ports");
     let first: ProxyServiceCreateResult = serde_json::from_value(expect_ok(
@@ -1109,6 +1112,9 @@ async fn creating_another_service_without_a_port_uses_the_previous_port_plus_one
         .await,
     ))
     .unwrap();
+    assert!(first.service.running);
+    assert_eq!(first.service.port, port);
+    drop(next_listener);
     let second: ProxyServiceCreateResult = serde_json::from_value(expect_ok(
         dispatch(
             &state,
@@ -2874,4 +2880,23 @@ async fn config_reload_rolls_back_when_proxy_listener_cannot_start() {
         state.config.current().upstream.ide_version,
         crosslane_core::config::DEFAULT_KIRO_IDE_VERSION
     );
+}
+
+#[tokio::test]
+async fn model_resolution_rejects_secrets_and_bad_scopes_without_echoing_input() {
+    let (_directory, state) = state_with(vec![]).await;
+    for method in [method::POOL, method::MODEL_RESOLVE] {
+        for params in [
+            serde_json::json!({"model":"opus5","api_key_id":"sk-private-selector"}),
+            serde_json::json!({"model":"opus5","service_id":"sk-private-selector"}),
+            serde_json::json!({"model":"kiro/kiro/opus5"}),
+        ] {
+            let Response::Err { error, .. } =
+                dispatch(&state, Request::new(1, method, params)).await
+            else {
+                panic!("accepted unknown scope or invalid model");
+            };
+            assert!(!error.message.contains("sk-private-selector"));
+        }
+    }
 }

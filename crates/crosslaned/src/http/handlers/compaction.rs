@@ -10,6 +10,7 @@ use super::{
     COMPACTION_USAGE_PATH, MAX_COMPACTION_BACKGROUND_GRACE, MIN_COMPACTION_BACKGROUND_GRACE,
 };
 use crate::http::usage::produced_output;
+use crosslane_pool::RouteRequest;
 use crosslane_translate::tokenizer::CompactionSummaryPart;
 use tokio_util::codec::Decoder;
 
@@ -218,6 +219,7 @@ fn summary_context_maximum(state: &Arc<AppState>, request: &CompactionRequest<'_
 async fn generate_compaction_summary(
     state: &Arc<AppState>,
     account_ids: Arc<std::collections::HashSet<String>>,
+    mut route: RouteRequest,
     trace_id: &str,
     client_context: &crosslane_core::client_context::ClientContext,
     key_id: Option<&str>,
@@ -230,6 +232,12 @@ async fn generate_compaction_summary(
     defer_merge_to_client: bool,
     timeout_ms: u64,
 ) -> Result<GeneratedCompactionSummary, CompactionSummaryFailure> {
+    // Spawned summary workers do not automatically inherit task-local state.
+    // Carry the original group, frozen permissions and one root wait budget.
+    route.auxiliary = true;
+    route.target = None;
+    route.class.clear();
+    route.streaming = false;
     let owned_state = Arc::clone(state);
     let owned_account_ids = account_ids;
     let owned_trace_id = trace_id.to_owned();
@@ -263,6 +271,7 @@ async fn generate_compaction_summary(
             .map(|(index, payload)| {
                 let state = &owned_state;
                 let account_ids = &owned_account_ids;
+                let route = &route;
                 let trace_id = &owned_trace_id;
                 let client_context = &owned_client_context;
                 let key_id = owned_key_id.as_deref();
@@ -284,6 +293,7 @@ async fn generate_compaction_summary(
                         generate_compaction_summary_part(
                             state,
                             account_ids,
+                            route,
                             trace_id,
                             client_context,
                             key_id,
@@ -399,6 +409,7 @@ async fn generate_compaction_summary(
             let merged = generate_compaction_summary_inner(
                 &owned_state,
                 &owned_account_ids,
+                &route,
                 &owned_trace_id,
                 &owned_client_context,
                 owned_key_id.as_deref(),
@@ -506,6 +517,7 @@ fn summary_failure_is_more_specific(message: &str) -> bool {
 async fn generate_compaction_summary_part(
     state: &Arc<AppState>,
     account_ids: &std::collections::HashSet<String>,
+    route: &RouteRequest,
     trace_id: &str,
     client_context: &crosslane_core::client_context::ClientContext,
     key_id: Option<&str>,
@@ -521,6 +533,7 @@ async fn generate_compaction_summary_part(
     let first = generate_compaction_summary_inner(
         state,
         account_ids,
+        route,
         trace_id,
         client_context,
         key_id,
@@ -609,6 +622,10 @@ async fn generate_compaction_summary_part(
     let mut summaries = Vec::with_capacity(parts.len());
     // Sequential child dispatch preserves the parent's two-request concurrency
     // ceiling and operation deadline. There is no recursive or second retry.
+    let retry_route = RouteRequest {
+        retry: true,
+        ..route.clone()
+    };
     for part in parts {
         // Do not launch another child after a peer has already made this
         // checkpoint impossible. In-flight children still settle normally.
@@ -628,6 +645,7 @@ async fn generate_compaction_summary_part(
         match generate_compaction_summary_inner(
             state,
             account_ids,
+            &retry_route,
             trace_id,
             client_context,
             key_id,
@@ -766,6 +784,7 @@ async fn consolidate_deferred_summary(
     let mut result = generate_compaction_summary(
         state,
         Arc::clone(&request.account_ids),
+        request.route.clone(),
         request.trace_id,
         &request.client_context.cloned().unwrap_or_default(),
         request.key_id,
@@ -906,9 +925,10 @@ fn log_late_compaction_result(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn generate_compaction_summary_inner(
+pub(super) async fn generate_compaction_summary_inner(
     state: &Arc<AppState>,
     account_ids: &std::collections::HashSet<String>,
+    route: &RouteRequest,
     trace_id: &str,
     client_context: &crosslane_core::client_context::ClientContext,
     key_id: Option<&str>,
@@ -951,6 +971,8 @@ async fn generate_compaction_summary_inner(
         result = execute_upstream(
             state,
             account_ids,
+            route,
+            None,
             trace_id,
             summary_model,
             summary_model,
@@ -1006,6 +1028,7 @@ async fn generate_compaction_summary_inner(
     let mut decoder = EventStreamDecoder;
     let mut decoded = DecodedResponse::default();
     let mut collection_error = None;
+    let mut feedback = crate::transport::RoundFeedback::default();
     'collect: loop {
         let chunk = tokio::select! {
             chunk = source.next() => chunk,
@@ -1016,63 +1039,58 @@ async fn generate_compaction_summary_inner(
                 break 'collect;
             }
         };
-        match chunk {
+        let eof = match chunk {
             Some(Ok(chunk)) => {
                 buffer.extend_from_slice(&chunk);
-                loop {
-                    match decoder.decode(&mut buffer) {
-                        Ok(Some(event)) => {
-                            #[cfg(feature = "crs")]
-                            event_diagnostics.observe(&event);
-                            if let KiroEvent::Error { kind, message } = event {
-                                collection_error = Some(format!("{kind}: {message}"));
-                                break 'collect;
-                            }
-                            if let Err(error) = decoded.push(event) {
-                                collection_error = Some(error);
-                                break 'collect;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(error) => {
-                            collection_error = Some(error.to_string());
-                            break 'collect;
-                        }
-                    }
-                }
+                false
             }
             Some(Err(error)) => {
                 collection_error = Some(error.to_string());
-                break 'collect;
+                break;
             }
-            None => break,
-        }
-    }
-    if collection_error.is_none() {
+            None => true,
+        };
         loop {
-            match decoder.decode_eof(&mut buffer) {
-                Ok(Some(event)) => {
-                    #[cfg(feature = "crs")]
-                    event_diagnostics.observe(&event);
-                    if let KiroEvent::Error { kind, message } = event {
-                        collection_error = Some(format!("{kind}: {message}"));
-                        break;
-                    }
-                    if let Err(error) = decoded.push(event) {
-                        collection_error = Some(error);
-                        break;
-                    }
-                }
+            let next = if eof {
+                decoder.decode_eof(&mut buffer)
+            } else {
+                decoder.decode(&mut buffer)
+            };
+            let event = match next {
+                Ok(Some(event)) => event,
                 Ok(None) => break,
                 Err(error) => {
                     collection_error = Some(error.to_string());
-                    break;
+                    break 'collect;
                 }
+            };
+            feedback.observe(&event, &lease);
+            #[cfg(feature = "crs")]
+            event_diagnostics.observe(&event);
+            if let KiroEvent::Error { kind, message } = event {
+                collection_error = Some(format!("{kind}: {message}"));
+                break 'collect;
             }
+            if let Err(error) = decoded.push(event) {
+                collection_error = Some(error);
+                break 'collect;
+            }
+            // A typed failure is final even when the HTTP body stays open.
+            // Preserve any metering in the same frame before closing it.
+            if feedback.failed_terminal() {
+                collection_error = Some("Kiro reported a terminal summary error".to_owned());
+                break 'collect;
+            }
+        }
+        if eof {
+            break;
         }
     }
     drop(source);
     drop(upstream_permit);
+    feedback
+        .notify_if_unavailable(state, &lease, &kiro_model)
+        .await;
     #[cfg(feature = "crs")]
     event_diagnostics.log_summary(
         Some(&decoded),
@@ -1084,17 +1102,6 @@ async fn generate_compaction_summary_inner(
     );
     let received_output = produced_output(&decoded);
     decoded.log_context_usage(trace_id, input_tokens);
-    fill_missing_usage(state, &mut decoded, &payload).await;
-    #[cfg(feature = "crs")]
-    if collection_error.is_none() {
-        super::super::usage::observe_context_pressure(
-            state,
-            &account_id,
-            &payload,
-            &decoded,
-            input_tokens,
-        );
-    }
     #[cfg(feature = "crs")]
     let refusal_category = (decoded.stop_reason.as_deref() == Some("refusal")).then(|| {
         decoded
@@ -1105,6 +1112,7 @@ async fn generate_compaction_summary_inner(
     });
     #[cfg(not(feature = "crs"))]
     let refusal_category: Option<&str> = None;
+    let refusal_category = refusal_category.or_else(|| feedback.refused().then_some("unspecified"));
     let parsed_summary = if let Some(category) = refusal_category {
         Err(format!(
             "Upstream declined compaction summary (CONTENT_FILTERED: {category})"
@@ -1116,28 +1124,86 @@ async fn generate_compaction_summary_inner(
     } else {
         Err("Kiro compaction summary unexpectedly returned a tool call".into())
     };
+    // The upstream transport has ended. Settlement and logging must not
+    // occupy a scarce rotation slot, and a refusal is not recovery evidence.
+    let refused = refusal_category.is_some();
+    if cancel.is_cancelled() {
+        lease.finish(crosslane_pool::LeaseOutcome::Cancelled);
+    } else if let Some(message) = &collection_error {
+        feedback.error(
+            &lease,
+            &crosslane_kiro::KiroError {
+                status: None,
+                endpoint: "event-stream".into(),
+                message: message.clone(),
+            },
+        );
+    } else {
+        feedback.finish(&lease, parsed_summary.is_ok());
+    }
+    if feedback.quota_exhausted() {
+        super::super::stream::record_quota_failure(
+            state,
+            &lease,
+            trace_id,
+            &summary_request_id,
+            "",
+        )
+        .await;
+    }
+    // Preserve the terminal frame's explicit metering, but partial output
+    // from a failed generation is not evidence for an estimated charge.
+    let confirmed_only = parsed_summary.is_err()
+        && (lease.policy_active() || feedback.failed_terminal() || feedback.quota_exhausted());
+    if !confirmed_only {
+        fill_missing_usage(state, &mut decoded, &payload).await;
+    }
+    #[cfg(feature = "crs")]
+    if collection_error.is_none() {
+        super::super::usage::observe_context_pressure(
+            state,
+            &account_id,
+            &payload,
+            &decoded,
+            input_tokens,
+        );
+    }
     // Match main-stream accounting: a failed summary with no output/usage must
     // not spend an input-only fallback estimate as if it were a reported cost.
-    let credits = if parsed_summary.is_err() && !received_output {
+    let credits = if confirmed_only {
+        decoded.usage.credits
+    } else if parsed_summary.is_err() && !received_output {
         0.0
     } else {
         credits(state, &kiro_model, &decoded)
     };
     let credits_source = if decoded.usage.credits > 0.0 {
         "server"
+    } else if confirmed_only {
+        ""
     } else {
         "estimated"
     };
     lease.settle_credits(credits).await;
+    let mut record = usage_record(
+        &mapped_model,
+        summary_model,
+        &kiro_model,
+        COMPACTION_USAGE_PATH,
+        &decoded,
+        credits,
+    );
+    if confirmed_only {
+        record.token_usage_source =
+            if decoded.usage.input_tokens > 0 || decoded.usage.output_tokens > 0 {
+                "server".into()
+            } else {
+                String::new()
+            };
+    }
+    let token_source = record.token_usage_source.clone();
     let settlement_error = reservation
-        .settle(usage_record(
-            &mapped_model,
-            summary_model,
-            &kiro_model,
-            COMPACTION_USAGE_PATH,
-            &decoded,
-            credits,
-        ))
+        .settle(record)
         .await
         .err()
         .map(|error| error.to_string());
@@ -1164,10 +1230,12 @@ async fn generate_compaction_summary_inner(
         credits,
     );
     if let Err(error) = &parsed_summary {
+        log.diagnostics.credits_source = credits_source.into();
+        log.diagnostics.token_usage_source = token_source;
         log.status = if cancel.is_cancelled() { 504 } else { 502 };
         log.error = Some(sanitize_error_message(error));
         log.diagnostics.client_status = log.status;
-        log.diagnostics.error_code = if refusal_category.is_some() {
+        log.diagnostics.error_code = if refused {
             "upstream_content_filtered"
         } else if cancel.is_cancelled() {
             "compaction_timeout"
@@ -1177,7 +1245,7 @@ async fn generate_compaction_summary_inner(
             "compaction_invalid_summary"
         }
         .into();
-        log.diagnostics.error_stage = if refusal_category.is_some() {
+        log.diagnostics.error_stage = if refused {
             "upstream_generation"
         } else if collection_error.is_some() {
             "upstream_stream"
@@ -1459,6 +1527,7 @@ pub(super) async fn run_compaction(
     let merge_request = request.clone();
     let summary_started = Instant::now();
     let CompactionRequest {
+        route,
         trace_id,
         client_context,
         key_id,
@@ -1606,6 +1675,10 @@ pub(super) async fn run_compaction(
         let result = generate_compaction_summary(
             state,
             Arc::clone(&account_ids),
+            RouteRequest {
+                retry: attempts > 0,
+                ..route.clone()
+            },
             trace_id,
             &client_context.cloned().unwrap_or_default(),
             key_id,

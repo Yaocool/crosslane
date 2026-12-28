@@ -13,6 +13,7 @@ mod state;
 mod stats;
 mod status_http;
 mod tasks;
+mod transport;
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;

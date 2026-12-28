@@ -274,7 +274,14 @@ async fn trace_requests(
         http_version = %http_version,
         user_agent = %user_agent
     );
-    let mut response = next.run(request).instrument(span).await;
+    // Nested preflights, summaries and retries share the same wall-clock
+    // allowance. Response streams retain a clone on their account lease.
+    let dispatch = next.run(request).instrument(span);
+    let mut response = if let Some(root) = state.app.begin_proxy_request() {
+        root.scope(dispatch).await
+    } else {
+        dispatch.await
+    };
     let status = response.status();
     let response_ready = Instant::now();
     let duration_ms = response_ready.duration_since(started).as_millis() as u64;
@@ -409,7 +416,7 @@ async fn cors(request: axum::extract::Request, next: Next) -> Response {
     headers.insert(
         axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
         axum::http::HeaderValue::from_static(
-            "authorization, content-type, x-api-key, anthropic-api-key, anthropic-version, anthropic-beta",
+            "authorization, content-type, x-api-key, anthropic-api-key, anthropic-version, anthropic-beta, x-crosslane-require-original-model",
         ),
     );
     headers.insert(

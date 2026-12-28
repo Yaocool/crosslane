@@ -1280,6 +1280,7 @@ async fn multiwave_summary_failure_preserves_context_without_lossy_fallback() {
     let error = match run_compaction(
         &state,
         CompactionRequest {
+            route: crosslane_pool::RouteRequest::default(),
             trace_id: "trace_capacity",
             client_context: None,
             key_id: None,
@@ -1367,6 +1368,7 @@ async fn multiwave_summary_failure_preserves_context_without_lossy_fallback() {
     let error = match run_compaction(
         &state,
         CompactionRequest {
+            route: crosslane_pool::RouteRequest::default(),
             trace_id: "trace_oversized_current",
             client_context: None,
             key_id: None,

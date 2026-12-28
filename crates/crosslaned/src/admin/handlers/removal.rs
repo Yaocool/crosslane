@@ -162,9 +162,7 @@ async fn remove_kiro(state: &Arc<AppState>, mut store: AccountStore, id: &str) -
             error.message = format!("remove account: {}", error.message);
             error
         })?;
-    let pool_accounts = store.all().to_vec();
-    state.replace_accounts(store);
-    state.pool().replace_accounts(pool_accounts).await;
+    state.install_account_store(store).await;
     accounts::account_removed(state, id);
     state.request_model_refresh();
     crate::alerts::sync_quota_incidents(state).await;

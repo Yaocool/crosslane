@@ -851,6 +851,23 @@ async fn kiro_accounts(
             Some(catalog) => (catalog.ids, json!(catalog.source)),
             None => (Vec::new(), json!("unknown")),
         };
+        // Only verified scheduling evidence may release a protected identity.
+        // Unmanaged accounts have only the last discovered catalog.
+        use crosslane_pool::catalog::{classify, CatalogStatus};
+        let managed = config.pool.schedules(&account.tags);
+        let status = if managed {
+            pool.catalog_view(&account).status
+        } else if source == "upstream" {
+            classify(&supported_models)
+        } else {
+            CatalogStatus::Unknown
+        };
+        let claude_status = match status {
+            CatalogStatus::Claude => "claude",
+            CatalogStatus::NonClaude => "non_claude",
+            CatalogStatus::Pending => "pending",
+            _ => "unknown",
+        };
         output.push(ProviderAccountSummary {
             provider_id: descriptor.id.to_string(),
             provider_kind: "kiro".into(),
@@ -878,6 +895,8 @@ async fn kiro_accounts(
             supported_models,
             details: json!({
                 "model_source":source,
+                "scheduling_managed":managed,
+                "claude_status":claude_status,
                 "region":account.credentials.region,
                 "auth_method":account.credentials.auth_method,
                 "machine_id":account.machine_id,
