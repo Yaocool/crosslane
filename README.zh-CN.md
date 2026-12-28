@@ -104,6 +104,18 @@ Claude Code 的 `ANTHROPIC_BASE_URL` 指向服务地址，例如 `http://127.0.0
 其他客户端可能需要配置 User-Agent 豁免，见[客户端访问](docs/startup-and-debugging.zh-CN.md#服务与客户端访问)。
 服务对本机以外开放时，应配置 TLS 并限制网络访问。
 
+## Kiro 调度与配置升级
+
+Kiro 轮换需主动启用。[默认示例](docs/examples/kiro-scheduling-default.toml)先观察无标签账号。
+启用后，Claude 账号常规当班 60 分钟、轮休 30 分钟，每 10 分钟错峰交接一批。
+库存不足时默认优先保持服务，按需调整在岗人数和新轮休时长。没有合格替补时，
+符合条件的账号可延期一次，最长 15 分钟。
+
+升级 `crosslane` 和 `crosslaned` 后，先用 `crosslane config migrate --dry-run` 预览缺少的字段名，预览不写盘。
+执行 `crosslane config migrate` 时，校验通过且有变更才会备份原文件、补齐缺项并更新配置快照，保留已有值和注释。
+未配置调度时，调度部分只添加注释示例，迁移不会开启 GPT 分流。容量估算和授权范围见
+[Kiro 调度指南](docs/kiro-scheduling.md)。
+
 ## 日常命令
 
 ```bash

@@ -128,6 +128,9 @@ mod status_http;
 #[path = "end_to_end/status_http_reload.rs"]
 mod status_http_reload;
 
+#[path = "end_to_end/config_migration.rs"]
+mod config_migration;
+
 #[path = "end_to_end/admin_rest.rs"]
 mod admin_rest;
 

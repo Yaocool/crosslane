@@ -715,6 +715,47 @@ fn destructive_commands_expose_a_non_interactive_yes_flag() {
 }
 
 #[test]
+fn config_migrate_help_and_guide_explain_scope_preview_and_default_rotation_offline() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join(".env"), "BROKEN='unterminated\n").unwrap();
+    let help = run(workspace.path(), &["config", "migrate", "--help"]);
+    assert!(help.status.success(), "{}", stderr(&help));
+    let help = stdout(&help);
+    for hint in [
+        "适用范围：全局",
+        "--socket",
+        "--json",
+        "--dry-run",
+        "不显示配置值",
+        "仅追加注释",
+        "crosslane config migrate --dry-run",
+    ] {
+        assert!(help.contains(hint), "{help}");
+    }
+    assert!(!help.contains("--provider <ID>"));
+    let guide = run(workspace.path(), &["guide", "config"]);
+    assert!(guide.status.success(), "{}", stderr(&guide));
+    let guide = stdout(&guide);
+    for hint in [
+        "crosslane config migrate --dry-run",
+        "crosslane --json config migrate --dry-run",
+        "scheduling_reference_added",
+        "needs_restart",
+        "60 分钟",
+        "30 分钟",
+        "10 分钟",
+        "adaptive",
+    ] {
+        assert!(guide.contains(hint), "{guide}");
+    }
+    for invalid in ["--force", "--dry-run=false", "config.toml"] {
+        let output = run(workspace.path(), &["config", "migrate", invalid]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(!stderr(&output).contains("unterminated"));
+    }
+}
+
+#[test]
 fn config_validate_honors_json_output() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let config = workspace.path().join("config.toml");

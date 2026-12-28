@@ -101,6 +101,18 @@ async fn main() -> Result<()> {
             reload_runtime.block_on(async {
                 let _pool_change = reload_state.lock_pool_change().await;
                 let current = reload_state.config.current();
+                // A migration or explicit reload has already committed these
+                // bytes. Do not rebuild providers or touch the active roster
+                // a second time when the file watcher observes the rename.
+                if crosslane_store::config_migration::equivalent(&current, config).unwrap_or(false)
+                    && reload_state.config_drift().is_none()
+                    && reload_state.applied_config_text().is_some_and(|applied| {
+                        std::fs::read_to_string(&reload_state.paths.config_file)
+                            .is_ok_and(|raw| raw == applied)
+                    })
+                {
+                    return Ok(());
+                }
                 // The watcher holds the config file lock while this hook runs.
                 if let Err(error) =
                     admin::handlers::reload_pool_guard(&reload_state, &current, config).await

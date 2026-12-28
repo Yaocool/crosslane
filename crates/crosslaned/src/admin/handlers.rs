@@ -39,6 +39,7 @@ use crate::state::AppState;
 type Handled = Result<serde_json::Value, RpcError>;
 
 pub(super) mod kiro_credentials;
+mod migration;
 mod pool_guard;
 mod providers;
 mod removal;
@@ -106,6 +107,7 @@ pub async fn dispatch(state: &Arc<AppState>, request: Request) -> Response {
         method::CONFIG_SHOW => handle_config_show(state).await,
         method::CONFIG_PATH => to_value(handle_config_path(state)),
         method::CONFIG_RELOAD => handle_config_reload(state, request.params).await,
+        method::CONFIG_MIGRATE => migration::handle(state, request.params).await,
         method::ACCOUNT_LIST => handle_account_list(state, request.params).await,
         method::ACCOUNT_SHOW => handle_account_show(state, request.params).await,
         method::ACCOUNT_SERVICES => handle_account_services(state, request.params).await,

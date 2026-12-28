@@ -117,6 +117,24 @@ Choose a model shown by `crosslane models list`. Other clients may need a
 User-Agent policy exemption; see [client access](docs/startup-and-debugging.md#services-and-client-access).
 Use TLS and restrict network access when exposing a service beyond the local host.
 
+## Kiro scheduling and upgrades
+
+Kiro rotation is opt-in. The [default example](docs/examples/kiro-scheduling-default.toml)
+starts in observation mode for untagged accounts. Once enabled, Claude accounts
+normally work for 60 minutes, rest for 30 minutes, and hand off in batches every
+10 minutes. If the pool runs short, the scheduler adjusts staffing and rest
+periods to keep serving requests. An eligible account without a replacement can
+extend its shift once by up to 15 minutes.
+
+After upgrading both `crosslane` and `crosslaned`, run
+`crosslane config migrate --dry-run` to preview missing field names without
+writing files. Run `crosslane config migrate` to validate the proposed changes.
+If changes are needed, the daemon backs up the file, fills missing settings and
+updates its snapshot without restarting services. Existing values and comments are preserved. If
+scheduling is absent, its settings appear only in a commented example.
+Migration never enables GPT failover. See the
+[scheduling guide](docs/kiro-scheduling.md) for capacity planning and permissions.
+
 ## Daily commands
 
 ```bash

@@ -11,6 +11,7 @@ use crosslane_ipc::protocol::{
     ModelResolutionResult, ProxyServiceAccountsResult, ProxyServiceApiKeysResult,
     ProxyServiceCreateResult, ProxyServiceDeleteResult, ProxyServiceListResult,
 };
+use crosslane_store::config_update::write_config_backup;
 use rand::RngCore;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -2867,8 +2868,13 @@ fn render_config_module_editor(
              # strategy = \"rotating\"\n\
              # mode = \"observe\"\n\
              # [pool.untagged.rotation]\n\
-             # active_minutes = 180\n\
-             # rest_minutes = 150\n\
+             # active_minutes = 60\n\
+             # rest_minutes = 30\n\
+             # batch_interval_minutes = 10\n\
+             # shortage_policy = \"adaptive\"\n\
+             # prefer_continuity = true\n\
+             # allow_shift_extension = true\n\
+             # max_shift_extension_minutes = 15\n\
              # [pool.untagged.claude]\n\
              # size_mode = \"auto\"\n\
              # baseline_concurrency = 50\n\
@@ -3516,34 +3522,6 @@ fn preserve_model_denials(before: &toml::Value, after: &mut toml::Value) {
             models.insert("disabled".into(), disabled.clone());
         }
     }
-}
-
-async fn write_config_backup(path: &Path, contents: &[u8]) -> Result<PathBuf> {
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| anyhow!("配置路径缺少文件名：{}", path.display()))?
-        .to_string_lossy();
-    for index in 0..10_000usize {
-        let suffix = if index == 0 {
-            ".bak".to_owned()
-        } else {
-            format!(".bak.{index}")
-        };
-        let candidate = path.with_file_name(format!("{file_name}{suffix}"));
-        if crosslane_store::atomic::write_bytes_if_absent_atomically(
-            &candidate,
-            contents,
-            Some(0o600),
-        )
-        .await?
-        {
-            return Ok(candidate);
-        }
-    }
-    Err(anyhow!(
-        "无法为 {} 分配备份文件名：已有备份数量过多",
-        path.display()
-    ))
 }
 
 const DEFAULT_EDITORS: [&str; 3] = ["vim", "vi", "nano"];

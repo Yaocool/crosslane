@@ -1,6 +1,7 @@
 //! CLI navigation, guides, and completion generation.
 
 pub mod completions;
+pub(crate) mod config_migrate;
 pub mod guide;
 pub mod help;
 pub(crate) mod scope;

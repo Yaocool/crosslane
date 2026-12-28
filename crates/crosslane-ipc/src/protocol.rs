@@ -118,6 +118,8 @@ pub mod method {
     pub const CONFIG_SHOW: &str = "config.show";
     /// 重载配置。
     pub const CONFIG_RELOAD: &str = "config.reload";
+    /// 预览或补齐当前配置缺少的字段。
+    pub const CONFIG_MIGRATE: &str = "config.migrate";
     /// 显示文件路径。
     pub const CONFIG_PATH: &str = "config.path";
     /// 列出账号。
@@ -261,6 +263,7 @@ pub mod method {
         STATUS,
         CONFIG_SHOW,
         CONFIG_RELOAD,
+        CONFIG_MIGRATE,
         CONFIG_PATH,
         ACCOUNT_LIST,
         ACCOUNT_SHOW,
@@ -1108,6 +1111,28 @@ pub struct ConfigReloadResult {
     pub needs_restart: Vec<String>,
 }
 
+/// `config.migrate` 必须显式指定是否仅预览，避免空参数触发写盘。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigMigrateParams {
+    pub dry_run: bool,
+}
+
+/// `config.migrate` 只返回文件路径及字段名，不包含配置内容。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigMigrateResult {
+    pub config_file: String,
+    pub dry_run: bool,
+    /// 预览时表示有待写入的变更，执行时表示已写入变更。
+    pub changed: bool,
+    pub backup_file: Option<String>,
+    /// 补齐的完整字段路径，注释不计入此列表。
+    pub added: Vec<String>,
+    /// 调度参考仅以注释形式追加，不启用调度。
+    pub scheduling_reference_added: bool,
+    pub needs_restart: Vec<String>,
+}
+
 /// `account.import` 参数。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountImportParams {
@@ -1354,6 +1379,39 @@ mod tests {
     fn method_names_are_unique() {
         let unique: std::collections::HashSet<_> = method::ALL.iter().collect();
         assert_eq!(unique.len(), method::ALL.len());
+    }
+
+    #[test]
+    fn config_migrate_requires_an_explicit_boolean_and_separates_comments_from_fields() {
+        use serde_json::json;
+
+        assert_eq!(method::CONFIG_MIGRATE, "config.migrate");
+        assert!(method::ALL.contains(&method::CONFIG_MIGRATE));
+        for invalid in [
+            json!(null),
+            json!({}),
+            json!({"dry_run":"false"}),
+            json!({"dry_run":null}),
+            json!({"dry_run":false,"force":true}),
+        ] {
+            assert!(serde_json::from_value::<ConfigMigrateParams>(invalid).is_err());
+        }
+        for dry_run in [true, false] {
+            let params = json!({"dry_run":dry_run});
+            let parsed: ConfigMigrateParams = serde_json::from_value(params.clone()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), params);
+        }
+        let preview = json!({
+            "config_file":"config.toml",
+            "dry_run":true,
+            "changed":true,
+            "backup_file":null,
+            "added":[],
+            "scheduling_reference_added":true,
+            "needs_restart":[]
+        });
+        let parsed: ConfigMigrateResult = serde_json::from_value(preview.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), preview);
     }
 
     #[test]
