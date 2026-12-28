@@ -1,0 +1,838 @@
+use super::*;
+use crate::catalog::CatalogStatus;
+use crosslane_core::config::{SchedulingScope, ServiceAccountTags};
+
+fn tagged(id: &str, tags: &[&str]) -> Account {
+    let mut a = account(id);
+    a.tags = tags.iter().map(|s| s.to_string()).collect();
+    a
+}
+
+fn scope_config() -> Config {
+    let mut cfg = failover_config(4);
+    cfg.proxy_service[0].account_tag = Some(ServiceAccountTags::One("a".into()));
+    for tag in ["b", "private", "default"] {
+        let mut service = cfg.proxy_service[0].clone();
+        service.id = tag.into();
+        service.account_tag = (tag != "default").then(|| ServiceAccountTags::One(tag.into()));
+        cfg.proxy_service.push(service);
+    }
+    let policy = cfg.pool.untagged.as_mut().unwrap();
+    policy.scope = SchedulingScope::Selected;
+    policy.tags = vec!["a".into()];
+    policy.claude.queue.capacity = 0;
+    policy.claude.adaptive.manual_limit = 1;
+    cfg
+}
+
+fn request(service: &str, model: &str) -> RouteRequest {
+    RouteRequest {
+        service: service.into(),
+        key: "k".into(),
+        source: model.into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn overlapping_services_share_one_identity_slot_and_rest_even_after_retagging() {
+    let mut cfg = scope_config();
+    let mut accounts = (0..4)
+        .map(|i| tagged(&format!("acc{i}"), &["a", "b"]))
+        .collect::<Vec<_>>();
+    let pool = AccountPool::new(accounts.clone(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    for a in &accounts {
+        sample(&pool, a, &[OPUS], scheduling_time_ms() - 50);
+    }
+    pool.reconcile_schedule().await;
+    let first = routed(&pool, &accounts, OPUS, &request("svc", OPUS))
+        .await
+        .unwrap();
+    first.commit().unwrap();
+    assert_eq!(first.group(), Some(AccountGroup::Claude));
+    let id = first.account_id();
+    let selected = accounts.iter().find(|a| a.id == id).unwrap();
+    let only = std::slice::from_ref(selected);
+    // The second service matches via b, which is not itself in selected.
+    assert!(routed(&pool, only, OPUS, &request("b", OPUS))
+        .await
+        .is_err());
+    let view = pool.schedule_snapshot(OPUS).unwrap();
+    assert_eq!(view["claude_accounts"], 4);
+    assert_eq!(view["active"], 1);
+    assert_eq!(view["scope"], "selected");
+    first.finish(LeaseOutcome::Success);
+    let second = routed(&pool, only, OPUS, &request("b", OPUS))
+        .await
+        .unwrap();
+    second.commit().unwrap();
+    second.finish(LeaseOutcome::Success);
+    let key = identity_key(selected);
+    // Recover an actual durable send intent into its mandatory rest.
+    let rest = {
+        let mut live = lock(&pool.scheduler.live);
+        let rotation = &mut live.persistent.rotation;
+        rotation.checkpoint_intent(&key);
+        rotation.restart(scheduling_time_ms());
+        rotation.view(&key, OPUS).rest_until_ms
+    };
+    assert!(rest > scheduling_time_ms());
+    for service in ["svc", "b"] {
+        assert!(routed(&pool, only, OPUS, &request(service, OPUS))
+            .await
+            .is_err());
+    }
+    let i = accounts.iter().position(|a| a.id == id).unwrap();
+    accounts[i].tags = vec!["b".into()];
+    pool.replace_accounts(accounts.clone()).await;
+    pool.reconcile_schedule().await;
+    assert!(routed(&pool, &accounts[i..=i], OPUS, &request("b", OPUS))
+        .await
+        .is_err());
+    cfg.pool.untagged.as_mut().unwrap().tags.push("b".into());
+    pool.apply_policy(&cfg);
+    assert_eq!(pool.catalog_view(&accounts[i]).group, None);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    sample(&pool, &accounts[i], &[OPUS], scheduling_time_ms());
+    pool.reconcile_schedule().await;
+    assert_eq!(
+        lock(&pool.scheduler.live)
+            .rotation()
+            .view(&key, OPUS)
+            .rest_until_ms,
+        rest
+    );
+    assert!(routed(&pool, &accounts[i..=i], OPUS, &request("b", OPUS))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn a_live_shift_and_rest_follow_the_identity_across_scope_changes() {
+    let mut cfg = scope_config();
+    cfg.pool
+        .untagged
+        .as_mut()
+        .unwrap()
+        .claude
+        .adaptive
+        .manual_limit = 2;
+    let accounts = (0..4)
+        .map(|i| tagged(&format!("both{i}"), &["a", "b"]))
+        .collect::<Vec<_>>();
+    let pool = AccountPool::new(accounts.clone(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    for a in &accounts {
+        sample(&pool, a, &[OPUS, SONNET], scheduling_time_ms() - 50);
+    }
+    pool.reconcile_schedule().await;
+    let first = routed(&pool, &accounts, OPUS, &request("svc", OPUS))
+        .await
+        .unwrap();
+    first.commit().unwrap();
+    let selected = accounts
+        .iter()
+        .find(|a| a.id == first.account_id())
+        .unwrap();
+    let only = std::slice::from_ref(selected);
+    let key = identity_key(selected);
+    let view = || lock(&pool.scheduler.live).rotation().view(&key, OPUS);
+    let deadline = view().deadline_ms;
+    let held = routed(&pool, only, SONNET, &request("b", SONNET))
+        .await
+        .unwrap();
+    assert_eq!(view().active, 2);
+    // Switching the matching tag keeps the same duty. The lower limit
+    // must block the unsent second call, including on another model.
+    let policy = cfg.pool.untagged.as_mut().unwrap();
+    policy.tags = vec!["b".into()];
+    policy.claude.adaptive.manual_limit = 1;
+    pool.apply_policy(&cfg);
+    assert_eq!(held.commit(), Err(PoolError::RouteChanged));
+    drop(held);
+    assert_eq!(view().deadline_ms, deadline);
+    assert!(routed(&pool, only, SONNET, &request("b", SONNET))
+        .await
+        .is_err());
+    cfg.pool.untagged.as_mut().unwrap().tags = vec!["private".into()];
+    pool.apply_policy(&cfg);
+    pool.reconcile_schedule().await;
+    assert_eq!(view().phase, crate::rotation::Phase::Draining);
+    assert!(routed(&pool, only, OPUS, &request("svc", OPUS))
+        .await
+        .is_err());
+    first.finish(LeaseOutcome::Success);
+    pool.reconcile_schedule().await;
+    let rest = view().rest_until_ms;
+    assert!(rest > scheduling_time_ms());
+    let policy = cfg.pool.untagged.as_mut().unwrap();
+    policy.tags = vec!["a".into()];
+    policy.rotation.rest_minutes = 1;
+    pool.apply_policy(&cfg);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    sample(&pool, selected, &[OPUS], scheduling_time_ms());
+    pool.reconcile_schedule().await;
+    assert_eq!(view().rest_until_ms, rest);
+    for service in ["svc", "b"] {
+        assert!(routed(&pool, only, OPUS, &request(service, OPUS))
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn reimporting_active_legacy_identities_cannot_reset_their_shared_slots() {
+    let mut cfg = scope_config();
+    cfg.pool.max_concurrent_per_account = 1;
+    cfg.pool.max_queue_size = 0;
+    cfg.pool.queue_full_wait_ms = 0;
+    let mut accounts = (0..4)
+        .map(|i| tagged(&format!("old{i}"), &["b"]))
+        .collect::<Vec<_>>();
+    let pool = AccountPool::new(accounts.clone(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    let mut old = vec![];
+    for a in &accounts {
+        pool.get(&a.id)
+            .await
+            .unwrap()
+            .set_supported_models([OPUS.to_owned()])
+            .await;
+        let call = routed(&pool, std::slice::from_ref(a), OPUS, &request("b", OPUS))
+            .await
+            .unwrap();
+        if !old.is_empty() {
+            call.commit().unwrap();
+            // A second round on the same legacy lease shares its slot.
+            call.commit().unwrap();
+        }
+        old.push(call);
+    }
+    pool.replace_accounts(vec![]).await;
+    for a in &mut accounts {
+        a.id = format!("new-{}", a.id);
+        a.tags.push("a".into());
+    }
+    pool.replace_accounts(accounts.clone()).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    for a in &accounts {
+        sample(&pool, a, &[OPUS], scheduling_time_ms());
+    }
+    pool.reconcile_schedule().await;
+    let snapshot = pool.schedule_snapshot(OPUS).unwrap();
+    assert!(snapshot["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["active"] == 1));
+    assert_eq!(
+        snapshot["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["sent"] == 1)
+            .count(),
+        3
+    );
+    assert_eq!(old[0].commit(), Err(PoolError::RouteChanged));
+    assert!(routed(&pool, &accounts, OPUS, &request("svc", OPUS))
+        .await
+        .is_err());
+    drop(old);
+    pool.reconcile_schedule().await;
+    let next = routed(&pool, &accounts, OPUS, &request("svc", OPUS))
+        .await
+        .unwrap();
+    next.commit().unwrap();
+}
+
+#[tokio::test]
+async fn all_scope_never_broadens_services_or_ignores_explicit_inclusions_and_exclusions() {
+    let mut cfg = scope_config();
+    let p = cfg.pool.untagged.as_mut().unwrap();
+    p.scope = SchedulingScope::All;
+    p.tags.clear();
+    let accounts = vec![tagged("a", &["a"]), tagged("b", &["b"]), account("global")];
+    let pool = AccountPool::new(accounts.clone(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    for a in &accounts {
+        sample(&pool, a, &[GPT], scheduling_time_ms() - 50);
+    }
+    pool.reconcile_schedule().await;
+    for (service, id) in [("svc", "a"), ("b", "b"), ("default", "global")] {
+        let req = request(service, GPT);
+        let lease = routed(&pool, &accounts, GPT, &req).await.unwrap();
+        assert_eq!(lease.group(), Some(AccountGroup::NonClaude));
+        assert_eq!(lease.account_id(), id);
+        lease.commit().unwrap();
+    }
+    let service = &mut cfg.proxy_service[0];
+    service.account_ids.push("b".into());
+    service.excluded_account_ids.push("a".into());
+    pool.apply_policy(&cfg);
+    let lease = routed(&pool, &accounts, GPT, &request("svc", GPT))
+        .await
+        .unwrap();
+    assert_eq!(lease.account_id(), "b");
+    cfg.proxy_service[0].excluded_account_ids.push("b".into());
+    pool.apply_policy(&cfg);
+    assert_eq!(lease.commit(), Err(PoolError::RouteChanged));
+}
+
+#[tokio::test]
+async fn a_reconfigured_service_does_not_keep_the_old_tag_on_its_only_seat() {
+    let mut cfg = scope_config();
+    let accounts = (0..8)
+        .map(|i| tagged(&format!("pool{i}"), &["a"]))
+        .collect::<Vec<_>>();
+    let pool = AccountPool::new(accounts.clone(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    for a in &accounts {
+        sample(&pool, a, &[OPUS], scheduling_time_ms() - 50);
+    }
+    pool.reconcile_schedule().await;
+    let first = pool.schedule_snapshot(OPUS).unwrap()["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["phase"] == "on_duty")
+        .unwrap()["account_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Only the seat holder belongs to the old service. Keep all identities
+    // in the scheduler, then replace the allowed set without a new shift.
+    cfg.proxy_service[0].account_tag = Some(ServiceAccountTags::One("private".into()));
+    cfg.proxy_service[0].account_ids = vec![first.clone()];
+    pool.apply_policy(&cfg);
+    let call = routed(&pool, &accounts, OPUS, &request("svc", OPUS))
+        .await
+        .unwrap();
+    assert_eq!(call.account_id(), first);
+    call.commit().unwrap();
+    call.finish(LeaseOutcome::Success);
+    cfg.proxy_service[0].account_tag = Some(ServiceAccountTags::One("a".into()));
+    cfg.proxy_service[0].account_ids.clear();
+    cfg.proxy_service[0]
+        .excluded_account_ids
+        .push(first.clone());
+    pool.apply_policy(&cfg);
+    pool.reconcile_schedule().await;
+    let next = routed(&pool, &accounts, OPUS, &request("svc", OPUS))
+        .await
+        .unwrap();
+    assert_ne!(next.account_id(), first);
+    next.commit().unwrap();
+}
+
+#[tokio::test]
+async fn a_revoked_service_releases_its_queue_ticket_before_the_task_wakes() {
+    let mut cfg = scope_config();
+    cfg.pool.untagged.as_mut().unwrap().claude.queue.capacity = 1;
+    let accounts = (0..4)
+        .map(|i| tagged(&format!("both{i}"), &["a", "b"]))
+        .collect::<Vec<_>>();
+    let pool = AccountPool::new(accounts.clone(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    for a in &accounts {
+        sample(&pool, a, &[OPUS], scheduling_time_ms() - 50);
+    }
+    pool.reconcile_schedule().await;
+    let busy = routed(&pool, &accounts, OPUS, &request("b", OPUS))
+        .await
+        .unwrap();
+    busy.commit().unwrap();
+    let (a, b) = (request("svc", OPUS), request("b", OPUS));
+    let mut old = Box::pin(routed(&pool, &accounts, OPUS, &a));
+    tokio::select! {
+        biased;
+        _ = &mut old => panic!("expected a queued request"),
+        () = tokio::task::yield_now() => {}
+    }
+    assert_eq!(pool.queued(), 1);
+    cfg.proxy_service[0].enabled = false;
+    pool.apply_policy(&cfg);
+    assert_eq!(pool.queued(), 0);
+    let mut next = Box::pin(routed(&pool, &accounts, OPUS, &b));
+    tokio::select! {
+        biased;
+        _ = &mut next => panic!("revoked waiter held the only queue place"),
+        () = tokio::task::yield_now() => {}
+    }
+    assert_eq!(pool.queued(), 1);
+    // Restoring access cannot resurrect the cancelled branch.
+    cfg.proxy_service[0].enabled = true;
+    pool.apply_policy(&cfg);
+    busy.finish(LeaseOutcome::Success);
+    assert_eq!(old.await.err(), Some(PoolError::RouteChanged));
+    next.await.unwrap().commit().unwrap();
+    assert_eq!(pool.queued(), 0);
+}
+
+#[tokio::test]
+async fn a_legacy_waiter_cannot_inherit_a_different_owner_with_the_same_local_id() {
+    let mut cfg = scope_config();
+    cfg.pool.max_concurrent_per_account = 1;
+    let accounts = [tagged("legacy", &["b"])];
+    let pool = AccountPool::new(accounts.to_vec(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    let busy = routed(&pool, &accounts, "", &request("b", ""))
+        .await
+        .unwrap();
+    let route = request("b", "");
+    let mut pending = Box::pin(routed(&pool, &accounts, "", &route));
+    tokio::select! {
+        biased;
+        _ = &mut pending => panic!("expected a legacy waiter"),
+        () = tokio::task::yield_now() => {}
+    }
+    let mut other = tagged("new-owner", &["b"]);
+    other.id.clone_from(&accounts[0].id);
+    pool.replace_accounts(vec![other]).await;
+    drop(busy);
+    assert_eq!(pending.await.err(), Some(PoolError::RouteChanged));
+    let fresh = routed(&pool, &accounts, "", &request("b", ""))
+        .await
+        .unwrap();
+    fresh.commit().unwrap();
+}
+
+#[tokio::test]
+async fn removing_only_the_selected_tag_frees_a_pinned_stream_wait() {
+    let mut cfg = scope_config();
+    cfg.pool.untagged.as_mut().unwrap().claude.queue.capacity = 1;
+    let mut accounts = (0..4)
+        .map(|i| tagged(&format!("both{i}"), &["a", "b"]))
+        .collect::<Vec<_>>();
+    let pool = AccountPool::new(accounts.clone(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    for a in &accounts {
+        sample(&pool, a, &[OPUS], scheduling_time_ms() - 50);
+    }
+    pool.reconcile_schedule().await;
+    let call = routed(&pool, &accounts, OPUS, &request("b", OPUS))
+        .await
+        .unwrap();
+    let ticket = call.wait_for_stream().unwrap();
+    call.finish(LeaseOutcome::Local);
+    assert_eq!(pool.queued(), 1);
+    let selected = accounts
+        .iter_mut()
+        .find(|a| a.id == call.account_id())
+        .unwrap();
+    selected.tags = vec!["a".into()];
+    pool.replace_accounts(accounts.clone()).await;
+    assert_eq!(pool.queued(), 0);
+    assert!(call.try_rearm().await.is_err());
+    drop(ticket);
+    let other = routed(&pool, &accounts, OPUS, &request("svc", OPUS))
+        .await
+        .unwrap();
+    other.commit().unwrap();
+}
+
+#[tokio::test]
+async fn empty_start_requires_a_real_target_in_the_approved_service() {
+    let cfg = scope_config();
+    let mut observe = cfg.clone();
+    observe.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Observe;
+    let a = tagged("a", &["a", "b"]);
+    let pool = AccountPool::new(vec![a.clone()], observe.pool.clone());
+    pool.apply_policy(&observe);
+    let now = scheduling_time_ms();
+    for at in [now - 10_000, now - 10] {
+        sample(&pool, &a, &[GPT], at);
+    }
+    pool.reconcile_schedule().await;
+    pool.validate_policy(&cfg).unwrap();
+    let mut denied = cfg.clone();
+    denied.proxy_service[0]
+        .excluded_account_ids
+        .push(a.id.clone());
+    assert!(pool.validate_policy(&denied).is_err());
+    let mut disabled_key = cfg.clone();
+    disabled_key.api_key[0].enabled = false;
+    assert!(pool.validate_policy(&disabled_key).is_err());
+    let mut wrong_target = cfg;
+    wrong_target.model_mapping[0].target_models = vec!["gpt-5.6-luna".into()];
+    assert!(pool.validate_policy(&wrong_target).is_err());
+}
+
+#[tokio::test]
+async fn inventory_refresh_is_independent_of_the_callers_service_and_route() {
+    let cfg = scope_config();
+    let accounts = [tagged("both", &["a", "b"])];
+    let pool = AccountPool::new(accounts.to_vec(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    let now = scheduling_time_ms();
+    for at in [now - 10_000, now - 10] {
+        sample(&pool, &accounts[0], &[GPT], at);
+    }
+    pool.reconcile_schedule().await;
+    let approved =
+        || pool.schedule_snapshot(OPUS).unwrap()["failover"]["scopes"][0]["approved"] == true;
+    assert!(approved());
+    let caller = request("b", GPT);
+    caller.bind_policy(&cfg);
+    caller.root.scope(pool.reconcile_schedule()).await;
+    assert!(approved());
+}
+
+#[tokio::test]
+async fn a_managed_root_cannot_gain_a_new_legacy_member_on_retry() {
+    let cfg = scope_config();
+    let mut accounts = [tagged("both", &["a", "b"]), tagged("other", &["private"])];
+    let pool = AccountPool::new(accounts.to_vec(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    sample(&pool, &accounts[0], &[GPT], scheduling_time_ms() - 50);
+    let req = request("b", GPT);
+    let original = routed(&pool, &accounts, GPT, &req).await.unwrap();
+    assert_eq!(original.account_id(), "both");
+    drop(original);
+    // A stream retry gets a new snapshot after tag reassignment.
+    accounts[0].tags = vec!["a".into()];
+    accounts[1].tags = vec!["b".into()];
+    pool.replace_accounts(accounts.to_vec()).await;
+    pool.get("other")
+        .await
+        .unwrap()
+        .set_supported_models([GPT.to_owned()])
+        .await;
+    assert!(routed(&pool, &accounts, GPT, &req).await.is_err());
+    let current = routed(&pool, &accounts, GPT, &request("b", GPT))
+        .await
+        .unwrap();
+    assert_eq!(current.account_id(), "other");
+    current.commit().unwrap();
+}
+
+#[tokio::test]
+async fn tagged_transfer_is_limited_to_authorized_tags_and_respects_untagged_only() {
+    let mut cfg = scope_config();
+    cfg.pool.untagged.as_mut().unwrap().tags.push("b".into());
+    let accounts = vec![tagged("a", &["a"]), tagged("b", &["b"])];
+    let pool = AccountPool::new(accounts.clone(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    let now = scheduling_time_ms();
+    for at in [now - 10_000, now - 10] {
+        sample(&pool, &accounts[0], &[GPT], at);
+        sample(&pool, &accounts[1], &[OPUS, GPT], at);
+    }
+    pool.reconcile_schedule().await;
+    let lease = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+        .await
+        .unwrap();
+    assert!(lease.transferred());
+    assert_eq!(lease.account_id(), "a");
+    drop(lease);
+    cfg.pool.untagged.as_mut().unwrap().claude.failover[0].untagged_only = true;
+    pool.apply_policy(&cfg);
+    assert!(routed(&pool, &accounts, OPUS, &transfer(OPUS))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn legacy_selection_outside_the_scope_still_intersects_the_service_before_reserving() {
+    let cfg = scope_config();
+    let accounts = [tagged("b", &["b"]), tagged("private", &["private"])];
+    let pool = AccountPool::new(accounts.to_vec(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    pool.get("b")
+        .await
+        .unwrap()
+        .set_supported_models([GPT.to_owned()])
+        .await;
+    pool.get("private")
+        .await
+        .unwrap()
+        .set_supported_models([OPUS.to_owned()])
+        .await;
+    let mut req = request("b", OPUS);
+    req.exact_model = true;
+    // A pre-refresh snapshot still includes the other service's account.
+    assert!(routed(&pool, &accounts, OPUS, &req).await.is_err());
+    let lease = routed(&pool, &accounts, GPT, &request("b", GPT))
+        .await
+        .unwrap();
+    assert_eq!(lease.account_id(), "b");
+    assert!(!lease.protected());
+    lease.commit().unwrap();
+}
+
+#[tokio::test]
+async fn stopping_scheduling_cannot_revive_a_revoked_tagged_route() {
+    let mut cfg = scope_config();
+    let accounts = [tagged("outside", &["b"])];
+    let pool = AccountPool::new(accounts.to_vec(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    pool.get("outside")
+        .await
+        .unwrap()
+        .set_supported_models([OPUS.to_owned()])
+        .await;
+    let old = request("b", OPUS);
+    let lease = routed(&pool, &accounts, OPUS, &old).await.unwrap();
+    assert!(!lease.protected());
+    cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Observe;
+    cfg.proxy_service[1]
+        .excluded_account_ids
+        .push("outside".into());
+    pool.apply_policy(&cfg);
+    assert_eq!(lease.commit(), Err(PoolError::RouteChanged));
+    drop(lease);
+    // The root was authorized while enforcing, before its first acquisition.
+    cfg.pool.untagged = None;
+    pool.apply_policy(&cfg);
+    if let Ok(lease) = routed(&pool, &accounts, OPUS, &old).await {
+        assert_eq!(lease.commit(), Err(PoolError::RouteChanged));
+    }
+}
+
+#[tokio::test]
+async fn lowering_the_global_limit_rechecks_unsent_legacy_leases_on_both_paths() {
+    for mixed in [true, false] {
+        let mut cfg = scope_config();
+        cfg.pool.max_concurrent_per_account = 2;
+        let accounts = [tagged("outside", &["b"]), tagged("scheduled", &["a"])];
+        let pool = AccountPool::new(accounts.to_vec(), cfg.pool.clone());
+        cfg.proxy_service[0].account_ids.push("outside".into());
+        pool.apply_policy(&cfg);
+        sample(&pool, &accounts[1], &[GPT], scheduling_time_ms() - 50);
+        pool.get("outside")
+            .await
+            .unwrap()
+            .set_supported_models([OPUS.to_owned()])
+            .await;
+        let first = routed(&pool, &accounts, OPUS, &request("b", OPUS))
+            .await
+            .unwrap();
+        first.commit().unwrap();
+        let service = if mixed { "svc" } else { "b" };
+        let held = routed(&pool, &accounts, OPUS, &request(service, OPUS))
+            .await
+            .unwrap();
+        assert_eq!(held.account_id(), "outside");
+        assert_eq!(held.protected(), mixed);
+        cfg.pool.max_concurrent_per_account = 1;
+        pool.apply_policy(&cfg);
+        assert_eq!(held.commit(), Err(PoolError::RouteChanged), "mixed={mixed}");
+        drop(held);
+        assert_eq!(pool.get("outside").await.unwrap().active(), 1);
+        drop(first);
+        let next = routed(&pool, &accounts, OPUS, &request(service, OPUS))
+            .await
+            .unwrap();
+        next.commit().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_untagged_only_rule_does_not_disable_an_unmanaged_authorized_original_model() {
+    let mut cfg = scope_config();
+    cfg.pool.untagged.as_mut().unwrap().claude.failover[0].untagged_only = true;
+    cfg.proxy_service[0].account_tag = None;
+    let accounts = [account("ordinary"), tagged("private", &["a"])];
+    let pool = AccountPool::new(accounts.to_vec(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    pool.get("ordinary")
+        .await
+        .unwrap()
+        .set_supported_models([OPUS.to_owned()])
+        .await;
+    let lease = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+        .await
+        .unwrap();
+    assert_eq!(lease.account_id(), "ordinary");
+    assert!(!lease.transferred());
+    lease.commit().unwrap();
+}
+
+#[tokio::test]
+async fn a_mixed_legacy_reservation_cannot_commit_after_entering_the_scope_without_evidence() {
+    let mut cfg = scope_config();
+    let accounts = [tagged("one", &["a"]), tagged("two", &["b"])];
+    cfg.proxy_service[0].account_ids.push("two".into());
+    let pool = AccountPool::new(accounts.to_vec(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    sample(&pool, &accounts[0], &[GPT], scheduling_time_ms() - 50);
+    pool.get("two")
+        .await
+        .unwrap()
+        .set_supported_models([OPUS.to_owned()])
+        .await;
+    let lease = routed(&pool, &accounts, OPUS, &request("svc", OPUS))
+        .await
+        .unwrap();
+    assert_eq!(lease.account_id(), "two");
+    assert_eq!(lease.group(), None);
+    cfg.pool.untagged.as_mut().unwrap().tags.push("b".into());
+    pool.apply_policy(&cfg);
+    assert_eq!(pool.catalog_view(&accounts[1]).group, None);
+    assert_eq!(lease.commit(), Err(PoolError::RouteChanged));
+}
+
+#[tokio::test]
+async fn untagged_only_survives_a_tag_change_between_selection_and_send() {
+    let mut cfg = failover_config(3);
+    let policy = cfg.pool.untagged.as_mut().unwrap();
+    policy.scope = SchedulingScope::All;
+    policy.claude.failover[0].untagged_only = true;
+    // The service keeps access even after a new tag, but the rule cannot.
+    cfg.proxy_service[0].account_ids = (0..4).map(|i| format!("a{i}")).collect();
+    let (pool, mut accounts) = seeded(&cfg, 4, 0).await;
+    let lease = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+        .await
+        .unwrap();
+    let selected = accounts
+        .iter_mut()
+        .find(|a| a.id == lease.account_id())
+        .unwrap();
+    selected.tags = vec!["new".into()];
+    pool.replace_accounts(accounts).await;
+    assert_eq!(lease.commit(), Err(PoolError::RouteChanged));
+}
+
+#[tokio::test]
+async fn pending_tagged_member_cannot_take_claude_or_gpt_before_independent_confirmation() {
+    let cfg = scope_config();
+    let accounts = [tagged("both", &["a", "b"])];
+    let a = &accounts[0];
+    let pool = AccountPool::new(accounts.to_vec(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    let now = scheduling_time_ms();
+    sample(&pool, a, &[OPUS, GPT], now - 400_000);
+    sample(&pool, a, &[GPT], now - 301_000);
+    sample(&pool, a, &[GPT], now - 300_000);
+    assert_eq!(pool.catalog_view(a).status, CatalogStatus::Pending);
+    assert_eq!(pool.catalog_view(a).confirmations, 1);
+    for service in ["svc", "b"] {
+        for model in [OPUS, GPT] {
+            assert!(routed(&pool, &accounts, model, &request(service, model))
+                .await
+                .is_err());
+        }
+    }
+    sample(&pool, a, &[GPT], now - 50);
+    assert_eq!(pool.catalog_view(a).status, CatalogStatus::NonClaude);
+    let lease = routed(&pool, &accounts, GPT, &request("b", GPT))
+        .await
+        .unwrap();
+    assert_eq!(lease.group(), Some(AccountGroup::NonClaude));
+    sample(&pool, a, &[OPUS, GPT], now - 10);
+    assert_eq!(pool.catalog_view(a).status, CatalogStatus::Claude);
+    assert_eq!(lease.commit(), Err(PoolError::RouteChanged));
+}
+
+#[tokio::test]
+async fn extension_is_shared_across_tags_and_an_unrelated_standby_is_not_a_replacement() {
+    use crosslane_core::config::ShortagePolicy;
+    let mut cfg = scope_config();
+    let p = cfg.pool.untagged.as_mut().unwrap();
+    p.scope = SchedulingScope::All;
+    p.tags.clear();
+    p.rotation.shortage_policy = ShortagePolicy::Adaptive;
+    p.rotation.allow_shift_extension = true;
+    let accounts = vec![
+        tagged("shared", &["a", "b"]),
+        tagged("only-a", &["a"]),
+        tagged("relief", &["a", "b"]),
+    ];
+    let pool = AccountPool::new(accounts.clone(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    sample(&pool, &accounts[0], &[OPUS], scheduling_time_ms() - 50);
+    pool.reconcile_schedule().await;
+    let key = identity_key(&accounts[0]);
+    sample(&pool, &accounts[1], &[OPUS], scheduling_time_ms() - 10);
+    lock(&pool.scheduler.live)
+        .persistent
+        .rotation
+        .end_shift_for_test(&key, scheduling_time_ms());
+    pool.reconcile_schedule().await;
+    let snap = pool.schedule_snapshot(OPUS).unwrap();
+    assert_eq!(snap["rotation"]["extended"], 1);
+    assert!(snap["rotation"]["last_holder_at_risk_ms"].is_number());
+    let busy = routed(&pool, &accounts, OPUS, &request("b", OPUS))
+        .await
+        .unwrap();
+    assert_eq!(busy.account_id(), "shared");
+    busy.commit().unwrap();
+    assert!(routed(&pool, &accounts, OPUS, &request("svc", OPUS))
+        .await
+        .is_err());
+    assert!(routed(&pool, &accounts, OPUS, &request("private", OPUS))
+        .await
+        .is_err());
+    sample(&pool, &accounts[2], &[OPUS], scheduling_time_ms());
+    pool.reconcile_schedule().await;
+    let snap = pool.schedule_snapshot(OPUS).unwrap();
+    assert_eq!(snap["rotation"]["extended"], 0);
+    assert_eq!(snap["rotation"]["draining"], 1);
+    let next = routed(&pool, &accounts, OPUS, &request("svc", OPUS))
+        .await
+        .unwrap();
+    assert_eq!(next.account_id(), "relief");
+    next.commit().unwrap();
+    assert!(routed(&pool, &accounts, OPUS, &request("b", OPUS))
+        .await
+        .is_err());
+    busy.finish(LeaseOutcome::Success);
+    next.finish(LeaseOutcome::Success);
+    let rest = lock(&pool.scheduler.live)
+        .rotation()
+        .view(&key, OPUS)
+        .rest_until_ms;
+    assert!(rest > scheduling_time_ms());
+    for service in ["svc", "b"] {
+        assert!(routed(&pool, &accounts[..1], OPUS, &request(service, OPUS))
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn emergency_singleton_shares_capacity_and_cannot_lend_the_other_tags_target() {
+    use crosslane_core::config::{PartialMode, PartialTrigger, ShortagePolicy};
+    let mut cfg = scope_config();
+    let policy = cfg.pool.untagged.as_mut().unwrap();
+    policy.scope = SchedulingScope::All;
+    policy.tags.clear();
+    policy.rotation.shortage_policy = ShortagePolicy::Adaptive;
+    let f = &mut policy.claude.failover[0];
+    f.service_ids.push("b".into());
+    f.partial.mode = PartialMode::Overflow;
+    f.partial.triggers = vec![PartialTrigger::CapacityShortage];
+    f.partial.allow_zero_on_duty = true;
+    let accounts = vec![tagged("shared", &["a", "b"]), tagged("backup", &["a"])];
+    let pool = AccountPool::new(accounts.clone(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    let now = scheduling_time_ms();
+    sample(&pool, &accounts[0], &[OPUS], now - 5);
+    sample(&pool, &accounts[1], &[GPT], now - 5);
+    pool.reconcile_schedule().await;
+    let busy = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+        .await
+        .unwrap();
+    busy.commit().unwrap();
+    assert_eq!(busy.account_id(), "shared");
+    let mut b = transfer(OPUS);
+    b.service = "b".into();
+    assert!(routed(&pool, &accounts, OPUS, &b).await.is_err());
+    let pending = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+        .await
+        .unwrap();
+    assert_eq!(pending.account_id(), "backup");
+    cfg.pool.untagged.as_mut().unwrap().claude.failover[0]
+        .partial
+        .triggers = vec![PartialTrigger::MemberLoss];
+    pool.apply_policy(&cfg);
+    assert!(pending.commit().is_err());
+    drop(pending);
+    assert_eq!(pool.schedule_snapshot(OPUS).unwrap()["active"], 1);
+    busy.finish(LeaseOutcome::Success);
+    let next = routed(&pool, &accounts, OPUS, &b).await.unwrap();
+    next.commit().unwrap();
+    assert_eq!(next.account_id(), "shared");
+    next.finish(LeaseOutcome::Success);
+}

@@ -2537,6 +2537,27 @@ fn upstream_error(error: ExecuteError, format: ErrorFormat) -> ApiError {
         ExecuteError::Pool(PoolError::QueueFull | PoolError::QueueTimeout) => {
             ApiError::retryable("Service busy, please retry", format)
         }
+        ExecuteError::Pool(PoolError::Unavailable(reason)) if reason == "model_unavailable" => {
+            let mut error = ApiError::new(StatusCode::BAD_REQUEST, "The requested model is not available in this account group.", format);
+            error.error_stage = "model_resolution";
+            error.error_code = "model_not_available";
+            error
+        }
+        ExecuteError::Pool(PoolError::Unavailable(reason)) => {
+            // Expose a stable category, never an account identity, internal
+            // rule name or another service's catalog.
+            tracing::debug!(event = "upstream.route.unavailable", %reason, "no schedulable candidate");
+            let mut error = ApiError::retryable("The requested model is temporarily unavailable.", format);
+            error.error_stage = "account_selection";
+            error.error_code = "route_unavailable";
+            error
+        }
+        ExecuteError::Pool(PoolError::RouteChanged) => {
+            let mut error = ApiError::retryable("The requested route changed before dispatch.", format);
+            error.error_stage = "account_selection";
+            error.error_code = "route_changed";
+            error
+        }
         ExecuteError::Pool(PoolError::NoAvailableAccount(_)) => {
             let mut error = ApiError::retryable(
                 "No upstream accounts are currently available for this service.",

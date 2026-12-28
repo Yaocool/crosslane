@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{Notify, RwLock};
 
+use crate::scheduling::{Binding, RouteRequest, Scheduler};
 use crate::state::{AccountHealth, AccountState};
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -24,6 +25,10 @@ pub enum PoolError {
     QueueTimeout,
     #[error("all matching accounts have exhausted their credit allowance")]
     CreditsExhausted,
+    #[error("no eligible capacity on the requested route ({0})")]
+    Unavailable(String),
+    #[error("the selected route is no longer eligible")]
+    RouteChanged,
 }
 
 /// 账号额度相对于当前池保护配置的状态。
@@ -125,16 +130,26 @@ pub struct ScoreExplanation {
 
 #[derive(Clone)]
 pub struct AccountPool {
-    accounts: Arc<RwLock<IndexMap<String, Arc<AccountState>>>>,
-    config: Arc<StdRwLock<PoolConfig>>,
-    notify: Arc<Notify>,
-    queued: Arc<AtomicUsize>,
+    pub(crate) accounts: Arc<RwLock<IndexMap<String, Arc<AccountState>>>>,
+    pub(crate) config: Arc<StdRwLock<PoolConfig>>,
+    pub(crate) notify: Arc<Notify>,
+    pub(crate) legacy_queued: Arc<AtomicUsize>,
+    pub(crate) scheduler: Arc<Scheduler>,
 }
 
 pub struct AccountLease {
-    state: Arc<AccountState>,
-    account_id: String,
-    notify: Arc<Notify>,
+    pub(crate) state: Arc<AccountState>,
+    pub(crate) scheduler: Arc<Scheduler>,
+    // Keep the sending grant after returning the physical slot. A body or
+    // quota error can arrive after an OAuth renewal or an account reload.
+    pub(crate) sent_grant: std::sync::Mutex<Option<crate::scheduling::SentGrant>>,
+    pub(crate) account_id: String,
+    pub(crate) notify: Arc<Notify>,
+    pub(crate) model: String,
+    pub(crate) route: RouteRequest,
+    pub(crate) binding: Option<Binding>,
+    pub(crate) policy_active: bool,
+    pub(crate) probe: bool,
 }
 
 struct QueueGuard {
@@ -164,7 +179,7 @@ impl AccountLease {
     }
 
     pub async fn settle_credits(&mut self, actual: f64) {
-        if !actual.is_finite() || actual <= 0.0 {
+        if !actual.is_finite() || actual <= 0.0 || !self.current_identity().await {
             return;
         }
         // This optimistic increment only feeds account-selection scoring. The
@@ -195,27 +210,52 @@ impl AccountLease {
 
 impl Drop for AccountLease {
     fn drop(&mut self) {
-        self.state.release_slot();
-        self.state.mark_used_now();
-        self.notify.notify_waiters();
+        if self.binding.is_some() {
+            self.finish(crate::LeaseOutcome::Cancelled);
+        } else {
+            if self
+                .sent_grant
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+            {
+                self.state.legacy_sent.fetch_sub(1, Ordering::AcqRel);
+            }
+            self.state.release_slot();
+            self.state.mark_used_now();
+            self.notify.notify_waiters();
+        }
     }
 }
 
 impl AccountPool {
     pub fn new(accounts: Vec<Account>, config: PoolConfig) -> Self {
+        Self::with_scheduler(accounts, config.clone(), Scheduler::in_memory(config))
+    }
+
+    pub(crate) fn with_scheduler(
+        accounts: Vec<Account>,
+        config: PoolConfig,
+        scheduler: Scheduler,
+    ) -> Self {
+        let mut inventory = IndexMap::new();
         let states = accounts
             .into_iter()
             .map(|account| {
                 let id = account.id.clone();
+                let identity = crate::scheduling::Registration::new(&account);
                 let state = AccountState::new(account, config.max_concurrent_per_account);
+                inventory.insert(id.clone(), (identity, Arc::clone(&state)));
                 (id, state)
             })
             .collect();
+        scheduler.register(inventory);
         Self {
             accounts: Arc::new(RwLock::new(states)),
             config: Arc::new(StdRwLock::new(config)),
             notify: Arc::new(Notify::new()),
-            queued: Arc::new(AtomicUsize::new(0)),
+            legacy_queued: Arc::new(AtomicUsize::new(0)),
+            scheduler: Arc::new(scheduler),
         }
     }
 
@@ -233,23 +273,47 @@ impl AccountPool {
     async fn acquire_selected(
         &self,
         model: &str,
-        _estimated_credits: f64,
+        estimated_credits: f64,
         allowed_ids: Option<&HashSet<String>>,
+    ) -> Result<AccountLease, PoolError> {
+        if self.scheduler.enabled() {
+            return self
+                .acquire_with_policy(
+                    model,
+                    estimated_credits,
+                    allowed_ids,
+                    &HashSet::new(),
+                    &RouteRequest::default(),
+                )
+                .await;
+        }
+        self.acquire_legacy(model, allowed_ids, &RouteRequest::default())
+            .await
+    }
+
+    pub(crate) async fn acquire_legacy(
+        &self,
+        model: &str,
+        allowed_ids: Option<&HashSet<String>>,
+        route: &RouteRequest,
     ) -> Result<AccountLease, PoolError> {
         // Register before inspecting capacity so a release during selection
         // cannot be lost before this request starts waiting.
         let notified = self.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let candidates = self.candidates(model, allowed_ids).await;
+        let candidates = self.candidates(model, allowed_ids, route.exact_model).await;
         if candidates.is_empty() {
             return Err(PoolError::NoAvailableAccount(model.into()));
         }
-        if let Some(lease) = self.try_acquire_candidates(candidates).await {
+        if let Some(lease) = self
+            .try_acquire_candidates(candidates, model, route)
+            .await?
+        {
             return Ok(lease);
         }
         let config = self.config();
-        let (_queue_guard, queue_position) = QueueGuard::enter(Arc::clone(&self.queued));
+        let (_queue_guard, queue_position) = QueueGuard::enter(Arc::clone(&self.legacy_queued));
         let queue_disabled = config.max_queue_size == 0;
         let overflow = queue_disabled || queue_position >= config.max_queue_size;
         if overflow && config.queue_full_wait_ms == 0 {
@@ -283,8 +347,11 @@ impl AccountPool {
             }
             notified.set(self.notify.notified());
             notified.as_mut().enable();
-            let candidates = self.candidates(model, allowed_ids).await;
-            if let Some(lease) = self.try_acquire_candidates(candidates).await {
+            let candidates = self.candidates(model, allowed_ids, route.exact_model).await;
+            if let Some(lease) = self
+                .try_acquire_candidates(candidates, model, route)
+                .await?
+            {
                 return Ok(lease);
             }
         }
@@ -337,31 +404,54 @@ impl AccountPool {
     async fn try_acquire_candidates(
         &self,
         mut candidates: Vec<(f64, Arc<AccountState>)>,
-    ) -> Option<AccountLease> {
+        model: &str,
+        route: &RouteRequest,
+    ) -> Result<Option<AccountLease>, PoolError> {
         candidates
             .sort_by(|left, right| left.0.partial_cmp(&right.0).unwrap_or(CmpOrdering::Equal));
-        let maximum = self.config().max_concurrent_per_account;
+        let mut outcome = Ok(None);
+        let mut busy = false;
         for (_, state) in candidates {
-            // Resolve identity before reserving a slot: cancellation while
-            // waiting for the account lock must not leak active concurrency.
-            let account_id = state.account.read().await.id.clone();
-            if !state.try_acquire_slot(maximum) {
-                continue;
-            }
+            let (account_id, policy_active) =
+                match self.scheduler.reserve_legacy(&state, route).await {
+                    Ok(Some(grant)) => grant,
+                    Ok(None) => {
+                        busy = true;
+                        continue;
+                    }
+                    Err(err) => {
+                        outcome = Err(err);
+                        continue;
+                    }
+                };
             state.mark_used_now();
-            return Some(AccountLease {
+            return Ok(Some(AccountLease {
                 state,
+                scheduler: Arc::clone(&self.scheduler),
+                sent_grant: Default::default(),
                 account_id,
                 notify: Arc::clone(&self.notify),
-            });
+                model: model.to_owned(),
+                route: route.clone(),
+                binding: None,
+                policy_active,
+                probe: false,
+            }));
         }
-        None
+        // A revoked scope cannot wait for a slot. If another authorized
+        // candidate is merely busy, keep its original queue position.
+        if busy {
+            Ok(None)
+        } else {
+            outcome
+        }
     }
 
     async fn candidates(
         &self,
         model: &str,
         allowed_ids: Option<&HashSet<String>>,
+        exact_model: bool,
     ) -> Vec<(f64, Arc<AccountState>)> {
         // Match immutable map keys before taking per-account locks, and release
         // the pool lock before eligibility/scoring can wait on an account update.
@@ -381,7 +471,7 @@ impl AccountPool {
         };
         let mut output = Vec::new();
         for state in accounts {
-            if self.eligible(&state, model).await {
+            if self.eligible(&state, model, true, exact_model).await {
                 let jitter = rand::thread_rng().gen_range(0.0..f64::EPSILON * 1024.0);
                 output.push((self.score(&state).await.score + jitter, state));
             }
@@ -389,11 +479,14 @@ impl AccountPool {
         output
     }
 
-    async fn eligible(&self, state: &Arc<AccountState>, model: &str) -> bool {
-        if state.cooling_expired().await {
-            state.set_health(AccountHealth::Available);
-        }
-        if state.health() != AccountHealth::Available {
+    async fn eligible(
+        &self,
+        state: &Arc<AccountState>,
+        model: &str,
+        activate: bool,
+        exact_model: bool,
+    ) -> bool {
+        if state.scheduling_health(activate) != AccountHealth::Available {
             return false;
         }
         let account = state.account.read().await;
@@ -408,6 +501,9 @@ impl AccountPool {
         }
         if let Some(models) = state.supported_models.read().await.as_ref() {
             let models = &models.ids;
+            if exact_model {
+                return crosslane_translate::model::resolve_model_alias(model, models).is_some();
+            }
             return crosslane_translate::model::can_resolve_dynamic_model(model, models);
         }
         can_serve_subscription(&account, model)
@@ -451,15 +547,15 @@ impl AccountPool {
         }
     }
 
-    pub async fn explain(&self, model: &str) -> Vec<ScoreExplanation> {
+    pub(crate) async fn explain_legacy(&self, model: &str) -> Vec<ScoreExplanation> {
         let accounts = self.accounts.read().await;
         let mut explanations = Vec::new();
         for state in accounts.values() {
-            if self.eligible(state, model).await {
+            if self.eligible(state, model, false, false).await {
                 explanations.push(self.score(state).await);
             } else {
                 let account = state.account.read().await;
-                let health = state.health();
+                let health = state.scheduling_health(false);
                 let reason = if !account.enabled {
                     "disabled".into()
                 } else if matches!(
@@ -498,17 +594,37 @@ impl AccountPool {
 
     pub async fn record_success(&self, account_id: &str) {
         if let Some(state) = self.get(account_id).await {
-            state.consecutive_errors.store(0, Ordering::Relaxed);
-            if state.health() == AccountHealth::Cooling {
-                state.set_health(AccountHealth::Available);
+            if self.scheduler.guards_feedback(&state).await {
+                // Only terminal, generation-matched feedback may influence
+                // a protected account. An HTTP 200 may precede a refusal.
+                return;
             }
+            state.record_success().await;
         }
+    }
+
+    pub async fn record_lease_success(&self, lease: &AccountLease) -> bool {
+        let Some(_grant) = self.legacy_feedback_grant(lease).await else {
+            return false;
+        };
+        lease.state.record_success().await;
+        true
     }
 
     pub async fn record_error(&self, account_id: &str) {
         let Some(state) = self.get(account_id).await else {
             return;
         };
+        self.apply_error(&state).await;
+    }
+
+    pub async fn record_lease_error(&self, lease: &AccountLease) {
+        if let Some(_grant) = self.legacy_feedback_grant(lease).await {
+            self.apply_error(&lease.state).await;
+        }
+    }
+
+    async fn apply_error(&self, state: &AccountState) {
         let count = state.consecutive_errors.fetch_add(1, Ordering::Relaxed) + 1;
         let config = self.config();
         let duration = if count >= config.cooldown.max_error_count {
@@ -523,10 +639,32 @@ impl AccountPool {
         let Some(state) = self.get(account_id).await else {
             return;
         };
-        let now = Instant::now();
+        self.apply_quota_error(&state, None).await;
+    }
+
+    /// Record against the original state and grant. The return value asks
+    /// the caller to persist exhaustion only for a matching terminal error.
+    pub async fn record_lease_quota_error(&self, lease: &AccountLease) -> bool {
+        if self
+            .get(&lease.account_id)
+            .await
+            .is_none_or(|state| !Arc::ptr_eq(&state, &lease.state))
+        {
+            return false;
+        }
+        self.apply_quota_error(&lease.state, Some(lease)).await
+    }
+
+    async fn apply_quota_error(&self, state: &AccountState, lease: Option<&AccountLease>) -> bool {
         let config = self.config();
         let window = Duration::from_millis(config.cooldown.quota_error_window_ms);
         let mut errors = state.quota_errors.lock().await;
+        // Serialize validation and health mutation with grant replacement.
+        let mut account = state.account.write().await;
+        if lease.is_some_and(|lease| !lease.claim_quota_error(&account)) {
+            return false;
+        }
+        let now = Instant::now();
         while errors
             .front()
             .is_some_and(|time| now.duration_since(*time) > window)
@@ -534,13 +672,16 @@ impl AccountPool {
             errors.pop_front();
         }
         errors.push_back(now);
+        state.quota_revision.fetch_add(1, Ordering::Release);
         if errors.len() as u32 >= config.cooldown.quota_error_threshold {
-            state.set_health(AccountHealth::Exhausted);
-            state.account.write().await.credit_exhausted = true;
+            state.exhaust_quota();
+            account.credit_exhausted = true;
+            true
         } else {
             state
                 .cool_for(Duration::from_millis(config.cooldown.error_cooldown_ms))
                 .await;
+            false
         }
     }
 
@@ -548,6 +689,43 @@ impl AccountPool {
         if let Some(state) = self.get(account_id).await {
             state.set_health(AccountHealth::Banned);
         }
+    }
+
+    pub async fn mark_lease_banned(&self, lease: &AccountLease) -> bool {
+        let Some(_grant) = self.legacy_feedback_grant(lease).await else {
+            return false;
+        };
+        lease.state.set_health(AccountHealth::Banned);
+        true
+    }
+
+    /// Automatic recovery is conditional on the exact account and quota
+    /// observation. An operator's explicit reset remains unconditional.
+    pub async fn recover_quota_if(
+        &self,
+        owner: &Arc<AccountState>,
+        revision: u64,
+        valid: impl FnOnce(&Account) -> bool,
+    ) -> bool {
+        let members = self.accounts.read().await;
+        let mut errors = owner.quota_errors.lock().await;
+        let account = owner.account.read().await;
+        let mut until = owner.cooling_until.lock().await;
+        if !members
+            .get(&account.id)
+            .is_some_and(|state| Arc::ptr_eq(state, owner))
+            || owner.quota_revision() != revision
+            || !account.enabled
+            || account.credit_exhausted
+            || !valid(&account)
+            || !owner.clear_exhaustion()
+        {
+            return false;
+        }
+        errors.clear();
+        *until = None;
+        self.notify.notify_waiters();
+        true
     }
 
     pub async fn reset_health(&self, account_id: &str) -> bool {
@@ -689,22 +867,42 @@ impl AccountPool {
     }
 
     pub async fn replace_accounts(&self, accounts: Vec<Account>) {
+        self.replace_accounts_tracking_owners(accounts).await;
+    }
+
+    /// Return IDs whose previous physical account was removed or could
+    /// not be verified. External caches must follow the same decision as
+    /// the pool, including for imports which reuse an email and local ID.
+    pub async fn replace_accounts_tracking_owners(&self, accounts: Vec<Account>) -> Vec<String> {
         let mut next = IndexMap::new();
+        let mut inventory = IndexMap::new();
         let mut current = self.accounts.write().await;
         for account in accounts {
             let id = account.id.clone();
-            if let Some(existing) = current.get(&id) {
-                *existing.account.write().await = account;
-                next.insert(id, Arc::clone(existing));
+            let identity = crate::scheduling::Registration::new(&account);
+            let state = if let Some(existing) = current.get(&id) {
+                let mut old = existing.account.write().await;
+                if crate::scheduling::Registration::can_reuse(&old, &account) {
+                    *old = account;
+                    Arc::clone(existing)
+                } else {
+                    AccountState::new(account, self.config().max_concurrent_per_account)
+                }
             } else {
-                next.insert(
-                    id,
-                    AccountState::new(account, self.config().max_concurrent_per_account),
-                );
-            }
+                AccountState::new(account, self.config().max_concurrent_per_account)
+            };
+            inventory.insert(id.clone(), (identity, Arc::clone(&state)));
+            next.insert(id, state);
         }
+        let retired = current
+            .iter()
+            .filter(|(id, state)| next.get(*id).is_none_or(|new| !Arc::ptr_eq(new, state)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.scheduler.register(inventory);
         *current = next;
         self.notify.notify_waiters();
+        retired
     }
 
     /// Read account counts using the same health and credit gates as scheduling.
@@ -768,10 +966,6 @@ impl AccountPool {
         counts
     }
 
-    pub fn queued(&self) -> usize {
-        self.queued.load(Ordering::Relaxed)
-    }
-
     pub async fn active(&self) -> usize {
         self.accounts
             .read()
@@ -786,6 +980,11 @@ impl AccountPool {
     }
 
     pub fn update_config(&self, config: PoolConfig) {
+        self.scheduler.update_pool(&config);
+        self.install_config(config);
+    }
+
+    pub(crate) fn install_config(&self, config: PoolConfig) {
         match self.config.write() {
             Ok(mut current) => *current = config,
             Err(poisoned) => *poisoned.into_inner() = config,
@@ -793,7 +992,7 @@ impl AccountPool {
         self.notify.notify_waiters();
     }
 
-    fn config(&self) -> PoolConfig {
+    pub(crate) fn config(&self) -> PoolConfig {
         self.config
             .read()
             .map(|config| config.clone())
@@ -801,7 +1000,7 @@ impl AccountPool {
     }
 }
 
-fn can_serve_subscription(account: &Account, model: &str) -> bool {
+pub(crate) fn can_serve_subscription(account: &Account, model: &str) -> bool {
     if account.credentials.auth_method == crosslane_core::account::AuthMethod::ApiKey {
         return true;
     }

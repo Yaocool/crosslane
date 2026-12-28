@@ -2081,9 +2081,15 @@ mod tests {
         );
         let pool = state.pool();
 
-        let first = RefreshedCredentials {
-            account_id: "acc_00000001".into(),
-            credentials: Credentials {
+        let first = RefreshedCredentials::for_account(
+            pool.get("acc_00000001")
+                .await
+                .unwrap()
+                .account
+                .read()
+                .await
+                .clone(),
+            Credentials {
                 access_token: "new-one".into(),
                 refresh_token: Some("new-one-refresh".into()),
                 client_id: Some("client-id".into()),
@@ -2092,11 +2098,17 @@ mod tests {
                 expires_at: 3_000_000_000,
                 auth_method: AuthMethod::Idc,
             },
-            profile_arn: None,
-        };
-        let second = RefreshedCredentials {
-            account_id: "acc_00000002".into(),
-            credentials: Credentials {
+            None,
+        );
+        let second = RefreshedCredentials::for_account(
+            pool.get("acc_00000002")
+                .await
+                .unwrap()
+                .account
+                .read()
+                .await
+                .clone(),
+            Credentials {
                 access_token: "new-two".into(),
                 refresh_token: Some("new-two-refresh".into()),
                 client_id: Some("client-id".into()),
@@ -2105,8 +2117,8 @@ mod tests {
                 expires_at: 3_000_000_001,
                 auth_method: AuthMethod::Idc,
             },
-            profile_arn: None,
-        };
+            None,
+        );
 
         let (first_result, second_result) = tokio::join!(
             state.persist_refreshed_credentials(&pool, first),

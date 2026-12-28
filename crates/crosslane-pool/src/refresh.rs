@@ -1,6 +1,7 @@
 //! IdC refresh-token flow with per-account stampede prevention.
 
 use std::future::{ready, Future};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crosslane_core::account::{Account, AuthMethod, Credentials};
@@ -9,8 +10,9 @@ use crosslane_kiro::identity::ide_auth_user_agent;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::RwLockWriteGuard;
 
-use crate::{AccountHealth, AccountPool};
+use crate::{AccountHealth, AccountPool, AccountState};
 
 const SOCIAL_REFRESH_URL: &str = "https://prod.us-east-1.auth.desktop.kiro.dev/refreshToken";
 
@@ -34,6 +36,49 @@ pub struct RefreshedCredentials {
     pub account_id: String,
     pub credentials: Credentials,
     pub profile_arn: Option<String>,
+    // The grant consumed by this refresh. Never persist or log this snapshot.
+    origin: Account,
+}
+
+impl RefreshedCredentials {
+    pub fn for_account(
+        origin: Account,
+        credentials: Credentials,
+        profile_arn: Option<String>,
+    ) -> Self {
+        Self {
+            account_id: origin.id.clone(),
+            credentials,
+            profile_arn,
+            origin,
+        }
+    }
+
+    /// Operator edits and usage probes may overlap refresh. Reusing an account
+    /// ID for another principal or another device must never inherit its grant.
+    pub fn same_owner(left: &Account, right: &Account) -> bool {
+        left.id == right.id
+            && left.created_at == right.created_at
+            && left.machine_id == right.machine_id
+            && crate::scheduling::same_identity(left, right)
+    }
+
+    /// The caller may already have installed the response in memory, while
+    /// durable storage must still hold the original grant or that same result.
+    pub fn applies_to(&self, current: &Account) -> bool {
+        Self::same_owner(&self.origin, current)
+            && (matches_grant(
+                current,
+                &self.origin.credentials,
+                self.origin.profile_arn.as_deref(),
+            ) || matches_grant(
+                current,
+                &self.credentials,
+                self.profile_arn
+                    .as_deref()
+                    .or(self.origin.profile_arn.as_deref()),
+            ))
+    }
 }
 
 /// Credential state reloaded from the durable account source after an IdC
@@ -42,6 +87,29 @@ pub struct RefreshedCredentials {
 pub struct ReloadedCredentials {
     pub credentials: Credentials,
     pub profile_arn: Option<String>,
+}
+
+/// The reload hook may replace an unverified grant with a fresh AccountState.
+/// Release the old health marker when handing off, including on cancellation.
+struct Refreshing<'a> {
+    state: &'a Arc<AccountState>,
+    installed: bool,
+}
+
+impl<'a> Refreshing<'a> {
+    fn begin(state: &'a Arc<AccountState>) -> Self {
+        state.begin_refresh();
+        Self {
+            state,
+            installed: false,
+        }
+    }
+}
+
+impl Drop for Refreshing<'_> {
+    fn drop(&mut self) {
+        self.state.restore_health_after_refresh(self.installed);
+    }
 }
 
 /// Result of a refresh operation. A persistence error is deliberately carried
@@ -223,7 +291,12 @@ impl TokenRefresher {
     {
         let state = pool.get(account_id).await.ok_or(RefreshError::NotFound)?;
         let _singleflight = state.refresh_lock.lock().await;
-        let mut snapshot = state.account.read().await.clone();
+        let replacement;
+        let _replacement_flight;
+        let mut snapshot = registered_account(pool, account_id, &state)
+            .await
+            .ok_or(RefreshError::NotFound)?
+            .clone();
         if rejected_access_token
             .is_some_and(|rejected| snapshot.credentials.access_token.as_str() != rejected)
         {
@@ -233,17 +306,28 @@ impl TokenRefresher {
             return Ok(RefreshOutcome::unchanged());
         }
         validate_refreshable(&snapshot)?;
-        let health_before_refresh = state.health();
-        state.set_health(AccountHealth::Refreshing);
+        let mut refreshing = Refreshing::begin(&state);
         let mut result = self.request_tokens(&snapshot).await;
         if snapshot.credentials.auth_method == AuthMethod::Idc
             && result
                 .as_ref()
                 .is_err_and(|failure| failure.status() == Some(400))
         {
+            if !registered_account(pool, account_id, &state)
+                .await
+                .is_some_and(|account| same_grant(&snapshot, &account))
+            {
+                return Ok(RefreshOutcome::unchanged());
+            }
             let reloaded = match reload().await {
                 Ok(reloaded) => reloaded,
                 Err(error) => {
+                    let Some(account) = registered_account(pool, account_id, &state).await else {
+                        return Ok(RefreshOutcome::unchanged());
+                    };
+                    if !same_grant(&snapshot, &account) {
+                        return Ok(RefreshOutcome::unchanged());
+                    }
                     state.set_health(AccountHealth::Banned);
                     return Err(RefreshError::CredentialReload(error));
                 }
@@ -255,22 +339,62 @@ impl TokenRefresher {
                     refresh_inputs_changed(&snapshot.credentials, &reloaded.credentials);
                 if access_token_changed || refresh_inputs_changed {
                     {
-                        let mut account = state.account.write().await;
+                        // The durable reload can publish the new grant into a
+                        // separate state so that old leases and model evidence
+                        // cannot follow it. Own its singleflight guard before
+                        // accepting exactly the grant the hook just returned.
+                        let Some(active) = pool.get(account_id).await else {
+                            return Ok(RefreshOutcome::unchanged());
+                        };
+                        let replaced = !Arc::ptr_eq(&active, &state);
+                        let target = if replaced {
+                            replacement = active;
+                            _replacement_flight = replacement.refresh_lock.lock().await;
+                            &replacement
+                        } else {
+                            &state
+                        };
+                        let Some(mut account) = registered_account(pool, account_id, target).await
+                        else {
+                            return Ok(RefreshOutcome::unchanged());
+                        };
+                        let installed = matches_grant(
+                            &account,
+                            &reloaded.credentials,
+                            reloaded.profile_arn.as_deref(),
+                        );
+                        if !RefreshedCredentials::same_owner(&snapshot, &account)
+                            || (!installed && (replaced || !same_grant(&snapshot, &account)))
+                        {
+                            return Ok(RefreshOutcome::unchanged());
+                        }
+                        if replaced {
+                            refreshing = Refreshing::begin(target);
+                        }
                         account.credentials = reloaded.credentials;
                         account.profile_arn = reloaded.profile_arn;
                         snapshot = account.clone();
                     }
-                    if access_token_changed {
-                        state.restore_health_after_refresh(health_before_refresh);
+                    if access_token_changed
+                        && !snapshot.credentials.access_token.trim().is_empty()
+                        && !snapshot.is_token_expiring(now_secs(), 0)
+                    {
+                        refreshing.installed = true;
                         return Ok(RefreshOutcome::changed());
                     }
                     if let Err(error) = validate_refreshable(&snapshot) {
-                        state.set_health(AccountHealth::Banned);
+                        refreshing.state.set_health(AccountHealth::Banned);
                         return Err(error);
                     }
                     result = self.request_tokens(&snapshot).await;
                 }
             }
+        }
+        let Some(mut account) = registered_account(pool, account_id, refreshing.state).await else {
+            return Ok(RefreshOutcome::unchanged());
+        };
+        if !same_grant(&snapshot, &account) {
+            return Ok(RefreshOutcome::unchanged());
         }
         match result {
             Ok(tokens) => {
@@ -280,24 +404,24 @@ impl TokenRefresher {
                     expires_in,
                     profile_arn,
                 } = tokens;
-                let refreshed = {
-                    let mut account = state.account.write().await;
-                    account.credentials.access_token = access_token;
-                    if let Some(refresh_token) = refresh_token {
-                        account.credentials.refresh_token = Some(refresh_token);
-                    }
-                    account.credentials.expires_at = now_secs() + expires_in;
-                    if let Some(profile_arn) = profile_arn.as_ref() {
-                        account.profile_arn = Some(profile_arn.clone());
-                    }
-                    RefreshedCredentials {
-                        account_id: account.id.clone(),
-                        credentials: account.credentials.clone(),
-                        profile_arn,
-                    }
-                };
+                account.credentials.access_token = access_token;
+                if let Some(refresh_token) = refresh_token {
+                    account.credentials.refresh_token = Some(refresh_token);
+                }
+                account.credentials.expires_at = now_secs().saturating_add(expires_in);
+                if let Some(profile_arn) = profile_arn.as_ref() {
+                    account.profile_arn = Some(profile_arn.clone());
+                }
+                let refreshed = RefreshedCredentials::for_account(
+                    snapshot,
+                    account.credentials.clone(),
+                    profile_arn,
+                );
+                // The issuer may already have revoked the old grant. Keep
+                // the new one usable even if persistence is interrupted.
+                refreshing.installed = true;
+                drop(account);
                 let persistence_error = persist(refreshed).await.err();
-                state.restore_health_after_refresh(health_before_refresh);
                 Ok(RefreshOutcome {
                     changed: true,
                     persistence_error,
@@ -305,11 +429,7 @@ impl TokenRefresher {
             }
             Err(failure) => {
                 if force || snapshot.credentials.expires_at <= now_secs() {
-                    state.set_health(AccountHealth::Banned);
-                } else {
-                    // A proactive refresh failure must not discard an access
-                    // token that is still valid.
-                    state.restore_health_after_refresh(health_before_refresh);
+                    refreshing.state.set_health(AccountHealth::Banned);
                 }
                 Err(failure.into_refresh_error())
             }
@@ -375,12 +495,23 @@ impl TokenRefresher {
         match response {
             Ok(response) if response.status().is_success() => {
                 let status = response.status().as_u16();
-                response.json::<RefreshResponse>().await.map_err(|error| {
+                let mut tokens = response.json::<RefreshResponse>().await.map_err(|error| {
                     RefreshRequestFailure::Upstream {
                         status: Some(status),
                         message: error.to_string(),
                     }
-                })
+                })?;
+                if tokens.access_token.trim().is_empty() || tokens.expires_in <= 0 {
+                    return Err(RefreshRequestFailure::Upstream {
+                        status: Some(status),
+                        message: "refresh returned an empty or expired access token".into(),
+                    });
+                }
+                tokens.refresh_token = tokens
+                    .refresh_token
+                    .filter(|value| !value.trim().is_empty());
+                tokens.profile_arn = tokens.profile_arn.filter(|value| !value.trim().is_empty());
+                Ok(tokens)
             }
             Ok(response) => {
                 let status = response.status();
@@ -412,6 +543,32 @@ impl TokenRefresher {
         }
         failures
     }
+}
+
+/// Match replace_accounts' lock order. The caller must release this guard
+/// before invoking a hook or making a network request.
+async fn registered_account<'a>(
+    pool: &AccountPool,
+    id: &str,
+    state: &'a Arc<AccountState>,
+) -> Option<RwLockWriteGuard<'a, Account>> {
+    let accounts = pool.accounts.read().await;
+    if !Arc::ptr_eq(accounts.get(id)?, state) {
+        return None;
+    }
+    Some(state.account.write().await)
+}
+
+fn same_grant(origin: &Account, current: &Account) -> bool {
+    RefreshedCredentials::same_owner(origin, current)
+        && matches_grant(current, &origin.credentials, origin.profile_arn.as_deref())
+}
+
+fn matches_grant(account: &Account, credentials: &Credentials, profile_arn: Option<&str>) -> bool {
+    account.profile_arn.as_deref() == profile_arn
+        && account.credentials.access_token == credentials.access_token
+        && account.credentials.expires_at == credentials.expires_at
+        && !refresh_inputs_changed(&account.credentials, credentials)
 }
 
 fn validate_refreshable(account: &Account) -> Result<(), RefreshError> {
@@ -714,6 +871,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_refresh_cannot_rotate_or_ban_a_replaced_grant() {
+        for (status, new_principal) in [(200, false), (403, false), (200, true)] {
+            let server = MockServer::start().await;
+            let started = Arc::new(tokio::sync::Notify::new());
+            let invoked = Arc::clone(&started);
+            Mock::given(method("POST"))
+                .and(path("/refresh"))
+                .respond_with(move |_: &wiremock::Request| {
+                    invoked.notify_one();
+                    ResponseTemplate::new(status)
+                        .set_delay(Duration::from_millis(80))
+                        .set_body_json(json!({
+                            "accessToken":"stale-access", "refreshToken":"stale-refresh", "expiresIn":3600
+                        }))
+                })
+                .expect(1)
+                .mount(&server)
+                .await;
+            let pool = AccountPool::new(vec![account()], PoolConfig::default());
+            let refresher = TokenRefresher::new(300)
+                .unwrap()
+                .with_endpoint(format!("{}/refresh", server.uri()));
+            let refresh =
+                refresher.refresh_account_and_persist(&pool, "acc_refresh", true, |_| async {
+                    panic!("superseded response reached persistence");
+                });
+            let (response, _) = tokio::join!(refresh, async {
+                tokio::time::timeout(Duration::from_secs(5), started.notified())
+                    .await
+                    .unwrap();
+                let mut replacement = account();
+                if new_principal {
+                    replacement.email = "replacement@example.com".into();
+                }
+                replacement.credentials.refresh_token = Some("replacement".into());
+                pool.replace_accounts(vec![replacement]).await;
+            });
+            assert!(!response.unwrap().changed);
+            let runtime = pool.get("acc_refresh").await.unwrap();
+            assert_eq!(runtime.health(), AccountHealth::Available);
+            let current = runtime.account.read().await;
+            assert_eq!(
+                current.credentials.refresh_token.as_deref(),
+                Some("replacement")
+            );
+            assert_eq!(current.credentials.access_token, "old-access-token");
+        }
+    }
+
+    #[tokio::test]
     async fn concurrent_auth_failures_share_one_rotated_token() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -911,6 +1118,162 @@ mod tests {
             account.credentials.refresh_token.as_deref(),
             Some("recovered-refresh")
         );
+    }
+
+    #[tokio::test]
+    async fn idc_reload_can_handoff_only_to_the_exact_published_owner_and_grant() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/refresh"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("invalid_request"))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let refresher = TokenRefresher::new(300)
+            .unwrap()
+            .with_endpoint(format!("{}/refresh", server.uri()));
+        for (same_owner, same_grant) in [(true, true), (true, false), (false, true)] {
+            let mut idc = account();
+            idc.credentials.auth_method = AuthMethod::Idc;
+            idc.credentials.client_id = Some("test-id".into());
+            idc.credentials.client_secret = Some("test-secret".into());
+            let pool = AccountPool::new(vec![idc.clone()], PoolConfig::default());
+            let original = pool.get(&idc.id).await.unwrap();
+            idc.credentials.access_token = "rotated-access".into();
+            idc.credentials.expires_at = now_secs() + 3600;
+            let loaded = idc.credentials.clone();
+            if !same_owner {
+                idc.created_at += 1;
+            }
+            if !same_grant {
+                idc.credentials.refresh_token = Some("a-newer-grant".into());
+            }
+            let published = idc.clone();
+            let writer = pool.clone();
+            let result = refresher
+                .refresh_account_and_persist_with_reload(
+                    &pool,
+                    &idc.id,
+                    false,
+                    || async move {
+                        writer.replace_accounts(vec![published]).await;
+                        Ok(Some(ReloadedCredentials {
+                            credentials: loaded,
+                            profile_arn: None,
+                        }))
+                    },
+                    |_| async { panic!("the prior grant must not persist over a reload") },
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.changed, same_owner && same_grant);
+            let active = pool.get(&idc.id).await.unwrap();
+            assert!(!Arc::ptr_eq(&active, &original));
+            assert_eq!(original.health(), AccountHealth::Available);
+            assert_eq!(active.health(), AccountHealth::Available);
+            assert_eq!(
+                active.account.read().await.credentials.refresh_token,
+                idc.credentials.refresh_token
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_refresh_cannot_install_an_unusable_grant() {
+        for (token, lifetime) in [("  ", 3600), ("new-access", 0), ("new-access", -1)] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "accessToken": token, "expiresIn": lifetime, "refreshToken": "rotated"
+                })))
+                .mount(&server)
+                .await;
+            let original = account();
+            let pool = AccountPool::new(vec![original.clone()], PoolConfig::default());
+            let result = TokenRefresher::new(300)
+                .unwrap()
+                .with_endpoint(format!("{}/refresh", server.uri()))
+                .refresh_account_and_persist(&pool, &original.id, true, |_| async {
+                    panic!("invalid credentials reached persistence");
+                })
+                .await;
+            assert!(matches!(result, Err(RefreshError::Upstream(_))));
+            let state = pool.get(&original.id).await.unwrap();
+            assert_eq!(state.health(), AccountHealth::Banned);
+            assert!(state.account.read().await.credentials == original.credentials);
+        }
+    }
+
+    #[tokio::test]
+    async fn blank_optional_refresh_fields_do_not_erase_existing_grants() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accessToken":"valid", "expiresIn":3600, "refreshToken":"", "profileArn":" "
+            })))
+            .mount(&server)
+            .await;
+        let mut original = account();
+        original.profile_arn = Some("original-profile".into());
+        let pool = AccountPool::new(vec![original.clone()], PoolConfig::default());
+        TokenRefresher::new(300)
+            .unwrap()
+            .with_endpoint(format!("{}/refresh", server.uri()))
+            .refresh_account(&pool, &original.id, true)
+            .await
+            .unwrap();
+        let state = pool.get(&original.id).await.unwrap();
+        let renewed = state.account.read().await;
+        assert_eq!(renewed.credentials.access_token, "valid");
+        assert_eq!(
+            renewed.credentials.refresh_token,
+            original.credentials.refresh_token
+        );
+        assert_eq!(renewed.profile_arn, original.profile_arn);
+    }
+
+    #[tokio::test]
+    async fn cancelling_or_failing_a_refresh_does_not_clear_a_ban() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/refresh"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let mut expiring = account();
+        expiring.credentials.expires_at = now_secs() + 60;
+        let pool = AccountPool::new(vec![expiring], PoolConfig::default());
+        let state = pool.get("acc_refresh").await.unwrap();
+        let refresher = TokenRefresher::new(300)
+            .unwrap()
+            .with_endpoint(format!("{}/refresh", server.uri()));
+
+        pool.mark_banned("acc_refresh").await;
+        assert!(refresher
+            .refresh_account(&pool, "acc_refresh", false)
+            .await
+            .is_err());
+        assert_eq!(state.health(), AccountHealth::Banned);
+        // Cancelling before a response drops the guard without a new grant.
+        drop(Refreshing::begin(&state));
+        assert_eq!(state.health(), AccountHealth::Banned);
+        // A late soft error must not downgrade the earlier hard rejection.
+        let guard = Refreshing::begin(&state);
+        pool.record_error("acc_refresh").await;
+        assert_eq!(state.health(), AccountHealth::Refreshing);
+        drop(guard);
+        assert_eq!(state.health(), AccountHealth::Banned);
+        // A manual reset while refreshing still takes precedence.
+        let guard = Refreshing::begin(&state);
+        state.reset_health().await;
+        drop(guard);
+        assert_eq!(state.health(), AccountHealth::Available);
+        // Completing the refresh must also respect an intervening hard denial.
+        let mut guard = Refreshing::begin(&state);
+        pool.mark_banned("acc_refresh").await;
+        guard.installed = true;
+        drop(guard);
+        assert_eq!(state.health(), AccountHealth::Banned);
     }
 
     #[tokio::test]

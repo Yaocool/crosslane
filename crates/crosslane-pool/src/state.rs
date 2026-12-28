@@ -18,6 +18,11 @@ pub enum AccountHealth {
     Refreshing = 4,
 }
 
+// Overlay the singleflight marker on the prior health. Soft errors still
+// see a ban or exhausted quota, and an explicit set_health supersedes the
+// refresh in the same atomic write.
+const REFRESH_IN_PROGRESS: u8 = 1 << 7;
+
 impl AccountHealth {
     fn from_u8(value: u8) -> Self {
         match value {
@@ -39,12 +44,16 @@ pub struct AccountModels {
 pub struct AccountState {
     pub account: RwLock<Account>,
     pub(crate) active: AtomicUsize,
+    // Direct legacy leases do not have a scheduler reservation. Track the
+    // subset that crossed the send boundary before activation or a retag.
+    pub(crate) legacy_sent: AtomicUsize,
     health: AtomicU8,
     pub(crate) refresh_lock: Mutex<()>,
     pub(crate) last_used_ms: AtomicU64,
     pub(crate) consecutive_errors: AtomicU32,
     pub(crate) cooling_until: Mutex<Option<Instant>>,
     pub(crate) quota_errors: Mutex<VecDeque<Instant>>,
+    pub(crate) quota_revision: AtomicU64,
     pub(crate) supported_models: RwLock<Option<AccountModels>>,
 }
 
@@ -53,39 +62,49 @@ impl AccountState {
         Arc::new(Self {
             account: RwLock::new(account),
             active: AtomicUsize::new(0),
+            legacy_sent: AtomicUsize::new(0),
             health: AtomicU8::new(AccountHealth::Available as u8),
             refresh_lock: Mutex::new(()),
             last_used_ms: AtomicU64::new(0),
             consecutive_errors: AtomicU32::new(0),
             cooling_until: Mutex::new(None),
             quota_errors: Mutex::new(VecDeque::new()),
+            quota_revision: AtomicU64::new(0),
             supported_models: RwLock::new(None),
         })
     }
 
     pub fn health(&self) -> AccountHealth {
-        AccountHealth::from_u8(self.health.load(Ordering::Acquire))
+        let value = self.health.load(Ordering::Acquire);
+        if value & REFRESH_IN_PROGRESS != 0 {
+            AccountHealth::Refreshing
+        } else {
+            AccountHealth::from_u8(value)
+        }
     }
 
     pub fn set_health(&self, health: AccountHealth) {
         self.health.store(health as u8, Ordering::Release);
     }
 
-    pub(crate) fn restore_health_after_refresh(&self, previous: AccountHealth) {
-        let restored = match previous {
-            AccountHealth::Cooling | AccountHealth::Exhausted => previous,
-            AccountHealth::Available | AccountHealth::Banned | AccountHealth::Refreshing => {
-                AccountHealth::Available
-            }
-        };
-        // A request that was already in flight can update health while the token
-        // refresh is running. Preserve that newer state instead of overwriting it.
-        let _result = self.health.compare_exchange(
-            AccountHealth::Refreshing as u8,
-            restored as u8,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+    pub(crate) fn begin_refresh(&self) {
+        self.health.fetch_or(REFRESH_IN_PROGRESS, Ordering::AcqRel);
+    }
+
+    pub(crate) fn restore_health_after_refresh(&self, installed: bool) {
+        let _ = self
+            .health
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                if value & REFRESH_IN_PROGRESS == 0 {
+                    return None;
+                }
+                let previous = value & !REFRESH_IN_PROGRESS;
+                Some(if installed && previous == AccountHealth::Banned as u8 {
+                    AccountHealth::Available as u8
+                } else {
+                    previous
+                })
+            });
     }
 
     pub fn active(&self) -> usize {
@@ -114,11 +133,42 @@ impl AccountState {
     }
 
     pub async fn reset_health(&self) {
-        self.set_health(AccountHealth::Available);
+        // Take the same lock order as quota feedback and publish the reset
+        // only once all of its state can be changed without yielding.
+        let mut errors = self.quota_errors.lock().await;
+        let mut account = self.account.write().await;
+        let mut until = self.cooling_until.lock().await;
+        errors.clear();
+        self.quota_revision.fetch_add(1, Ordering::Release);
+        account.credit_exhausted = false;
+        *until = None;
         self.consecutive_errors.store(0, Ordering::Relaxed);
-        *self.cooling_until.lock().await = None;
-        self.quota_errors.lock().await.clear();
-        self.account.write().await.credit_exhausted = false;
+        self.set_health(AccountHealth::Available);
+    }
+
+    /// Fence in-flight usage checks against newer rejections and explicit resets.
+    pub fn quota_revision(&self) -> u64 {
+        self.quota_revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn exhaust_quota(&self) {
+        let _ = self
+            .health
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                (old & !REFRESH_IN_PROGRESS != AccountHealth::Banned as u8)
+                    .then_some((old & REFRESH_IN_PROGRESS) | AccountHealth::Exhausted as u8)
+            });
+    }
+
+    /// A quota check may clear only exhaustion, including the disk-only
+    /// flag at startup. It must not clear a ban, cooling or a token refresh.
+    pub(crate) fn clear_exhaustion(&self) -> bool {
+        self.health
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                (old == AccountHealth::Exhausted as u8 || old == AccountHealth::Available as u8)
+                    .then_some(AccountHealth::Available as u8)
+            })
+            .is_ok()
     }
 
     pub async fn set_supported_models(&self, models: impl IntoIterator<Item = String>) {
@@ -170,8 +220,68 @@ impl AccountState {
     }
 
     pub(crate) async fn cool_for(&self, duration: Duration) {
-        self.set_health(AccountHealth::Cooling);
-        *self.cooling_until.lock().await = Some(Instant::now() + duration);
+        let mut until = self.cooling_until.lock().await;
+        let next = Instant::now() + duration;
+        if self
+            .health
+            .fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |health| match AccountHealth::from_u8(health & !REFRESH_IN_PROGRESS) {
+                    AccountHealth::Exhausted | AccountHealth::Banned => None,
+                    _ => Some((health & REFRESH_IN_PROGRESS) | AccountHealth::Cooling as u8),
+                },
+            )
+            .is_ok()
+        {
+            *until = Some(until.map_or(next, |old| old.max(next)));
+        }
+    }
+
+    pub(crate) async fn record_success(&self) {
+        let mut until = self.cooling_until.lock().await;
+        self.consecutive_errors.store(0, Ordering::Relaxed);
+        // Never overwrite a concurrent ban or quota exhaustion, and do not
+        // let a cleared deadline extend the next, unrelated cooldown.
+        if self
+            .health
+            .compare_exchange(
+                AccountHealth::Cooling as u8,
+                AccountHealth::Available as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            *until = None;
+        }
+    }
+
+    /// The scheduler never waits while holding its decision lock. A cooling
+    /// transition in progress is treated as unavailable until the next pass.
+    pub(crate) fn scheduling_health(&self, activate: bool) -> AccountHealth {
+        if self.health() == AccountHealth::Cooling {
+            if let Ok(mut until) = self.cooling_until.try_lock() {
+                if until.is_some_and(|expiry| expiry <= Instant::now()) {
+                    if !activate {
+                        return AccountHealth::Available;
+                    }
+                    if self
+                        .health
+                        .compare_exchange(
+                            AccountHealth::Cooling as u8,
+                            AccountHealth::Available as u8,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        *until = None;
+                    }
+                }
+            }
+        }
+        self.health()
     }
 }
 

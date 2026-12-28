@@ -5,6 +5,7 @@ pub mod failover;
 mod pool;
 mod refresh;
 pub mod rotation;
+mod scheduling;
 mod state;
 
 pub use pool::{
@@ -13,5 +14,9 @@ pub use pool::{
 };
 pub use refresh::{
     RefreshError, RefreshOutcome, RefreshedCredentials, ReloadedCredentials, TokenRefresher,
+};
+pub use scheduling::{
+    identity_key, scheduling_time_ms, LeaseOutcome, RequestBudget, RoutePreview, RouteRequest,
+    ScheduleHealth, WaitGuard,
 };
 pub use state::{AccountHealth, AccountModels, AccountState};
