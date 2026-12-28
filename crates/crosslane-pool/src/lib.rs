@@ -1,5 +1,6 @@
 //! Weighted multi-account scheduler with RAII permits and credit reservations.
 
+pub mod catalog;
 mod pool;
 mod refresh;
 mod state;
