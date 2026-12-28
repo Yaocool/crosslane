@@ -249,6 +249,27 @@ target_models = ["claude-sonnet-4.6"]
         vec!["kiro"]
     );
     assert!(config.model_mapping[0].providers.is_empty());
+    assert!(config.model_mapping[0].excluded_service_ids.is_empty());
+}
+
+#[test]
+fn model_mapping_rejects_unknown_service_exclusions_without_echoing_the_id() {
+    let config: Config = toml::from_str(
+        r#"[[model_mapping]]
+name = "example"
+type = "replace"
+source_models = ["*"]
+target_models = ["fast"]
+excluded_service_ids = ["unknown-input"]
+"#,
+    )
+    .unwrap();
+    let error = config.validate().unwrap_err().to_string();
+    assert!(
+        error.contains("model_mapping.0.excluded_service_ids.0"),
+        "{error}"
+    );
+    assert!(!error.contains("unknown-input"));
 }
 
 #[test]
@@ -652,6 +673,7 @@ fn fully_populated_config() -> Config {
         target_models: vec!["target".into()],
         providers: vec!["copilot".into()],
         service_ids: vec!["svc_example".into()],
+        excluded_service_ids: vec!["svc_other".into()],
         priority: 1,
         weights: Some(vec![1]),
         max_remaining_credit_percent: Some(10.0),

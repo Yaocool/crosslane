@@ -69,6 +69,9 @@ impl std::fmt::Debug for CreatedAdminToken {
 /// Capability required before changing global model deny rules.
 pub const GLOBAL_MODEL_DISABLE_FEATURE: &str = "global_model_disable";
 
+/// Older daemons silently ignore excluded_service_ids on model mappings.
+pub const MODEL_MAPPING_SERVICE_EXCLUSIONS_FEATURE: &str = "model_mapping_service_exclusions";
+
 /// 管理面方法名。
 pub mod method {
     /// RPC/provider feature handshake.

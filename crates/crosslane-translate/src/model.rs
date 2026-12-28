@@ -358,11 +358,7 @@ pub fn map_model_for_provider(
         if !provider_matches {
             continue;
         }
-        if !rule.service_ids.is_empty()
-            && !context
-                .service_id
-                .is_some_and(|service| rule.service_ids.iter().any(|item| item == service))
-        {
+        if !rule.matches_service(context.service_id) {
             continue;
         }
         if !schedule_active(rule.schedule.as_ref()) {
@@ -752,6 +748,48 @@ mod tests {
     fn wildcard_match_is_anchored() {
         assert!(glob("claude-*", "claude-sonnet-4"));
         assert!(!glob("claude-*", "x-claude-sonnet-4"));
+    }
+
+    #[test]
+    fn excluded_services_skip_only_the_matching_rule() {
+        let mut rules = [
+            ModelMappingRule {
+                name: "first".into(),
+                source_models: vec!["*".into()],
+                target_models: vec!["fast".into()],
+                excluded_service_ids: vec!["svc_a".into(), "svc_b".into()],
+                ..Default::default()
+            },
+            ModelMappingRule {
+                name: "second".into(),
+                source_models: vec!["*".into()],
+                target_models: vec!["other".into()],
+                priority: 1,
+                ..Default::default()
+            },
+        ];
+        let check = |rules: &[ModelMappingRule], service_id, expected| {
+            let context = ModelMappingContext {
+                provider_id: "kiro",
+                service_id,
+                ..Default::default()
+            };
+            let route = map_model_for_provider("source", rules, context, "");
+            assert_eq!(route.rule_index, expected);
+            assert_eq!(
+                route.mapped,
+                expected.map_or("source", |i| &rules[i].target_models[0])
+            );
+        };
+        check(&rules, Some("svc_a"), Some(1));
+        check(&rules[..1], Some("svc_b"), None);
+        check(&rules, Some("svc_new"), Some(0));
+        check(&rules, None, Some(0));
+        rules[0].service_ids = vec!["svc_a".into(), "svc_c".into()];
+        check(&rules, Some("svc_a"), Some(1));
+        check(&rules, Some("svc_c"), Some(0));
+        check(&rules, Some("svc_new"), Some(1));
+        check(&rules, None, Some(1));
     }
 
     #[test]
@@ -1485,6 +1523,7 @@ mod tests {
             target_models: vec!["claude-opus-4.6".into()],
             providers: Vec::new(),
             service_ids: Vec::new(),
+            excluded_service_ids: Vec::new(),
             priority: 1,
             weights: None,
             max_remaining_credit_percent: None,
@@ -1514,6 +1553,7 @@ mod tests {
             target_models: vec!["claude-sonnet-4.6".into()],
             providers: Vec::new(),
             service_ids: Vec::new(),
+            excluded_service_ids: Vec::new(),
             priority: 1,
             weights: None,
             max_remaining_credit_percent: Some(10.0),

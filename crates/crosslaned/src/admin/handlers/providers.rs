@@ -29,6 +29,7 @@ pub(super) async fn handle_capabilities(state: &Arc<AppState>) -> Handled {
             "provider_scoped_models",
             crosslane_ipc::protocol::GLOBAL_MODEL_DISABLE_FEATURE,
             "provider_scoped_model_mapping",
+            crosslane_ipc::protocol::MODEL_MAPPING_SERVICE_EXCLUSIONS_FEATURE,
             "provider_scoped_statistics",
             "copilot_device_flow",
             "copilot_native_messages",

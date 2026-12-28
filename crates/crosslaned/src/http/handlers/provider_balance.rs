@@ -86,7 +86,7 @@ fn has_mapping(
                         model.strip_prefix("anthropic.").unwrap_or(model),
                     )
             })
-            && (rule.service_ids.is_empty() || rule.service_ids.contains(&service.id))
+            && rule.matches_service(Some(&service.id))
             && rule
                 .api_key_ids
                 .as_ref()

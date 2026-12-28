@@ -1069,6 +1069,9 @@ pub struct ModelMappingRule {
     /// Optional proxy-service scope.
     #[serde(default)]
     pub service_ids: Vec<String>,
+    /// Services that skip this rule, even if explicitly included in service_ids.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_service_ids: Vec<String>,
     /// 数字越小优先级越高。
     #[serde(default)]
     pub priority: i32,
@@ -1086,6 +1089,20 @@ pub struct ModelMappingRule {
     pub schedule: Option<ModelMappingSchedule>,
 }
 
+impl ModelMappingRule {
+    /// A preview without a service can only match rules with no allowlist.
+    pub fn matches_service(&self, service_id: Option<&str>) -> bool {
+        let Some(id) = service_id else {
+            return self.service_ids.is_empty();
+        };
+        (self.service_ids.is_empty() || self.service_ids.iter().any(|service| service == id))
+            && !self
+                .excluded_service_ids
+                .iter()
+                .any(|service| service == id)
+    }
+}
+
 impl Default for ModelMappingRule {
     fn default() -> Self {
         Self {
@@ -1096,6 +1113,7 @@ impl Default for ModelMappingRule {
             target_models: Vec::new(),
             providers: Vec::new(),
             service_ids: Vec::new(),
+            excluded_service_ids: Vec::new(),
             priority: 0,
             weights: None,
             max_remaining_credit_percent: None,
@@ -2197,12 +2215,17 @@ impl Config {
                     }
                 }
             }
-            for service_id in &rule.service_ids {
-                if !service_ids.contains(service_id.as_str()) {
-                    return invalid_config(
-                        format!("model_mapping.{index}.service_ids"),
-                        format!("references unknown proxy service {service_id}"),
-                    );
+            for (field, ids) in [
+                ("service_ids", &rule.service_ids),
+                ("excluded_service_ids", &rule.excluded_service_ids),
+            ] {
+                for (position, service_id) in ids.iter().enumerate() {
+                    if !service_ids.contains(service_id.as_str()) {
+                        return invalid_config(
+                            format!("model_mapping.{index}.{field}.{position}"),
+                            "references unknown proxy service",
+                        );
+                    }
                 }
             }
             if let Some(weights) = &rule.weights {
@@ -2909,8 +2932,10 @@ login_timeout_secs = 120
 # target_models = ["claude-sonnet-4.6"]
 # 规则作用的提供源；省略或空数组只作用于 Kiro，避免新来源意外继承旧规则。
 # providers = ["copilot"]
-# 规则作用的代理服务 ID；空数组表示不限制服务。
+# 规则作用的代理服务 ID，空数组表示包含全部服务。
 # service_ids = ["svc_example"]
+# 这些代理服务跳过本规则，继续匹配后续规则。排除优先于 service_ids。
+# excluded_service_ids = ["svc_other"]
 # 数字越小优先级越高。
 # priority = 10
 # loadbalance 各目标的权重；数量必须与 target_models 相同，且至少一个大于 0。

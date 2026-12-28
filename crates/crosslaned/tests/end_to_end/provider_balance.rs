@@ -598,6 +598,46 @@ async fn explicit_routes_mappings_and_client_errors_do_not_fail_over() {
 }
 
 #[tokio::test]
+async fn excluding_a_service_from_a_cross_provider_mapping_restores_balancing() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let mixed = Mixed::start().await;
+    let capabilities = expect_ok(mixed.daemon.call("v2.capabilities", json!({})).await);
+    assert!(capabilities["features"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(
+            crosslane_ipc::protocol::MODEL_MAPPING_SERVICE_EXCLUSIONS_FEATURE
+        )));
+    model_policy::configure(&mixed.daemon, |config| {
+        config.provider[0].routing.allow_cross_provider_fallback = true;
+        config.model_mapping.push(ModelMappingRule {
+            name: "pin-to-copilot".into(),
+            source_models: vec!["*".into()],
+            target_models: vec!["copilot/claude-sonnet-4-6".into()],
+            ..Default::default()
+        });
+    })
+    .await;
+    let (status, body) = mixed
+        .request("/v1/chat/completions", "claude-sonnet-4-6", false, None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(mixed.counts(), (0, 1));
+    model_policy::configure(&mixed.daemon, |config| {
+        config.model_mapping[0].excluded_service_ids = vec![config.proxy_service[0].id.clone()];
+    })
+    .await;
+    for _ in 0..2 {
+        let (status, body) = mixed
+            .request("/v1/chat/completions", "claude-sonnet-4-6", false, None)
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    assert_eq!(mixed.counts(), (1, 2));
+    mixed.daemon.stop().await;
+}
+
+#[tokio::test]
 async fn routing_respects_key_scope_exclusions_disabled_providers_and_model_denies() {
     let _guard = HTTP_TEST_LOCK.lock().await;
     let mixed = Mixed::start().await;

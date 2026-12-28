@@ -146,6 +146,7 @@ pub(super) fn select_provider_route(
     // once by the legacy account-aware path.
     let has_cross_provider_rule = config.model_mapping.iter().any(|rule| {
         rule.enabled
+            && rule.matches_service(Some(&service.id))
             && (if rule.providers.is_empty() {
                 initial_provider == "kiro"
             } else {
@@ -1701,6 +1702,7 @@ mod tests {
                 target_models: vec!["gpt-test".into()],
                 providers: vec!["copilot".into()],
                 service_ids: vec![],
+                excluded_service_ids: vec![],
                 priority: 0,
                 weights: None,
                 max_remaining_credit_percent: None,
