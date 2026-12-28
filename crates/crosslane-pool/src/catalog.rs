@@ -268,13 +268,16 @@ impl Verified {
 }
 
 impl Release {
-    fn matches(&self, cfg: &CatalogConfig) -> bool {
-        self.interval_ms == millis(cfg.confirmation_interval_seconds)
+    fn compatible(&self, cfg: &CatalogConfig) -> bool {
+        // Shortening the gap must not quarantine already confirmed GPT
+        // accounts. A stricter gap or a different count needs new evidence.
+        self.interval_ms >= millis(cfg.confirmation_interval_seconds)
             && self.required == cfg.absence_confirmations
     }
 
     fn observe(&mut self, cfg: &CatalogConfig, sample: &CatalogSample) {
-        if !self.matches(cfg)
+        let interval_ms = millis(cfg.confirmation_interval_seconds);
+        if !self.compatible(cfg)
             || self.count == 0
             || (self.count < self.required
                 && sample.finished_ms
@@ -287,12 +290,14 @@ impl Release {
                 first_ms: sample.finished_ms,
                 first_valid_until_ms: expires_at(sample.finished_ms, cfg),
                 last_ms: sample.finished_ms,
-                interval_ms: millis(cfg.confirmation_interval_seconds),
+                interval_ms,
                 required: cfg.absence_confirmations,
             };
         } else if self.count < self.required
-            && sample.started_ms >= self.last_ms.saturating_add(self.interval_ms)
+            && sample.started_ms >= self.last_ms.saturating_add(interval_ms)
         {
+            // This observation may only satisfy the new, shorter gap.
+            self.interval_ms = interval_ms;
             self.count += 1;
             self.last_ms = sample.finished_ms;
         }
@@ -313,7 +318,7 @@ impl Entry {
         }
         if snapshot.status == CatalogStatus::NonClaude
             && self.last_positive_ms.is_some()
-            && (!self.release.matches(cfg) || self.release.count < cfg.absence_confirmations)
+            && (!self.release.compatible(cfg) || self.release.count < cfg.absence_confirmations)
         {
             return CatalogStatus::Pending;
         }

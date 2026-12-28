@@ -554,6 +554,8 @@ async fn pool_json_preserves_rotations_and_human_output_limits_legacy_scoring() 
     let reply = json!({
         "model":"claude-opus-5","accounts":[],"scheduling_schema":1,
         "schedule":{"mode":"hold","claude_accounts":1,"on_duty":1,
+            "refresh_seconds":30,"confirmation_interval_seconds":20,"absence_confirmations":2,"pending_accounts":0,
+            "max_requests_per_second":12,"current_requests_per_second_limit":6,
             "ordinary_slots":1,"active":1,"queued":0,"transfers":1,
             "managed_inflight":{"total":3,"claude":1,"non_claude":2,"ungrouped":0,"transferred":1,"reserved":1},
             "rotation":{"paused":true,"groups":3,"inventory":5,"target":1,"requested":4,"available":1,
@@ -583,6 +585,8 @@ async fn pool_json_preserves_rotations_and_human_output_limits_legacy_scoring() 
     assert_success(&output);
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("冻结调整"));
+    assert!(text.contains("目录刷新间隔 30 秒  转组需 2 次可信目录，最短间隔 20 秒  待确认 0"));
+    assert!(text.contains("目录请求限速 每秒 6 次  配置上限 每秒 12 次"));
     assert!(text.contains("保护组占用 1"));
     assert!(text.contains("托管在途 3  Claude 组 1  非 Claude 组 2（其中转入 1）"));
     assert!(text.contains("待发送预约 1"));
@@ -598,13 +602,18 @@ async fn pool_json_preserves_rotations_and_human_output_limits_legacy_scoring() 
     assert!(!text.contains("评分 = 并发"));
     assert!(!text.contains("不足以排出一席"));
     let mut one = reply;
+    one["schedule"]
+        .as_object_mut()
+        .unwrap()
+        .remove("refresh_seconds");
+    one["schedule"]["pending_accounts"] = json!(1);
     one["schedule"]["rotation"]["inventory"] = json!(1);
     one["schedule"]["rotation"]["reserve"] = json!(0);
     let (out, _) = run_human(&args, vec![one.clone()]).await;
     assert_success(&out);
-    assert!(String::from_utf8(out.stdout)
-        .unwrap()
-        .contains("不足以排出一席"));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("不足以排出一席"));
+    assert!(text.contains("未分组中有 1 个待确认"));
     one["schedule"]["mode"] = json!("enforce");
     one["schedule"]["rotation"]["emergency"] = json!(true);
     one["schedule"]["rotation"]["extended"] = json!(1);
@@ -936,6 +945,34 @@ async fn estimated_large_demand_reports_both_shared_limits_and_unclipped_stock()
     assert!(text.contains("至少需要 2500 个"));
     assert!(text.contains("stream_max_connections"));
     assert!(text.contains("max_concurrent_requests"));
+}
+
+#[tokio::test]
+async fn catalog_pacing_requires_v5_before_writing_either_policy_format() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("config.toml");
+    for section in ["scheduling", "untagged"] {
+        let raw = format!("[pool.{section}.catalog]\nmax_requests_per_second = 6\n");
+        fs::write(&file, &raw).unwrap();
+        let args = ["pool", "scheduling", "observe"];
+        let (out, requests) = run(
+            &args,
+            vec![config_path(&file), json!({"scheduling_schema":4})],
+        )
+        .await;
+        assert!(!out.status.success());
+        assert_eq!(methods(&requests), [method::CONFIG_PATH, method::POOL]);
+        assert_eq!(fs::read_to_string(&file).unwrap(), raw);
+        let mut replies = reload_results(&file);
+        replies[1] = json!({"scheduling_schema":5});
+        let (out, _) = run(&args, replies).await;
+        assert_success(&out);
+        let saved: Config = toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            saved.pool.untagged.unwrap().catalog.max_requests_per_second,
+            6
+        );
+    }
 }
 
 #[tokio::test]

@@ -42,6 +42,17 @@ pub(super) async fn ensure_supported(
     if schema < 1 {
         bail!("当前 daemon 不支持无标签轮换与目标组映射。请先升级 crosslaned 再发布配置");
     }
+    if schema < 5 && config.pool.untagged.is_some() {
+        let doc = raw.parse::<toml::Value>()?;
+        if ["scheduling", "untagged"].iter().any(|table| {
+            doc.get("pool")
+                .and_then(|p| p.get(*table))
+                .and_then(|p| p.get("catalog"))
+                .is_some_and(|p| p.get("max_requests_per_second").is_some())
+        }) {
+            bail!("当前 daemon 不支持目录请求速率配置，请先升级 crosslaned");
+        }
+    }
     if schema < 4 && config.pool.untagged.is_some() {
         let doc = raw.parse::<toml::Value>()?;
         let defaults = RotationConfig::default();
@@ -180,11 +191,24 @@ pub(super) fn render_summary(v: &Value) -> String {
         text(&v["queued"]),
         text(&v["transfers"])
     );
-    if let Some(pending) = v["pending_accounts"].as_u64().filter(|n| *n > 0) {
+    if let Some(interval) = v["refresh_seconds"].as_u64() {
+        out.push_str(&format!(
+            "目录刷新间隔 {interval} 秒  转组需 {} 次可信目录，最短间隔 {} 秒  待确认 {}\n",
+            text(&v["absence_confirmations"]),
+            text(&v["confirmation_interval_seconds"]),
+            text(&v["pending_accounts"])
+        ));
+    } else if let Some(pending) = v["pending_accounts"].as_u64().filter(|n| *n > 0) {
         out.push_str(&format!(
             "未分组中有 {pending} 个待确认，需 {} 次可信目录，最短间隔 {} 秒\n",
             text(&v["absence_confirmations"]),
             text(&v["confirmation_interval_seconds"])
+        ));
+    }
+    if let Some(limit) = v["current_requests_per_second_limit"].as_u64() {
+        out.push_str(&format!(
+            "目录请求限速 每秒 {limit} 次  配置上限 每秒 {} 次\n",
+            text(&v["max_requests_per_second"])
         ));
     }
     if v["failover_preset"].is_string() && v["failover_preset"] != "off" {

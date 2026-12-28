@@ -148,6 +148,29 @@ fn a_late_success_cannot_clear_recurring_loss_or_fill_the_next_step() {
 }
 
 #[test]
+fn thirty_second_catalog_flaps_do_not_fully_reopen_the_pool() {
+    let mut data = roster(16);
+    let cfg = manual(4, 2);
+    let mut r = Rotation::default();
+    refresh(&mut r, 0, &cfg, &data);
+    let ids = ready(&r, &data);
+    for wave in 0..4 {
+        let lost = (1 + wave * 60) * SECOND;
+        drop_opus(&mut data, &ids);
+        refresh(&mut r, lost, &cfg, &data);
+        assert_eq!(model_total(&r, &data, OPUS), 0);
+        restore_opus(&mut data, &ids);
+        refresh(&mut r, lost + 30 * SECOND, &cfg, &data);
+        // Early returns share a single verification lane. Repeated
+        // withdrawals eventually outlast the next 30-second return.
+        assert_eq!(model_total(&r, &data, OPUS), usize::from(wave < 3));
+        assert_eq!(model_total(&r, &data, SONNET), 8);
+    }
+    refresh(&mut r, 241 * SECOND, &cfg, &data);
+    assert_eq!(model_total(&r, &data, OPUS), 1);
+}
+
+#[test]
 fn upstream_failure_is_local_and_cancelled_trial_does_not_advance_the_ramp() {
     let mut r = Rotation::default();
     let data = roster(16);

@@ -231,6 +231,7 @@ impl AccountPool {
         let policy = live.configured().or(live.persistent.last_enforced.as_ref());
         let mut result = json!({
             "pending_accounts":pending,
+            "refresh_seconds":policy.map(|cfg| cfg.catalog.refresh_seconds),
             "confirmation_interval_seconds":policy.map(|cfg| cfg.catalog.confirmation_interval_seconds),
             "absence_confirmations":policy.map(|cfg| cfg.catalog.absence_confirmations),
             "failover_preset":policy.and_then(|cfg| cfg.failover_preset),

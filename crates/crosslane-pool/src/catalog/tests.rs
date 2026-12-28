@@ -59,24 +59,69 @@ fn group_confirmation_is_not_identity_release_and_survives_restart() {
     assert_eq!(pending.models, [GPT]);
     let mut catalog: Catalog =
         serde_json::from_slice(&serde_json::to_vec(&catalog).unwrap()).unwrap();
-    observe(&mut catalog, "claude", sample(300_019, 300_020, &[GPT]));
+    assert!(!view(&catalog, "claude", 20_019).refresh_due);
+    assert!(view(&catalog, "claude", 20_020).refresh_due);
+    observe(&mut catalog, "claude", sample(20_019, 20_020, &[GPT]));
     assert_eq!(
-        view(&catalog, "claude", 300_020).status,
+        view(&catalog, "claude", 20_020).status,
         CatalogStatus::Pending
     );
-    observe(&mut catalog, "claude", sample(300_020, 300_100, &[GPT]));
-    let released = view(&catalog, "claude", 300_100);
+    observe(&mut catalog, "claude", sample(20_020, 20_100, &[GPT]));
+    let released = view(&catalog, "claude", 20_100);
     assert_eq!(released.group, Some(AccountGroup::NonClaude));
     assert!(!released.protected && released.seen_claude);
     observe(
         &mut catalog,
         "claude",
-        sample(300_101, 300_200, &[HAIKU, GPT]),
+        sample(20_101, 20_200, &[HAIKU, GPT]),
     );
-    let restored = view(&catalog, "claude", 300_200);
+    let restored = view(&catalog, "claude", 20_200);
     assert_eq!(restored.group, Some(AccountGroup::Claude));
     assert_eq!(restored.confirmations, 0);
     assert!(!restored.models.iter().any(|model| model == OPUS));
+}
+
+#[test]
+fn shorter_gap_preserves_stronger_evidence_but_cannot_be_reused_as_a_long_gap() {
+    let old = CatalogConfig {
+        refresh_seconds: 300,
+        confirmation_interval_seconds: 300,
+        ..Default::default()
+    };
+    let mut catalog = Catalog::default();
+    for id in ["released", "pending"] {
+        assert!(catalog.record(id, &old, sample(1, 2, &[OPUS, GPT])));
+        assert!(catalog.record(id, &old, sample(3, 4, &[GPT])));
+    }
+    assert!(catalog.record("released", &old, sample(300_004, 300_005, &[GPT])));
+    let mut catalog: Catalog =
+        serde_json::from_slice(&serde_json::to_vec(&catalog).unwrap()).unwrap();
+    assert_eq!(
+        view(&catalog, "released", 300_006).status,
+        CatalogStatus::NonClaude
+    );
+    observe(&mut catalog, "released", sample(300_007, 300_008, &[GPT]));
+    assert_eq!(
+        catalog.view("released", &old, 300_008).status,
+        CatalogStatus::NonClaude
+    );
+
+    observe(&mut catalog, "pending", sample(20_003, 20_004, &[GPT]));
+    assert_eq!(
+        view(&catalog, "pending", 20_004).status,
+        CatalogStatus::Pending
+    );
+    observe(&mut catalog, "pending", sample(20_004, 20_005, &[GPT]));
+    assert_eq!(
+        view(&catalog, "pending", 20_005).status,
+        CatalogStatus::NonClaude
+    );
+    assert_eq!(
+        catalog.view("pending", &old, 20_005).status,
+        CatalogStatus::Pending
+    );
+    assert!(catalog.record("pending", &old, sample(20_006, 20_007, &[GPT])));
+    assert_eq!(catalog.view("pending", &old, 20_007).confirmations, 1);
 }
 
 #[test]

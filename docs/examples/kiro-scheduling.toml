@@ -99,8 +99,11 @@ rotation_enabled = false
 
 [pool.untagged.catalog]
 absence_confirmations = 2
-confirmation_interval_seconds = 300
-refresh_seconds = 300
+# 账号转组复核与整组缺失复查并行。两次可信目录至少相隔 20 秒。
+confirmation_interval_seconds = 20
+refresh_seconds = 30
+# 全实例共享目录请求速率，包含分页、手动刷新和后台复查。
+# max_requests_per_second = 12
 # 目录和整组缺失证明的有效期均不能超过 900 秒。
 max_stale_seconds = 900
 

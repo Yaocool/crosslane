@@ -705,7 +705,7 @@ async fn group_loss_only_routes_to_an_independently_ready_gpt_identity() {
         }
         let pool = AccountPool::new(accounts.clone(), cfg.pool.clone());
         pool.apply_policy(&cfg);
-        let first = scheduling_time_ms() - 301_000;
+        let first = scheduling_time_ms() - 21_000;
         sample(&pool, &accounts[0], &[OPUS, GPT], first - 20);
         // sample() models a request that starts one millisecond before completion.
         for elapsed in [0, 5_000, 5_001] {
@@ -734,7 +734,14 @@ async fn group_loss_only_routes_to_an_independently_ready_gpt_identity() {
             assert_eq!(lease.model(), GPT);
             lease.commit().unwrap();
         } else {
-            sample(&pool, &accounts[0], &[GPT], first + 300_001);
+            sample(&pool, &accounts[0], &[GPT], first + 20_000);
+            assert!(
+                !pool
+                    .preview_route(OPUS, &all_ids(&accounts), &transfer(OPUS))
+                    .await
+                    .transferred
+            );
+            sample(&pool, &accounts[0], &[GPT], first + 20_001);
             pool.reconcile_schedule().await;
             assert_eq!(
                 pool.catalog_view(&accounts[0]).status,

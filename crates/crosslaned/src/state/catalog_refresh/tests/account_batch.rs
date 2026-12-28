@@ -522,6 +522,47 @@ async fn tokens(server: &MockServer, count: u64, delay: u64) {
 }
 
 #[tokio::test]
+async fn queued_status_joins_a_completed_timer_scan_only_for_the_original_batch() {
+    let server = MockServer::start().await;
+    let (_dir, state) = three_accounts(&server).await;
+    let pool = state.pool();
+    Mock::given(method("GET"))
+        .and(path("/management/getUsageLimits"))
+        .respond_with(usage())
+        .expect(7)
+        .mount(&server)
+        .await;
+    // Establish the plan before racing the batch. Plan changes require
+    // fresh evidence and must not reuse the preceding grant.
+    crate::tasks::run_named(&state, "status_check")
+        .await
+        .unwrap();
+    let accounts = pool.snapshot().await;
+    let targets = state
+        .refresh_targets(&pool, accounts.iter().map(|a| a.id.as_str()))
+        .await;
+    models(&server, 4).await;
+    let round = scheduling_time_ms();
+    for a in &accounts {
+        state
+            .discover_account_models_in(&pool, a, Some(round))
+            .await
+            .unwrap();
+    }
+    for a in &accounts {
+        let status = crate::tasks::refresh_account_status(&state, &pool, &targets[&a.id], true)
+            .await
+            .unwrap();
+        assert!(status.models_refreshed);
+    }
+    let next = state.refresh_target(&pool, &accounts[0].id).await.unwrap();
+    let status = crate::tasks::refresh_account_status(&state, &pool, &next, true)
+        .await
+        .unwrap();
+    assert!(status.models_refreshed);
+}
+
+#[tokio::test]
 async fn overlapping_batches_join_the_timer_even_when_queued_and_upgrade_usage_to_models() {
     let server = MockServer::start().await;
     let (_dir, state) = three_accounts(&server).await;

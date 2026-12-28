@@ -338,6 +338,80 @@ async fn joined_discovery_performs_one_fetch_and_supplies_one_round() {
 }
 
 #[tokio::test]
+async fn a_manual_leader_and_queued_timer_member_share_one_real_observation() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/management"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(40))
+                .set_body_json(json!({"models":[{"modelId":"gpt-5.6-sol"}]})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (_dir, state, account) = fixture(&server, UntaggedMode::Enforce).await;
+    let pool = state.pool();
+    let manual = state.discover_account_models(&pool, &account);
+    tokio::pin!(manual);
+    assert!(futures::poll!(&mut manual).is_pending());
+    let slot = state.catalog_refresh.reserve(
+        &account,
+        state.catalog_refresh.revision(),
+        Some(scheduling_time_ms()),
+    );
+    manual.await.unwrap();
+    let observed = pool.catalog_view(&account).verified_at_ms;
+    state
+        .discover_reserved(&pool, &account, slot)
+        .await
+        .unwrap();
+    assert_eq!(pool.catalog_view(&account).verified_at_ms, observed);
+    let proof = pool.catalog_proof(&[identity_key(&account)], &FailoverConfig::default());
+    assert_eq!(proof.status, ProofStatus::Pending);
+    assert_eq!(proof.pending_since_ms, observed);
+}
+
+#[tokio::test]
+async fn two_throttled_accounts_reduce_the_page_rate_without_marking_claude_absent() {
+    let server = MockServer::start().await;
+    let (_dir, state, first) = fixture(&server, UntaggedMode::Enforce).await;
+    let mut other = first.clone();
+    other.id = "acc_00000002".into();
+    other.email = "other@example.com".into();
+    other.credentials.access_token = "other".into();
+    let pool = state.pool();
+    pool.replace_accounts(vec![first.clone(), other.clone()])
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/management"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "120"))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let now = scheduling_time_ms();
+    let mut ids = Vec::new();
+    for (account, limit) in [(&first, 12), (&other, 6)] {
+        ids.push(identity_key(account));
+        assert!(pool.record_catalog(
+            account,
+            CatalogSample::upstream(now - 20, now - 10, vec!["claude-opus-5".into()])
+        ));
+        assert!(state
+            .discover_account_models_in(&pool, account, Some(now))
+            .await
+            .is_err());
+        assert_eq!(state.kiro().catalog_requests_per_second(), limit);
+        assert!(!state.catalog_refresh.retry_ready(account, now + 119_999));
+        assert!(state.discover_account_models(&pool, account).await.is_err());
+    }
+    assert_eq!(
+        pool.catalog_proof(&ids, &FailoverConfig::default()).status,
+        ProofStatus::Present
+    );
+}
+
+#[tokio::test]
 async fn repeated_scoped_reads_never_rescan_a_healthy_peer_during_throttle() {
     use wiremock::matchers::header;
     let server = MockServer::start().await;

@@ -29,7 +29,7 @@ async fn read_config(daemon: &Daemon) -> Config {
     cfg
 }
 
-async fn configure(daemon: &Daemon) {
+async fn configure(daemon: &Daemon, claude_count: usize, gpt_only: usize) {
     let mut cfg = read_config(daemon).await;
     let example =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/kiro-scheduling.toml");
@@ -59,12 +59,34 @@ async fn configure(daemon: &Daemon) {
     publish(daemon, &cfg).await;
     refresh(daemon).await;
     until(daemon, |s| {
-        s["claude_accounts"] == 6 && s["non_claude_accounts"] == 2
+        s["claude_accounts"] == claude_count && s["non_claude_accounts"] == gpt_only
     })
     .await;
     cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Enforce;
+    let before = expect_ok(
+        daemon
+            .call("pool", json!({"provider":"kiro","model":SOURCE}))
+            .await,
+    );
+    let latest = before["schedule"]["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["verified_at_ms"].as_u64())
+        .max()
+        .unwrap();
     publish(daemon, &cfg).await;
-    until(daemon, |s| s["on_duty"] == 2).await;
+    // A paced sweep is no longer instantaneous. Wait for every account
+    // before changing the upstream, not just for the first staffed seats.
+    until_for(daemon, Duration::from_secs(35), |s| {
+        s["on_duty"] == 2
+            && s["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a["verified_at_ms"].as_u64().is_some_and(|at| at > latest))
+    })
+    .await;
 }
 
 async fn refresh(daemon: &Daemon) {
@@ -80,6 +102,10 @@ async fn refresh(daemon: &Daemon) {
 }
 
 async fn until(daemon: &Daemon, predicate: impl Fn(&Value) -> bool) {
+    until_for(daemon, Duration::from_secs(20), predicate).await;
+}
+
+async fn until_for(daemon: &Daemon, timeout: Duration, predicate: impl Fn(&Value) -> bool) {
     let start = Instant::now();
     loop {
         let result = expect_ok(
@@ -92,7 +118,7 @@ async fn until(daemon: &Daemon, predicate: impl Fn(&Value) -> bool) {
             return;
         }
         assert!(
-            start.elapsed() < Duration::from_secs(20),
+            start.elapsed() < timeout,
             "last state: mode={} on_duty={} claude={} unknown={} storage={} failover={}",
             s["mode"],
             s["on_duty"],
@@ -150,10 +176,20 @@ async fn fixture(
     count: Arc<AtomicUsize>,
     delay: Duration,
 ) -> (MockServer, Daemon, u16) {
+    timed_fixture(accounts, count, delay, Arc::default()).await
+}
+
+async fn timed_fixture(
+    accounts: usize,
+    count: Arc<AtomicUsize>,
+    delay: Duration,
+    starts: Arc<std::sync::Mutex<Vec<Instant>>>,
+) -> (MockServer, Daemon, u16) {
     let upstream = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/ListAvailableModels"))
         .respond_with(move |request: &wiremock::Request| {
+            starts.lock().unwrap().push(Instant::now());
             let ids = if account_index(request) < count.load(Ordering::SeqCst) {
                 vec![SOURCE, "claude-sonnet-5", TARGET]
             } else {
@@ -227,6 +263,8 @@ active_minutes = 60
 rest_minutes = 30
 target_concurrency = 2
 max_concurrency = 3
+[pool.scheduling.catalog]
+refresh_seconds = 2
 "#,
             toml::to_string_pretty(&cfg).unwrap()
         );
@@ -263,10 +301,20 @@ max_concurrency = 3
         );
     }
     assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    // After the activation sweep only the scheduled tags need a fast scan.
+    tokio::time::sleep(Duration::from_millis(1250)).await;
+    let offset = upstream.received_requests().await.unwrap().len();
+    claude.store(0, Ordering::SeqCst);
+    until(&daemon, |s| s["pending_accounts"] == 4).await;
+    let requests = upstream.received_requests().await.unwrap();
+    let scanned = requests[offset..]
+        .iter()
+        .filter(|r| r.url.path() == "/ListAvailableModels")
+        .map(account_index)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(scanned, (0..4).collect());
     // Every account now advertises GPT. The two untagged ones are outside
     // this service and the four tagged ones must first clear confirmation.
-    claude.store(0, Ordering::SeqCst);
-    refresh(&daemon).await;
     let accounts = expect_ok(list().await);
     assert_eq!(
         accounts["accounts"]
@@ -296,7 +344,7 @@ async fn verified_loss_uses_an_authorized_target_once_and_recovery_prefers_claud
     let _guard = HTTP_TEST_LOCK.lock().await;
     let claude = Arc::new(AtomicUsize::new(6));
     let (upstream, daemon, port) = fixture(8, Arc::clone(&claude), Duration::ZERO).await;
-    configure(&daemon).await;
+    configure(&daemon, 6, 2).await;
     assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
     assert_eq!(generate(&daemon, port, "kiro-fast", false).await, 200);
     let pool = expect_ok(
@@ -357,11 +405,93 @@ async fn verified_loss_uses_an_authorized_target_once_and_recovery_prefers_claud
 }
 
 #[tokio::test]
+#[ignore = "real catalog clock, two automatic failover scenarios"]
+async fn automatic_claude_loss_reaches_gpt_within_a_minute_without_manual_refresh() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    for ready in [2, 0] {
+        let original = 120 - ready;
+        let claude = Arc::new(AtomicUsize::new(original));
+        let starts = Arc::default();
+        let (upstream, daemon, port) = timed_fixture(
+            120,
+            Arc::clone(&claude),
+            Duration::ZERO,
+            Arc::clone(&starts),
+        )
+        .await;
+        configure(&daemon, original, ready).await;
+        assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+        // No config change or manual refresh after the upstream change.
+        let removed = Instant::now();
+        claude.store(0, Ordering::SeqCst);
+        until_for(&daemon, Duration::from_secs(45), |s| {
+            s["pending_accounts"] == original
+                && s["refresh_seconds"] == 30
+                && s["confirmation_interval_seconds"] == 20
+                && s["current_requests_per_second_limit"] == 12
+        })
+        .await;
+        let detected = removed.elapsed();
+        assert_eq!(generate(&daemon, port, SOURCE, false).await, 503);
+        until_for(&daemon, Duration::from_secs(35), |s| {
+            s["failover"]["scopes"][0]["approved"] == true
+                && s["accounts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a["group"] == "non_claude" && a["reason"] == "available")
+        })
+        .await;
+        assert_ne!(generate(&daemon, port, SOURCE, true).await, 200);
+        assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+        let elapsed = removed.elapsed();
+        eprintln!("Kiro mock, {original} lost / {ready} GPT-only, automatic detection {detected:?}, first GPT response {elapsed:?}");
+        assert!(elapsed >= Duration::from_secs(if ready > 0 { 5 } else { 20 }));
+        assert!(elapsed < Duration::from_secs(60));
+        let requests = upstream.received_requests().await.unwrap();
+        let pages = starts
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|&t| t >= removed)
+            .collect::<Vec<_>>();
+        assert!(pages.len() >= 240);
+        let peak = pages
+            .iter()
+            .enumerate()
+            .map(|(i, start)| {
+                pages[i..]
+                    .iter()
+                    .take_while(|&&t| t.duration_since(*start) < Duration::from_secs(1))
+                    .count()
+            })
+            .max()
+            .unwrap();
+        eprintln!("ListAvailableModels: {} pages, peak {peak}/s", pages.len());
+        // Measure at the mock, allowing for scheduler and loopback jitter.
+        assert!(pages[119].duration_since(pages[0]) >= Duration::from_millis(9800));
+        let calls = requests
+            .iter()
+            .filter(|r| r.url.path() == "/generateAssistantResponse")
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 2);
+        let body: Value = calls[1].body_json().unwrap();
+        assert_eq!(
+            body["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
+            TARGET
+        );
+        assert!(ready == 0 || account_index(calls[1]) >= original);
+        daemon.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn simultaneous_loss_stops_target_replays_and_lets_claude_return_independently() {
     let _guard = HTTP_TEST_LOCK.lock().await;
     let claude = Arc::new(AtomicUsize::new(6));
     let (upstream, daemon, port) = fixture(8, Arc::clone(&claude), Duration::ZERO).await;
-    configure(&daemon).await;
+    configure(&daemon, 6, 2).await;
     Mock::given(method("POST"))
         .and(path("/generateAssistantResponse"))
         .and(wiremock::matchers::body_partial_json(json!({

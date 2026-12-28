@@ -590,6 +590,11 @@ fn fully_populated_config() -> Config {
     config.pool.untagged = Some(UntaggedConfig {
         scope: SchedulingScope::Selected,
         tags: vec!["prod".into()],
+        // The default rate is omitted for compatibility with older daemons.
+        catalog: CatalogConfig {
+            max_requests_per_second: 6,
+            ..CatalogConfig::default()
+        },
         rotation: RotationConfig {
             prefer_continuity: true,
             min_emergency_rest_minutes: 3,

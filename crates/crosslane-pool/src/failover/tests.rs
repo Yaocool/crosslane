@@ -1018,6 +1018,47 @@ fn restored_source_cannot_reopen_partial_mode_on_same_incident_flicker() {
 }
 
 #[test]
+fn a_late_primary_from_an_earlier_return_cannot_close_a_flapping_incident() {
+    let mut cfg = settings();
+    cfg.claude.failover[0].source_models.truncate(1);
+    cfg.claude.failover[0].partial.quality_window_seconds = 1200;
+    let mut c = Failover::default();
+    assert!(c.evaluate(&cfg, START, &full()).allowed);
+    let mut q = input();
+    q.proof = present(START + 100);
+    q.capacity = 64;
+    q.stable_capacity = 64;
+    q.member_loss = false;
+    let deadline = c.evaluate(&cfg, START + 100, &q).grace_until_ms;
+    add(&mut c, &cfg, 40, START + 200, SOURCE, "a");
+    let again = TransferInput {
+        proof: absent(START + 10_000),
+        ..full()
+    };
+    assert_eq!(
+        c.evaluate(&cfg, START + 10_000, &again).path,
+        Some(TransferPath::Full)
+    );
+    q.proof = present(START + 11_000);
+    assert_eq!(
+        c.evaluate(&cfg, START + 11_000, &q).grace_until_ms,
+        deadline
+    );
+    complete(&mut c, &cfg, 40, START + 12_000);
+    c.evaluate(&cfg, START + 12_001, &q);
+    let still_open = c.evaluate(&cfg, START + 132_001, &q);
+    assert_eq!(still_open.path, Some(TransferPath::Grace));
+    assert_eq!(still_open.grace_until_ms, deadline);
+    add(&mut c, &cfg, 41, START + 133_000, SOURCE, "a");
+    complete(&mut c, &cfg, 41, START + 134_000);
+    c.evaluate(&cfg, START + 134_001, &q);
+    assert_eq!(
+        c.evaluate(&cfg, START + 254_001, &q).reason,
+        "incident_closed"
+    );
+}
+
+#[test]
 fn late_older_success_cannot_replace_newer_source_loss() {
     let cfg = settings();
     let mut c = Failover::default();

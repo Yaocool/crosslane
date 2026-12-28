@@ -15,6 +15,16 @@ use super::{refresh_kiro_models, spawn_supervised};
 use crate::state::AppState;
 
 pub(super) fn interval_ms(config: &Config) -> Option<u64> {
+    cadence(config).map(|timing| timing.managed_ms)
+}
+
+#[derive(Clone, Copy)]
+struct Cadence {
+    managed_ms: u64,
+    full_ms: u64,
+}
+
+fn cadence(config: &Config) -> Option<Cadence> {
     let policy = config.pool.untagged.as_ref()?;
     if !config.models.dynamic_discovery
         || !config
@@ -41,15 +51,22 @@ pub(super) fn interval_ms(config: &Config) -> Option<u64> {
         .min(CatalogConfig::MAX_STALE_SECONDS)
         .saturating_mul(1_000);
     let headroom = (ttl / 3).clamp(1_000, 60_000);
-    Some(
-        policy
-            .catalog
-            .refresh_seconds
-            .saturating_mul(1_000)
-            .min(cache_ms.max(60_000))
-            .min(ttl.saturating_sub(headroom))
-            .max(1_000),
-    )
+    let ceiling = cache_ms
+        .max(60_000)
+        .min(ttl.saturating_sub(headroom))
+        .max(1_000);
+    let refresh_ms = policy
+        .catalog
+        .refresh_seconds
+        .saturating_mul(1_000)
+        .max(1_000);
+    Some(Cadence {
+        managed_ms: refresh_ms.min(ceiling),
+        // The shared cache also contains unrelated tags. Keep the previous
+        // five-minute default for those accounts and respect shorter alert
+        // or cache deadlines. Intermediate scans only merge managed results.
+        full_ms: refresh_ms.max(300_000).min(ceiling),
+    })
 }
 
 pub(super) fn priority(config: &Config, pool: &AccountPool, account: &Account, urgent: bool) -> u8 {
@@ -288,6 +305,7 @@ impl Recheck {
 #[derive(Default)]
 struct RefreshSchedule {
     next_regular_ms: u64,
+    next_full_ms: u64,
     last_regular_ms: u64,
     revision: u64,
     policy_since_ms: u64,
@@ -320,27 +338,37 @@ impl RefreshSchedule {
         self.next_regular_ms = self
             .next_regular_ms
             .min(self.last_regular_ms.saturating_add(15_000));
+        // Account edits may add an account outside the scheduled tags.
+        self.next_full_ms = 0;
     }
 
-    fn completed(&mut self, started: u64, finished: u64, interval: u64) {
+    fn completed(&mut self, started: u64, finished: u64, timing: Cadence) {
         self.last_regular_ms = started;
+        if started >= self.next_full_ms {
+            self.next_full_ms = started.saturating_add(timing.full_ms);
+        }
         // Start-to-start cadence avoids adding the full sweep duration to
         // every cycle. Never spin trying to catch up after a slow scan.
-        self.next_regular_ms = started.saturating_add(interval);
+        self.next_regular_ms = started
+            .saturating_add(timing.managed_ms)
+            .min(self.next_full_ms);
         if self.next_regular_ms <= finished {
-            self.next_regular_ms = finished.saturating_add((interval / 4).clamp(250, 1_000));
+            self.next_regular_ms =
+                finished.saturating_add((timing.managed_ms / 4).clamp(250, 1_000));
         }
     }
 
     async fn tick(&mut self, state: &Arc<AppState>) {
         let config = state.config.current();
-        let Some(interval) = interval_ms(&config) else {
+        let Some(timing) = cadence(&config) else {
             self.next_regular_ms = 0;
+            self.next_full_ms = 0;
             self.checking.clear();
             self.booked_since.clear();
             state.task_registry.record("kiro_catalog", "idle");
             return;
         };
+        let interval = timing.managed_ms;
         let now = scheduling_time_ms();
         let revision = state.catalog_refresh.revision();
         if revision != self.revision {
@@ -351,9 +379,11 @@ impl RefreshSchedule {
                 self.policy_since_ms = now;
             }
             self.next_regular_ms = 0;
+            self.next_full_ms = 0;
         }
         let regular = now >= self.next_regular_ms;
-        let (ids, round) = if regular {
+        let full = regular && now >= self.next_full_ms;
+        let (ids, round) = if full {
             (None, Some(now))
         } else {
             let pool = state.pool();
@@ -362,11 +392,15 @@ impl RefreshSchedule {
                 .iter()
                 .filter(|account| account.enabled && config.pool.schedules(&account.tags))
                 .collect::<Vec<_>>();
-            let confirm = self.confirmations(&config, &pool, &active, now, |account| {
-                state.catalog_refresh.retry_ready(account, now)
-            });
-            if !confirm.is_empty() {
-                (Some(confirm), Some(now))
+            let sweep = if regular {
+                active.iter().map(|account| account.id.clone()).collect()
+            } else {
+                self.confirmations(&config, &pool, &active, now, |account| {
+                    state.catalog_refresh.retry_ready(account, now)
+                })
+            };
+            if regular || !sweep.is_empty() {
+                (Some(sweep), Some(now))
             } else {
                 let upcoming = pool.catalog_urgent_ids();
                 let booked = preparation_ms(&config)
@@ -395,9 +429,13 @@ impl RefreshSchedule {
                 (Some(urgent), None)
             }
         };
-        let result = refresh_kiro_models(state, ids.as_ref(), round).await;
+        let result = if ids.as_ref().is_some_and(HashSet::is_empty) {
+            Ok("idle".into())
+        } else {
+            refresh_kiro_models(state, ids.as_ref(), round, true).await
+        };
         if regular {
-            self.completed(now, scheduling_time_ms(), interval);
+            self.completed(now, scheduling_time_ms(), timing);
         }
         state.task_registry.record(
             "kiro_catalog",
@@ -489,11 +527,40 @@ mod tests {
         let mut cfg = Config::default();
         assert!(interval_ms(&cfg).is_none());
         cfg.pool.untagged = Some(UntaggedConfig::default());
+        assert_eq!(interval_ms(&cfg), Some(30_000));
+        cfg.pool.untagged.as_mut().unwrap().catalog.refresh_seconds = 300;
         assert_eq!(interval_ms(&cfg), Some(300_000));
         cfg.pool.untagged.as_mut().unwrap().catalog.refresh_seconds = 7;
         assert_eq!(interval_ms(&cfg), Some(7_000));
         cfg.models.dynamic_discovery = false;
         assert!(interval_ms(&cfg).is_none());
+    }
+
+    #[test]
+    fn fast_managed_sweeps_do_not_accelerate_unrelated_tags_or_delay_cache_expiry() {
+        let mut cfg = Config::default();
+        cfg.pool.untagged = Some(UntaggedConfig::default());
+        let timing = cadence(&cfg).unwrap();
+        assert_eq!(timing.full_ms, 300_000);
+        let mut schedule = RefreshSchedule::default();
+        for i in 0..10 {
+            let start = i * 30_000;
+            assert_eq!(schedule.next_regular_ms, start);
+            schedule.completed(start, start + 100, timing);
+            assert_eq!(schedule.next_full_ms, 300_000);
+        }
+        schedule.completed(300_000, 300_100, timing);
+        assert_eq!(schedule.next_full_ms, 600_000);
+        schedule.wake();
+        assert_eq!(schedule.next_full_ms, 0);
+        assert_eq!(schedule.next_regular_ms, 315_000);
+        cfg.models.cache_ttl_ms = 75_000;
+        let timing = cadence(&cfg).unwrap();
+        for start in [315_000, 345_000, 375_000] {
+            schedule.completed(start, start + 100, timing);
+        }
+        assert_eq!(schedule.next_regular_ms, 390_000);
+        assert_eq!(schedule.next_full_ms, 390_000);
     }
 
     #[test]
@@ -513,17 +580,24 @@ mod tests {
         policy.catalog.refresh_seconds = 6;
         policy.catalog.max_stale_seconds = 6;
         policy.catalog.confirmation_interval_seconds = 2;
-        let interval = interval_ms(&cfg).unwrap();
-        assert_eq!(interval, 4_000);
+        let timing = cadence(&cfg).unwrap();
+        assert_eq!(timing.managed_ms, 4_000);
         let mut schedule = RefreshSchedule::default();
-        schedule.completed(90_000, 91_500, interval);
+        schedule.completed(90_000, 91_500, timing);
         assert_eq!(schedule.next_regular_ms, 94_000);
         // Even the last response in another 1.5 second sweep can arrive
         // before the earliest previous snapshot expires.
         assert!(schedule.next_regular_ms + 1_500 < 96_000);
-        schedule.completed(94_000, 100_000, interval);
+        schedule.completed(94_000, 100_000, timing);
         assert!(schedule.next_regular_ms > 100_000);
-        schedule.completed(110_000, 111_000, 300_000);
+        schedule.completed(
+            110_000,
+            111_000,
+            Cadence {
+                managed_ms: 300_000,
+                full_ms: 300_000,
+            },
+        );
         for _ in 0..100 {
             schedule.wake();
         }

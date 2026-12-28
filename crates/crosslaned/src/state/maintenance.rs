@@ -6,6 +6,7 @@ use std::sync::Weak;
 use crosslane_pool::{AccountHealth, AccountState};
 use tokio::sync::Mutex as AsyncMutex;
 
+use super::catalog_refresh::FetchKey;
 use super::*;
 
 pub(super) type Flights = Mutex<HashMap<String, Weak<Flight>>>;
@@ -14,6 +15,7 @@ pub(super) struct Flight {
     owner: Arc<AccountState>,
     token: AsyncMutex<Option<TokenReceipt>>,
     status: AsyncMutex<Option<crate::tasks::StatusReceipt>>,
+    catalog: Mutex<Option<(Instant, FetchKey, u64)>>,
 }
 
 type TokenResult = Result<RefreshOutcome, RefreshError>;
@@ -38,6 +40,26 @@ fn same_grant(before: &Account, after: &Account) -> bool {
 }
 
 impl RefreshTarget {
+    // Reuse only an observation completed while this caller was already
+    // queued. Never replay it into the pool as a second confirmation.
+    pub(crate) fn verified_during_refresh(
+        &self,
+        pool: &AccountPool,
+        account: &Account,
+        revision: u64,
+    ) -> bool {
+        let Some((finished, key, at)) = lock(&self.flight.catalog).clone() else {
+            return false;
+        };
+        if finished < self.started || key != FetchKey::new(account, revision) {
+            return false;
+        }
+        let view = pool.catalog_view(account);
+        view.verified_at_ms == Some(at)
+            && view.source == crosslane_pool::catalog::CatalogSource::Upstream
+            && !view.models.is_empty()
+    }
+
     pub(crate) fn id(&self) -> &str {
         &self.account.id
     }
@@ -78,6 +100,20 @@ impl RefreshTarget {
 }
 
 impl AppState {
+    pub(super) fn record_maintenance_catalog(
+        &self,
+        id: &str,
+        runtime: &Arc<AccountState>,
+        key: &FetchKey,
+        at: u64,
+    ) {
+        if let Some(flight) = lock(&self.maintenance).get(id).and_then(Weak::upgrade) {
+            if Arc::ptr_eq(runtime, &flight.owner) {
+                *lock(&flight.catalog) = Some((Instant::now(), key.clone(), at));
+            }
+        }
+    }
+
     pub(crate) async fn refresh_target(
         &self,
         pool: &AccountPool,
@@ -98,6 +134,7 @@ impl AppState {
                         owner,
                         token: Default::default(),
                         status: Default::default(),
+                        catalog: Default::default(),
                     });
                     flights.insert(id.to_owned(), Arc::downgrade(&flight));
                     flight

@@ -29,6 +29,18 @@ pub struct TaskRegistry {
 }
 
 impl TaskRegistry {
+    fn catalog_progress(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // At a low discovery rate a healthy scan can outlast three timer
+        // periods. Report real progress without counting the scan twice.
+        let run = state.entry("kiro_catalog".into()).or_default();
+        run.last_run_at = Some(crate::meter::now_secs());
+        run.last_result = Some("refreshing".into());
+    }
+
     pub fn record(&self, name: &str, result: impl Into<String>) {
         let mut state = self
             .state
@@ -708,7 +720,7 @@ async fn refresh_models_in(
                 // independent, bounded Kiro absence-confirmation schedule.
                 refreshed.push("kiro: scheduled independently".into());
             } else {
-                match refresh_kiro_models(state, account_ids, None).await {
+                match refresh_kiro_models(state, account_ids, None, false).await {
                     Ok(result) => refreshed.push(format!("kiro: {result}")),
                     Err(error) => failures.push(format!("kiro: {error}")),
                 }
@@ -757,6 +769,7 @@ async fn refresh_kiro_models(
     state: &Arc<AppState>,
     account_ids: Option<&HashSet<String>>,
     round: Option<u64>,
+    timer: bool,
 ) -> anyhow::Result<String> {
     let pool = state.pool();
     let revision = state.catalog_refresh.revision();
@@ -789,19 +802,41 @@ async fn refresh_kiro_models(
         });
     }
     let parallelism = if scheduled { 8 } else { 1 };
-    let mut results = futures::stream::iter(accounts)
-        .take_while(|_| std::future::ready(state.catalog_refresh.revision() == revision))
+    // Reserve the whole timer round before applying the concurrency bound.
+    // A batch reaching a later member first can supply its one observation.
+    let jobs = accounts
+        .into_iter()
         .map(|(index, account)| {
+            let reserved = (timer && config.pool.schedules(&account.tags))
+                .then(|| state.catalog_refresh.reserve(&account, revision, round));
+            (index, account, reserved)
+        })
+        .collect::<Vec<_>>();
+    let mut results = futures::stream::iter(jobs)
+        .take_while(|_| std::future::ready(state.catalog_refresh.revision() == revision))
+        .map(|(index, account, reserved)| {
             let pool = &pool;
             async move {
-                let result = state
-                    .discover_account_models_in(pool, &account, round)
-                    .await;
+                let result = if let Some(slot) = reserved {
+                    state
+                        .discover_reserved(pool, &account, slot)
+                        .await
+                        .map(|(models, _)| models)
+                } else {
+                    state
+                        .discover_account_models_in(pool, &account, round)
+                        .await
+                };
                 (index, account.id, result)
             }
         })
         .buffer_unordered(parallelism);
+    let mut last_progress = std::time::Instant::now();
     while let Some((index, account_id, result)) = results.next().await {
+        if timer && last_progress.elapsed() >= Duration::from_secs(20) {
+            state.task_registry.catalog_progress();
+            last_progress = std::time::Instant::now();
+        }
         match result {
             Ok(models) => discovered.add(index, models),
             Err(error) => failures.push(format!("{account_id}: {error}")),
@@ -994,7 +1029,11 @@ pub(crate) async fn refresh_account_status(
         let mut generation = runtime.status_generation();
         let mut recovery = false;
         let result = if let Some(mut status) = upgrade.take() {
-            verify_status_models(state, pool, &account, revision, &mut status).await;
+            if target.verified_during_refresh(pool, &account, revision) {
+                status.models_refreshed = true;
+            } else {
+                verify_status_models(state, pool, &account, revision, &mut status).await;
+            }
             Ok(status)
         } else {
             match observe_account_usage(state, pool, runtime.clone(), account.clone()).await {
@@ -1005,7 +1044,7 @@ pub(crate) async fn refresh_account_status(
                     // The plan may already be published when a token rotation
                     // interrupts discovery. A retry must still verify models.
                     verify |= obs.plan_changed || recovery;
-                    finish_account_status(state, pool, &obs, verify, recovery).await
+                    finish_account_status(state, pool, target, &obs, verify, recovery).await
                 }
                 Ok(None) => Err(anyhow::anyhow!("Kiro returned no account status")),
                 Err(error) => Err(error),
@@ -1044,6 +1083,7 @@ pub(crate) async fn refresh_account_status(
 async fn finish_account_status(
     state: &Arc<AppState>,
     pool: &crosslane_pool::AccountPool,
+    target: &crate::state::RefreshTarget,
     obs: &UsageObservation,
     refresh_models: bool,
     recover: bool,
@@ -1059,7 +1099,13 @@ async fn finish_account_status(
         status.usage_refreshed || status.subscription_refreshed,
         "Kiro returned no quota or subscription"
     );
-    if refresh_models {
+    if refresh_models
+        && !recover
+        && !obs.plan_changed
+        && target.verified_during_refresh(pool, account, obs.revision)
+    {
+        status.models_refreshed = true;
+    } else if refresh_models {
         verify_status_models(state, pool, account, obs.revision, &mut status).await;
         if status.error.is_some() {
             return Ok(status);

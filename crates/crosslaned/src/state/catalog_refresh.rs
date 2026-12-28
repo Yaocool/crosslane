@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, Weak};
 use crosslane_core::account::{Account, PlanKey};
 use crosslane_kiro::{KiroError, ModelInfo, ModelSource};
 use crosslane_pool::catalog::{CatalogSample, CatalogSource};
-use crosslane_pool::{identity_key, scheduling_time_ms, AccountPool};
+use crosslane_pool::{identity_key, scheduling_time_ms, AccountPool, AccountState};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 
@@ -18,10 +18,16 @@ use super::{lock, read_lock, AppState};
 mod tests;
 
 const MAX_DISCOVERY_CALLS: usize = 8;
-type Flight = AsyncMutex<Option<Result<(Vec<ModelInfo>, ModelSource), KiroError>>>;
+type Discovery = Result<(Vec<ModelInfo>, ModelSource), KiroError>;
+
+pub(crate) struct CatalogFlight {
+    key: FetchKey,
+    round: Mutex<Option<u64>>,
+    result: AsyncMutex<Option<(Weak<AccountState>, Discovery)>>,
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct FetchKey {
+pub(super) struct FetchKey {
     identity: String,
     local_generation: String,
     provisional: bool,
@@ -31,7 +37,7 @@ struct FetchKey {
 }
 
 impl FetchKey {
-    fn new(account: &Account, revision: u64) -> Self {
+    pub(super) fn new(account: &Account, revision: u64) -> Self {
         let provisional = account
             .upstream_user_id
             .as_deref()
@@ -67,7 +73,7 @@ struct Backoff {
 
 pub(crate) struct CatalogRefresh {
     revision: AtomicU64,
-    pending: Mutex<HashMap<FetchKey, Weak<Flight>>>,
+    pending: Mutex<HashMap<FetchKey, Weak<CatalogFlight>>>,
     retries: Mutex<HashMap<String, Backoff>>,
     scoped_until: Mutex<HashMap<String, u64>>,
     slots: Semaphore,
@@ -136,16 +142,31 @@ impl CatalogRefresh {
         selected
     }
 
-    fn flight(&self, key: &FetchKey) -> Arc<Flight> {
+    pub(crate) fn reserve(
+        &self,
+        account: &Account,
+        revision: u64,
+        round: Option<u64>,
+    ) -> Arc<CatalogFlight> {
+        let key = FetchKey::new(account, revision);
         let mut pending = lock(&self.pending);
-        if let Some(slot) = pending.get(key).and_then(Weak::upgrade) {
+        if let Some(slot) = pending.get(&key).and_then(Weak::upgrade) {
+            // Even when a manual caller started the fetch, one overlapping
+            // timer round can use the actual observation and its real times.
+            if let Some(id) = round {
+                lock(&slot.round).get_or_insert(id);
+            }
             return slot;
         }
-        // Keep only weak references. Dropping the last caller also cancels
-        // its fetch and releases its permit without an orphaned I/O task.
-        pending.retain(|_, slot| slot.strong_count() != 0);
-        let slot = Arc::new(Flight::default());
-        pending.insert(key.clone(), Arc::downgrade(&slot));
+        if pending.len() >= pending.capacity() {
+            pending.retain(|_, slot| slot.strong_count() != 0);
+        }
+        let slot = Arc::new(CatalogFlight {
+            key: key.clone(),
+            round: Mutex::new(round),
+            result: AsyncMutex::default(),
+        });
+        pending.insert(key, Arc::downgrade(&slot));
         slot
     }
 
@@ -282,14 +303,36 @@ impl AppState {
         account: &Account,
         round: Option<u64>,
     ) -> Result<(Vec<ModelInfo>, ModelSource), KiroError> {
-        let key = FetchKey::new(account, self.catalog_refresh.revision());
-        let slot = self.catalog_refresh.flight(&key);
-        let mut pending = slot.lock().await;
-        if let Some(result) = pending.as_ref() {
+        let slot = self
+            .catalog_refresh
+            .reserve(account, self.catalog_refresh.revision(), round);
+        self.discover_reserved(pool, account, slot).await
+    }
+
+    pub(crate) async fn discover_reserved(
+        &self,
+        pool: &AccountPool,
+        account: &Account,
+        slot: Arc<CatalogFlight>,
+    ) -> Discovery {
+        let mut pending = slot.result.lock().await;
+        let runtime = pool.get(&account.id).await.ok_or_else(stale)?;
+        if let Some((owner, result)) = pending.as_ref() {
+            let actual = runtime.account.read().await;
+            if !owner.ptr_eq(&Arc::downgrade(&runtime))
+                || !actual.enabled
+                || self.catalog_refresh.revision() != slot.key.revision
+                || FetchKey::new(&actual, slot.key.revision) != slot.key
+            {
+                return Err(stale());
+            }
             return result.clone();
         }
-        let result = self.fetch_catalog(pool, account, round, &key).await;
-        *pending = Some(result.clone());
+        let result = self.fetch_catalog(pool, account, &slot, &runtime).await;
+        *pending = Some((Arc::downgrade(&runtime), result.clone()));
+        // A queued member keeps its reservation, but independent calls
+        // starting after completion must observe the upstream again.
+        lock(&self.catalog_refresh.pending).remove(&slot.key);
         result
     }
 
@@ -297,12 +340,15 @@ impl AppState {
         &self,
         pool: &AccountPool,
         account: &Account,
-        round: Option<u64>,
-        key: &FetchKey,
+        slot: &CatalogFlight,
+        runtime: &Arc<AccountState>,
     ) -> Result<(Vec<ModelInfo>, ModelSource), KiroError> {
         let refresh = &self.catalog_refresh;
+        let key = &slot.key;
         let permit = refresh.slots.acquire().await.map_err(|_| stale())?;
-        let runtime = pool.get(&account.id).await.ok_or_else(stale)?;
+        if !Arc::ptr_eq(runtime, &pool.get(&account.id).await.ok_or_else(stale)?) {
+            return Err(stale());
+        }
         let current = |actual: &Account| {
             actual.enabled
                 && actual.tags == account.tags
@@ -346,7 +392,7 @@ impl AppState {
         let sample = CatalogSample {
             started_ms,
             finished_ms,
-            round,
+            round: *lock(&slot.round),
             source: sample_source(&result),
             models: result.as_ref().map_or_else(
                 |_| Vec::new(),
@@ -354,7 +400,7 @@ impl AppState {
             ),
         };
         let latest = pool.get(&account.id).await.ok_or_else(stale)?;
-        if !Arc::ptr_eq(&runtime, &latest) {
+        if !Arc::ptr_eq(runtime, &latest) {
             return Err(stale());
         }
         let actual = runtime.account.read().await;
@@ -398,6 +444,7 @@ impl AppState {
         let ids = models.iter().map(|model| model.model_id.clone());
         runtime.set_model_catalog(ids.clone(), source).await;
         if source == ModelSource::Upstream {
+            self.record_maintenance_catalog(&actual.id, runtime, key, finished_ms);
             self.model_alerts
                 .catalog("kiro", &actual.id, actual.display_name(), ids.collect());
         }

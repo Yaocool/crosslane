@@ -410,6 +410,14 @@ impl Authority {
             self.change();
         }
         if let Some(opened) = self.opened_ms {
+            // The proof is shared by all source models. A broken scope
+            // interrupts *every* stability window even if only one model
+            // was requested during this dip. Keep the grace deadline.
+            if !present || !complete {
+                for model in self.models.values_mut() {
+                    model.reset_recovery();
+                }
+            }
             // Positive evidence is acted on immediately even if the rest of
             // the directory scan is still incomplete.
             if self.first_positive_ms.is_none()
@@ -561,7 +569,14 @@ impl Authority {
             self.change();
             return;
         }
-        if self.first_positive_ms.is_none_or(|t| t > start) {
+        // first_positive_ms fixes the incident deadline. The proof's
+        // first positive belongs to the current uninterrupted return.
+        // Late streams from a previous return cannot verify this one.
+        if self.first_positive_ms.is_none_or(|t| t > start)
+            || self.proof.status != ProofStatus::Present
+            || self.proof.confirmed != self.proof.scope_size
+            || self.proof.first_positive_ms.is_some_and(|at| start < at)
+        {
             return;
         }
         match outcome {

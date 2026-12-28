@@ -1308,6 +1308,10 @@ async fn handle_pool(state: &Arc<AppState>, params: serde_json::Value) -> Handle
             }
             *view = serde_json::json!({"mode":view["mode"], "accounts":rows, "scoped":true});
         }
+    } else if let (Some(view), Some(policy)) = (&mut schedule, &config.pool.untagged) {
+        view["max_requests_per_second"] = serde_json::json!(policy.catalog.max_requests_per_second);
+        view["current_requests_per_second_limit"] =
+            serde_json::json!(state.kiro().catalog_requests_per_second());
     }
     let scores = scores
         .into_iter()
@@ -1329,7 +1333,7 @@ async fn handle_pool(state: &Arc<AppState>, params: serde_json::Value) -> Handle
     let ready = scores.iter().filter(|s| s.ready).count();
     let simulated = schedule.as_ref().is_some_and(|s| s["mode"] == "observe");
     to_value(serde_json::json!({
-        "scheduling_schema":4,
+        "scheduling_schema":5,
         "schedule":schedule,
         "preview": preview,
         "simulated":simulated,

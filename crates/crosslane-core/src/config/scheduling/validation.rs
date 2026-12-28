@@ -153,6 +153,12 @@ pub(super) fn validate(config: &Config) -> Check {
         );
     }
     let catalog = &policy.catalog;
+    if !(1..=1_000).contains(&catalog.max_requests_per_second) {
+        return invalid_config(
+            "pool.untagged.catalog.max_requests_per_second",
+            "catalog request rate must be between 1 and 1000 per second",
+        );
+    }
     if catalog.max_stale_seconds > CatalogConfig::MAX_STALE_SECONDS {
         return invalid_config(
             "pool.untagged.catalog.max_stale_seconds",

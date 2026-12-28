@@ -31,6 +31,7 @@ use crate::identity::{
 };
 
 mod admission;
+mod catalog_rate;
 use admission::StreamSlots;
 pub use admission::{GenerationAdmission, StreamCapacity, StreamPermit};
 
@@ -729,6 +730,7 @@ pub struct KiroClient {
     overrides: EndpointOverrides,
     upstream: UpstreamConfig,
     short_slots: Arc<tokio::sync::Semaphore>,
+    catalog_rate: Arc<catalog_rate::CatalogRate>,
     stream_slots: Arc<StreamSlots>,
     model_fetches: Arc<DashMap<ModelFetchKey, InFlightModelFetch>>,
     profile_fetches: Arc<DashMap<ProfileFetchKey, InFlightProfileFetch>>,
@@ -814,6 +816,7 @@ impl KiroClient {
             guarded_stream,
             cache: Arc::new(EndpointCache::default()),
             overrides,
+            catalog_rate: Arc::default(),
             short_slots: Arc::new(tokio::sync::Semaphore::new(
                 upstream
                     .pool
@@ -841,9 +844,10 @@ impl KiroClient {
         Arc::clone(&self.cache)
     }
 
-    /// Adopt the running stream counters before publishing a new client.
+    /// Keep stream counters and discovery pacing across runtime reloads.
     pub fn inherit_stream_slots(&mut self, previous: &Self) {
         self.stream_slots = Arc::clone(&previous.stream_slots);
+        self.catalog_rate = Arc::clone(&previous.catalog_rate);
     }
 
     pub fn configure_stream_sharing(
@@ -856,6 +860,12 @@ impl KiroClient {
             .saturating_mul(pool.stream_pipelining)
             .max(1);
         self.stream_slots.configure(limit, config);
+        self.catalog_rate
+            .configure(config.map_or(0, |c| c.catalog.max_requests_per_second));
+    }
+
+    pub fn catalog_requests_per_second(&self) -> u64 {
+        self.catalog_rate.current()
     }
 
     pub fn stream_capacity(&self) -> StreamCapacity {
@@ -2138,18 +2148,17 @@ impl KiroClient {
                         &self.upstream,
                     )?)
                 };
-                let _permit = tokio::time::timeout_at(
-                    deadline,
-                    Arc::clone(&self.short_slots).acquire_owned(),
-                )
-                .await
-                .map_err(|_| KiroError {
-                    status: None,
-                    endpoint: endpoint.name.into(),
-                    message: "ListAvailableModels timed out waiting for a short-request slot"
-                        .into(),
-                })?
-                .map_err(build_error)?;
+                let _permit =
+                    tokio::time::timeout_at(deadline, self.catalog_rate.acquire(&self.short_slots))
+                        .await
+                        .map_err(|_| KiroError {
+                            status: None,
+                            endpoint: endpoint.name.into(),
+                            message:
+                                "ListAvailableModels timed out waiting for a short-request slot"
+                                    .into(),
+                        })?
+                        .map_err(build_error)?;
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 let response = match tokio::time::timeout_at(
                     deadline,
@@ -2199,6 +2208,7 @@ impl KiroClient {
                         return Err(invalid("model discovery returned an error envelope"));
                     }
                     collected.extend(response.models);
+                    self.catalog_rate.succeeded();
                     if let Some(token) = response.next_token.filter(|token| !token.is_empty()) {
                         if page + 1 == MAX_DISCOVERY_PAGES || !seen_tokens.insert(token.clone()) {
                             return Err(KiroError { status: Some(502), endpoint: endpoint.name.into(), message: "model discovery exceeded its pagination limit or repeated a page token".into() });
@@ -2227,6 +2237,9 @@ impl KiroClient {
                         RejectionSource::Legacy
                     };
                     let mut error = response_error(response, endpoint.name, source).await;
+                    if error.is_throttle() {
+                        self.catalog_rate.throttled(&account.id);
+                    }
                     // A secondary endpoint cannot repair the credential
                     // evidence of a failed or truncated management scan.
                     if verified && (page != 0 || error.is_auth()) {

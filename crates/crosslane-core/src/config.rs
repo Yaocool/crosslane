@@ -2789,8 +2789,9 @@ quota_error_threshold = 50
 
 # [pool.untagged.catalog]
 # absence_confirmations = 2
-# confirmation_interval_seconds = 300
-# refresh_seconds = 300
+# confirmation_interval_seconds = 20
+# refresh_seconds = 30
+# max_requests_per_second = 12   # 单实例目录请求上限，含分页和批量刷新
 # max_stale_seconds = 900
 
 # [pool.untagged.claude.incident]

@@ -617,10 +617,19 @@ pub struct CatalogConfig {
     pub absence_confirmations: usize,
     pub confirmation_interval_seconds: u64,
     pub refresh_seconds: u64,
+    /// Shared by all ListAvailableModels pages in one running gateway.
+    #[serde(skip_serializing_if = "CatalogConfig::default_rate")]
+    pub max_requests_per_second: u64,
     pub max_stale_seconds: u64,
 }
 
 impl CatalogConfig {
+    pub const DEFAULT_RATE: u64 = 12;
+
+    fn default_rate(value: &u64) -> bool {
+        *value == Self::DEFAULT_RATE
+    }
+
     /// A cached directory and an absence proof share the same upper bound.
     pub const MAX_STALE_SECONDS: u64 = 900;
 }
@@ -629,8 +638,11 @@ impl Default for CatalogConfig {
     fn default() -> Self {
         Self {
             absence_confirmations: 2,
-            confirmation_interval_seconds: 300,
-            refresh_seconds: 300,
+            // Independent confirmations run alongside the service-wide
+            // recheck. Leave time for both scans within a typical minute.
+            confirmation_interval_seconds: 20,
+            refresh_seconds: 30,
+            max_requests_per_second: Self::DEFAULT_RATE,
             max_stale_seconds: Self::MAX_STALE_SECONDS,
         }
     }

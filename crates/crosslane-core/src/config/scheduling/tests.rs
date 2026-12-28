@@ -53,6 +53,34 @@ fn config() -> Config {
 }
 
 #[test]
+fn catalog_timing_defaults_and_explicit_intervals_work_for_both_policy_formats() {
+    for section in ["pool.scheduling", "pool.untagged"] {
+        let cfg: Config = toml::from_str(&format!("[{section}]")).unwrap();
+        let catalog = cfg.pool.untagged.unwrap().catalog;
+        assert_eq!(catalog.refresh_seconds, 30);
+        assert_eq!(catalog.max_requests_per_second, 12);
+        for rate in [0, 6, 1001] {
+            let cfg: Config = toml::from_str(&format!(
+                "[{section}.catalog]\nmax_requests_per_second = {rate}"
+            ))
+            .unwrap();
+            assert_eq!(cfg.validate().is_ok(), rate == 6);
+        }
+        assert_eq!(catalog.absence_confirmations, 2);
+        assert_eq!(catalog.confirmation_interval_seconds, 20);
+
+        let cfg: Config = toml::from_str(&format!(
+            "[{section}.catalog]\nrefresh_seconds = 300\nconfirmation_interval_seconds = 300"
+        ))
+        .unwrap();
+        cfg.validate().unwrap();
+        let catalog = cfg.pool.untagged.unwrap().catalog;
+        assert_eq!(catalog.refresh_seconds, 300);
+        assert_eq!(catalog.confirmation_interval_seconds, 300);
+    }
+}
+
+#[test]
 fn short_policy_expands_to_one_validated_policy_without_affecting_legacy_defaults() {
     let legacy: Config = toml::from_str("[pool.untagged]").unwrap();
     let p = legacy.pool.untagged.as_ref().unwrap();
