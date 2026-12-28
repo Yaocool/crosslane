@@ -134,6 +134,7 @@ crosslane help --all
 | Guide | Contents |
 | --- | --- |
 | [Operations](docs/startup-and-debugging.md) | Deployment, accounts, services, models, logs, and backup |
+| [Kiro scheduling (Chinese)](docs/kiro-scheduling.md) | Tag-aware account rotation, Claude concurrency, model groups and approved failover |
 | [Request processing](docs/request-processing.md) | Cache accounting, tool loading, latency, redaction, and compaction |
 | [Client compatibility](docs/client-compatibility.md) | Tool protocols, web search, attribution, CRS, and upstream refusals |
 | [Admin REST API](docs/admin-rest.md) | Admin tokens, local accounts and services, bulk operations, JSON response export |

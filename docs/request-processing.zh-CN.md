@@ -46,6 +46,11 @@ Claude Code 在 system 开头注入的 `x-anthropic-billing-header` 元数据行
 上游没有报告正数 credits 时，这也会改变本地 credits 兜底计算。上游报告的正数
 credits 始终优先；本地模拟的缓存命中不会给 Kiro credits 套用 Anthropic 或 OpenAI 的折扣。
 
+[Kiro 调度](kiro-scheduling.md) 处于 `enforce` 或 `hold` 模式时，生成失败、拒答或取消后，
+只结算已收到的上游用量。带标签账号也遵循这条计费规则，队列和并发限制仍沿用原配置。
+同一次生成重复上报的累计用量只计一次，携带工具结果再次生成时单独累计。
+收到 HTTP 200 后，还要确认响应内容有效，才能解除账号冷却或恢复模型告警。
+
 Claude Code 和 `/v1/messages` 的 `cache_read_input_tokens`、
 `cache_creation_input_tokens` 都是输入的一部分，`input_tokens` 表示剩余未缓存输入，
 三者相加才是内部记录的完整输入。`output_tokens` 是生成输出，不是缓存写入量。
@@ -145,6 +150,10 @@ Kiro 在流式重试或续答前释放上一轮连接名额。本地槽位耗尽
 有界语义重试。工具结果续答出现有效文本后立即流出；工具参数校验完成后直接发送，
 不再额外休眠。`features.tool_call_buffer_delay_ms` 为兼容旧配置保留，默认值为零，
 已不参与请求等待。
+
+令牌刷新失败或取消不会解除已有封禁。刷新接口返回空访问令牌或非正有效期时，
+Crosslane 保留原凭据。IdC 刷新收到 HTTP 400 时会检查磁盘上的凭据。
+如果替代访问令牌已经过期，且有可用的刷新凭据，会再尝试刷新一次。
 
 上述控制适用于 Anthropic Messages、OpenAI Chat Completions 和 Responses。
 请求鉴权、客户端检查、模型权限和 50 MiB 请求体上限保持原有规则；工具参数校验和

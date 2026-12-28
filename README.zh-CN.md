@@ -121,6 +121,7 @@ crosslane help --all
 | 文档 | 内容 |
 | --- | --- |
 | [运维指南](docs/startup-and-debugging.zh-CN.md) | 部署、账号、服务、模型、日志与备份 |
+| [Kiro 调度指南](docs/kiro-scheduling.md) | 按标签选择轮换范围、Claude 并发保护、分组路由、授权分流及飞书告警 |
 | [请求处理](docs/request-processing.zh-CN.md) | 缓存用量、工具加载、延迟、脱敏与自动压缩 |
 | [客户端兼容](docs/client-compatibility.zh-CN.md) | 工具协议、网页搜索、会话归属、CRS 与上游拒绝 |
 | [Admin REST API](docs/admin-rest.zh-CN.md) | 管理令牌、本地账号与服务、批量操作、JSON 响应保存 |

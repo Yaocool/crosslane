@@ -64,6 +64,13 @@ no positive credits, this also changes the fallback credit calculation. Positive
 upstream credits remain authoritative; locally estimated cache hits do not apply
 Anthropic or OpenAI discounts to Kiro credits.
 
+With [Kiro scheduling](kiro-scheduling.md) in `enforce` or `hold` mode,
+failed, refused and cancelled generations count only usage received from Kiro.
+This includes tagged accounts, which keep their usual queue and concurrency
+limits. Repeated cumulative reports within one generation count once. Separate
+generations, including a follow-up with tool results, add their reported usage.
+HTTP 200 alone does not clear an account cooldown or a model alert.
+
 For Claude Code and `/v1/messages`, `cache_read_input_tokens` and
 `cache_creation_input_tokens` are input subsets. `input_tokens` is the remaining
 uncached input; their sum equals the total input counted for accounting.
@@ -188,6 +195,12 @@ semantic retry. Valid text from a tool-result continuation streams immediately.
 Completed tool arguments are sent after validation without an extra delay;
 `features.tool_call_buffer_delay_ms` remains accepted for old configurations but
 is ignored and defaults to zero.
+
+A failed or cancelled token refresh leaves an existing ban in place. Crosslane
+keeps the previous credentials if the response contains a blank access token
+or a nonpositive lifetime. After an HTTP 400 from the IdC refresh endpoint,
+Crosslane checks the credentials on disk. If the replacement access token
+has expired and refresh credentials are available, it retries once.
 
 These controls cover Anthropic Messages, OpenAI Chat Completions, and Responses.
 Authentication, client checks, model permissions, and the 50 MiB request-body
