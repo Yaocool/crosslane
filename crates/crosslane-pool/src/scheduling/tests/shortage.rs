@@ -638,3 +638,181 @@ async fn small_activation_is_explicit_and_still_requires_a_verified_eligible_ide
     pool.replace_accounts(accounts).await;
     assert!(pool.validate_policy(&cfg).is_err());
 }
+
+#[tokio::test]
+async fn back_to_back_reloads_fence_grace_even_between_two_dispatches() {
+    let mut cfg = overflow();
+    let p = cfg.pool.untagged.as_mut().unwrap();
+    p.rotation.shortage_policy = crosslane_core::config::ShortagePolicy::Adaptive;
+    p.rotation.prefer_continuity = true;
+    p.rotation.allow_shift_extension = true;
+    let (pool, accounts) = seeded(&cfg, 1, 1).await;
+    let key = identity_key(&accounts[0]);
+    let cutoff = scheduling_time_ms();
+    lock(&pool.scheduler.live)
+        .persistent
+        .rotation
+        .end_shift_for_test(&key, cutoff);
+    pool.reconcile_schedule().await;
+    let old = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+        .await
+        .unwrap();
+    assert!(!old.transferred());
+    old.commit().unwrap();
+    let tentative = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+        .await
+        .unwrap();
+    assert!(!tentative.transferred());
+    let mut tight = cfg.clone();
+    tight.pool.max_concurrent_per_account = 1;
+    tight
+        .pool
+        .untagged
+        .as_mut()
+        .unwrap()
+        .rotation
+        .max_shift_extension_minutes = 5;
+    pool.apply_policy(&tight);
+    pool.apply_policy(&cfg);
+    assert!(tentative.commit().is_err());
+    drop(tentative);
+    pool.reconcile_schedule().await;
+    {
+        let live = lock(&pool.scheduler.live);
+        let report = live.rotation().report();
+        assert_eq!(report.earliest_extension_end_ms, Some(cutoff + 300_000));
+        assert_eq!(report.ordinary, 1);
+    }
+    let overflow = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+        .await
+        .unwrap();
+    assert!(overflow.transferred());
+    overflow.commit().unwrap();
+    overflow.finish(LeaseOutcome::Success);
+    old.finish(LeaseOutcome::Success);
+    let runtime = pool.get(&accounts[0].id).await.unwrap();
+    runtime.begin_refresh();
+    pool.reconcile_schedule().await;
+    runtime.restore_health_after_refresh(true);
+    pool.reconcile_schedule().await;
+    let mut hold = cfg.clone();
+    hold.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Hold;
+    for _ in 0..3 {
+        assert_eq!(
+            lock(&pool.scheduler.live)
+                .rotation()
+                .report()
+                .earliest_extension_end_ms,
+            Some(cutoff + 300_000)
+        );
+        let next = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+            .await
+            .unwrap();
+        assert!(!next.transferred());
+        next.commit().unwrap();
+        next.finish(LeaseOutcome::Success);
+    }
+    pool.apply_policy(&hold);
+    pool.apply_policy(&cfg);
+    pool.reconcile_schedule().await;
+    let report = lock(&pool.scheduler.live).rotation().report();
+    assert_eq!((report.extended, report.resting), (0, 1));
+    assert_eq!(pool.queued(), 0);
+}
+
+#[tokio::test]
+async fn staggered_replacements_during_grace_invalidate_overflow_and_keep_target_backoff() {
+    let mut cfg = overflow();
+    let p = cfg.pool.untagged.as_mut().unwrap();
+    p.rotation.shortage_policy = crosslane_core::config::ShortagePolicy::Adaptive;
+    p.rotation.allow_shift_extension = true;
+    p.rotation.prefer_continuity = true;
+    let (pool, mut accounts) = seeded(&cfg, 1, 2).await;
+    let mut sent = Vec::new();
+    for wave in 0..2 {
+        let incumbent = if wave == 0 {
+            &accounts[0]
+        } else {
+            accounts.last().unwrap()
+        };
+        let key = identity_key(incumbent);
+        lock(&pool.scheduler.live)
+            .persistent
+            .rotation
+            .end_shift_for_test(&key, scheduling_time_ms());
+        pool.reconcile_schedule().await;
+        assert_eq!(lock(&pool.scheduler.live).rotation().report().extended, 1);
+        for _ in 0..2 {
+            let lease = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+                .await
+                .unwrap();
+            assert!(!lease.transferred());
+            assert_eq!(lease.account_id(), incumbent.id);
+            lease.commit().unwrap();
+            sent.push(lease);
+        }
+        let moving = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+            .await
+            .unwrap();
+        assert!(moving.transferred());
+        // A compatible new account appears after reservation, before send.
+        let fresh = account(&format!("fresh-{wave}"));
+        accounts.push(fresh.clone());
+        pool.replace_accounts(accounts.clone()).await;
+        sample(
+            &pool,
+            &fresh,
+            &[OPUS, SONNET, GPT],
+            scheduling_time_ms() - 1,
+        );
+        pool.reconcile_schedule().await;
+        assert!(moving.commit().is_err());
+        drop(moving);
+        let live = lock(&pool.scheduler.live);
+        assert_eq!(live.rotation().report().extended, 0);
+        assert_eq!(live.rotation().view(&key, OPUS).ordinary, 0);
+        assert_eq!(
+            live.rotation().view(&identity_key(&fresh), OPUS).ordinary,
+            2
+        );
+    }
+    // Both previous holders are draining. Losing the new holder must not
+    // reopen either of them, even if the destination itself goes down.
+    accounts.last_mut().unwrap().credit_exhausted = true;
+    pool.replace_accounts(accounts.clone()).await;
+    pool.reconcile_schedule().await;
+    let failed = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+        .await
+        .unwrap();
+    assert!(failed.transferred());
+    failed.commit().unwrap();
+    failed.finish(LeaseOutcome::Shared {
+        retry_after_ms: 60_000,
+    });
+    for grace in [5, 30, 2, 30] {
+        cfg.pool
+            .untagged
+            .as_mut()
+            .unwrap()
+            .rotation
+            .max_shift_extension_minutes = grace;
+        pool.apply_policy(&cfg);
+        assert!(routed(&pool, &accounts, OPUS, &transfer(OPUS))
+            .await
+            .is_err());
+        assert!(pool.schedule_health().unwrap().failover.targets[0]
+            .retry_at_ms
+            .is_some());
+    }
+    for lease in sent {
+        lease.finish(LeaseOutcome::Success);
+    }
+    accounts.last_mut().unwrap().credit_exhausted = false;
+    pool.replace_accounts(accounts.clone()).await;
+    pool.reconcile_schedule().await;
+    assert!(routed(&pool, &accounts, OPUS, &transfer(OPUS))
+        .await
+        .is_err());
+    assert_eq!(pool.queued(), 0);
+    assert!(lock(&pool.scheduler.live).attempts.is_empty());
+}

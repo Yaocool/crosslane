@@ -252,10 +252,11 @@ impl Rotation {
             .filter(|&idx| {
                 self.seats[idx].holder.as_ref().is_none_or(|id| {
                     let w = &self.workers[id];
-                    w.paused_since.is_some_and(|t| {
-                        now.saturating_sub(t) >= pause
-                            || (w.catalog_lost && self.policy.adaptive_rotation())
-                    })
+                    w.extension.is_none()
+                        && w.paused_since.is_some_and(|t| {
+                            now.saturating_sub(t) >= pause
+                                || (w.catalog_lost && self.policy.adaptive_rotation())
+                        })
                 })
             })
             .collect();

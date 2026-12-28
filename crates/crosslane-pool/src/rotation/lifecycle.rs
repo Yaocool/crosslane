@@ -2,6 +2,48 @@
 use super::*;
 
 impl Rotation {
+    /// Capture each published restriction, even if another reload arrives
+    /// before the next request or calendar tick. Never create a new shift here.
+    pub(crate) fn tighten_extensions(
+        &mut self,
+        now: u64,
+        cfg: Option<&UntaggedConfig>,
+        global_max: usize,
+    ) -> bool {
+        if !self.workers.values().any(|w| w.extension.is_some()) {
+            return false;
+        }
+        let now = now.max(self.now);
+        let next = cfg
+            .filter(|c| c.executing())
+            .map(|c| Policy::new(c, global_max));
+        let mut changed = false;
+        for seat in &mut self.seats {
+            let Some(w) = seat.holder.as_ref().and_then(|id| self.workers.get_mut(id)) else {
+                continue;
+            };
+            let Some(e) = &mut w.extension else { continue };
+            let old = (w.deadline, e.limit);
+            let end = next
+                .as_ref()
+                .filter(|p| p.adaptive_rotation())
+                .map_or(now, |p| {
+                    e.limit = e.limit.min(p.base);
+                    e.cutoff
+                        .min(w.start.saturating_add(p.work_ms()))
+                        .saturating_add(minutes(p.rotation.extension_minutes()))
+                });
+            w.deadline = w.deadline.min(end.max(now));
+            seat.deadline = w.deadline;
+            changed |= old != (w.deadline, e.limit);
+        }
+        if changed {
+            self.calendar.next_review = now;
+            self.dirty = true;
+        }
+        changed
+    }
+
     /// Freeze enrollment. Active seats retain their *original* cutoffs and
     /// remain exclusively owned until all their calls and rests are over.
     pub fn retire(&mut self, now_ms: u64) {

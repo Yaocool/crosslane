@@ -122,8 +122,8 @@ impl Rotation {
         // here could retire the last healthy holder just as its peers fail.
         let mut shrink = self
             .workers
-            .values()
-            .filter(|w| w.working())
+            .iter()
+            .filter(|(id, w)| w.working() && !w.handoff_blocked && self.healthy_for_handoff(id, w))
             .count()
             .saturating_sub(self.calendar.target);
         let mut granted = false;
@@ -134,15 +134,20 @@ impl Rotation {
                 .min(w.start.saturating_add(work))
                 .saturating_add(grace);
             let expired = w.extension.is_some() && now >= w.deadline;
-            let retire = shrink > 0
+            let refreshing = w.present && w.refreshing && w.extension.is_some();
+            let redundant =
+                shrink > 0 && !needs.protects(&id, w) && self.services_covered(&id, None);
+            let retire = redundant
                 || grace == 0
                 || expired
                 || now >= end
-                || !w.working()
+                || !(w.working() || refreshing)
                 || !self.healthy_for_handoff(&id, w);
             if retire {
                 if w.working() {
-                    shrink = shrink.saturating_sub(1);
+                    if !w.handoff_blocked && self.healthy_for_handoff(&id, w) {
+                        shrink = shrink.saturating_sub(1);
+                    }
                     needs.update(&id, w, false);
                 }
                 if w.deadline > now {
@@ -154,7 +159,9 @@ impl Rotation {
             }
 
             if let Some(next) = self.select(index, &needs, Selection::Successor(&id)) {
-                needs.update(&id, w, false);
+                if w.working() {
+                    needs.update(&id, w, false);
+                }
                 let extended = w.extension.is_some();
                 self.unseat(index, false);
                 self.seats[index] = Seat {
@@ -170,11 +177,10 @@ impl Rotation {
             }
 
             let w = self.workers.get_mut(&id).unwrap();
-            let limit = self
-                .policy
-                .base
-                .min(previous_base)
-                .min(w.regular(&self.policy));
+            let limit = self.policy.base.min(previous_base).min(
+                w.extension
+                    .map_or_else(|| w.regular(&self.policy), |e| e.limit),
+            );
             let deadline = if w.extension.is_some() {
                 w.deadline.min(end)
             } else {

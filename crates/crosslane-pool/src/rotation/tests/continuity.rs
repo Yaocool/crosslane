@@ -376,6 +376,58 @@ fn an_unsent_extra_lane_cannot_cross_the_grace_boundary() {
 }
 
 #[test]
+fn token_refresh_pauses_a_grace_without_renewing_or_losing_it() {
+    let mut data = roster(1);
+    let cfg = enable(automatic());
+    let mut r = Rotation::default();
+    let t = 180 * MINUTE;
+    refresh(&mut r, 0, &cfg, &data);
+    refresh(&mut r, t, &cfg, &data);
+    let pending = r.reserve(t, &data[0].id, OPUS, false).unwrap();
+    for i in 1..=30 {
+        data[0].refreshing = i % 2 == 1;
+        data[0].eligible = !data[0].refreshing;
+        data[0].handoff_blocked = data[0].refreshing;
+        refresh(&mut r, t + i * MINUTE, &cfg, &data);
+        let v = r.view(&data[0].id, OPUS);
+        assert!(!r.valid(t + i * MINUTE, &pending));
+        assert_eq!(v.deadline_ms, t + 30 * MINUTE);
+        assert_eq!(v.ordinary, if i % 2 == 1 || i == 30 { 0 } else { 2 });
+        assert_eq!(v.stable, 0);
+    }
+    assert_eq!(r.report().resting, 1);
+}
+
+#[test]
+fn rapid_policy_changes_and_restart_cannot_erase_an_intermediate_restriction() {
+    let data = roster(1);
+    let cfg = enable(manual(1, 3));
+    let mut r = Rotation::default();
+    let t = 180 * MINUTE;
+    refresh(&mut r, 0, &cfg, &data);
+    refresh(&mut r, t, &cfg, &data);
+    let mut short = cfg.clone();
+    short.rotation.max_shift_extension_minutes = 5;
+    assert!(r.tighten_extensions(t + 1, Some(&short), 1));
+    assert!(!r.tighten_extensions(t + 2, Some(&cfg), 50));
+    let mut saved: Rotation = serde_json::from_slice(&serde_json::to_vec(&r).unwrap()).unwrap();
+    saved.restart(t + 3);
+    for live in [&mut r, &mut saved] {
+        refresh(live, t + 4, &cfg, &data);
+        assert_eq!(live.report().ordinary, 1);
+        assert_eq!(
+            live.report().earliest_extension_end_ms,
+            Some(t + 5 * MINUTE)
+        );
+        short.rotation.allow_shift_extension = false;
+        assert!(live.tighten_extensions(t + 5, Some(&short), 50));
+        assert!(!live.tighten_extensions(t + 6, Some(&cfg), 50));
+        refresh(live, t + 7, &cfg, &data);
+        assert_eq!(live.report().resting, 1);
+    }
+}
+
+#[test]
 fn simultaneous_busy_survivors_can_stagger_without_lifting_any_limit() {
     let mut data = roster(6);
     let cfg = enable(manual(2, 1));

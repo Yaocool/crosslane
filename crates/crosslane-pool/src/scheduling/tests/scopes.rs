@@ -695,6 +695,61 @@ async fn untagged_only_survives_a_tag_change_between_selection_and_send() {
 }
 
 #[tokio::test]
+async fn group_loss_only_routes_to_an_independently_ready_gpt_identity() {
+    for ready in [true, false] {
+        let mut cfg = failover_config(3);
+        cfg.pool.untagged.as_mut().unwrap().claude.failover[0].allow_empty_start = false;
+        let mut accounts = vec![account("lost")];
+        if ready {
+            accounts.push(account("ready"));
+        }
+        let pool = AccountPool::new(accounts.clone(), cfg.pool.clone());
+        pool.apply_policy(&cfg);
+        let first = scheduling_time_ms() - 301_000;
+        sample(&pool, &accounts[0], &[OPUS, GPT], first - 20);
+        // sample() models a request that starts one millisecond before completion.
+        for elapsed in [0, 5_000, 5_001] {
+            for a in &accounts {
+                sample(&pool, a, &[GPT], first + elapsed);
+            }
+            pool.reconcile_schedule().await;
+            assert_eq!(
+                pool.catalog_view(&accounts[0]).status,
+                CatalogStatus::Pending
+            );
+            let preview = pool
+                .preview_route(OPUS, &all_ids(&accounts), &transfer(OPUS))
+                .await;
+            assert_eq!(
+                preview.transferred,
+                ready && elapsed == 5_001,
+                "{preview:?}"
+            );
+        }
+        if ready {
+            let lease = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+                .await
+                .unwrap();
+            assert_eq!(lease.account_id(), "ready");
+            assert_eq!(lease.model(), GPT);
+            lease.commit().unwrap();
+        } else {
+            sample(&pool, &accounts[0], &[GPT], first + 300_001);
+            pool.reconcile_schedule().await;
+            assert_eq!(
+                pool.catalog_view(&accounts[0]).status,
+                CatalogStatus::NonClaude
+            );
+            let lease = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+                .await
+                .unwrap();
+            assert_eq!(lease.account_id(), "lost");
+            assert_eq!(lease.model(), GPT);
+        }
+    }
+}
+
+#[tokio::test]
 async fn pending_tagged_member_cannot_take_claude_or_gpt_before_independent_confirmation() {
     let cfg = scope_config();
     let accounts = [tagged("both", &["a", "b"])];
@@ -835,4 +890,51 @@ async fn emergency_singleton_shares_capacity_and_cannot_lend_the_other_tags_targ
     next.commit().unwrap();
     assert_eq!(next.account_id(), "shared");
     next.finish(LeaseOutcome::Success);
+}
+
+#[tokio::test]
+async fn a_new_explicit_tagged_member_cannot_take_the_last_untagged_only_grace() {
+    let mut cfg = failover_config(2);
+    cfg.proxy_service[0].account_ids.push("tagged".into());
+    let policy = cfg.pool.untagged.as_mut().unwrap();
+    policy.scope = SchedulingScope::All;
+    policy.rotation.shortage_policy = crosslane_core::config::ShortagePolicy::Adaptive;
+    policy.rotation.allow_shift_extension = true;
+    policy.claude.failover[0].untagged_only = true;
+    let (pool, mut accounts) = seeded(&cfg, 1, 0).await;
+    let key = identity_key(&accounts[0]);
+    lock(&pool.scheduler.live)
+        .persistent
+        .rotation
+        .end_shift_for_test(&key, scheduling_time_ms());
+    pool.reconcile_schedule().await;
+    let req = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+        .await
+        .unwrap();
+    req.commit().unwrap();
+    for (relief, expected) in [(tagged("tagged", &["b"]), 1), (account("untagged"), 0)] {
+        accounts.push(relief.clone());
+        pool.replace_accounts(accounts.clone()).await;
+        sample(
+            &pool,
+            &relief,
+            &[OPUS, SONNET, GPT],
+            scheduling_time_ms() - 1,
+        );
+        pool.reconcile_schedule().await;
+        assert_eq!(
+            lock(&pool.scheduler.live).rotation().report().extended,
+            expected
+        );
+        let next = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+            .await
+            .unwrap();
+        assert_eq!(
+            next.account_id(),
+            if expected == 1 { "a0" } else { "untagged" }
+        );
+        next.commit().unwrap();
+        next.finish(LeaseOutcome::Success);
+    }
+    req.finish(LeaseOutcome::Success);
 }

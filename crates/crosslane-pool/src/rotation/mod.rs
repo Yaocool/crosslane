@@ -55,6 +55,9 @@ pub struct Member {
     /// revalidates the real service, key and account restriction.
     pub services: Vec<usize>,
     pub handoff_blocked: bool,
+    /// A token rotation temporarily fences dispatch, without forfeiting an
+    /// already approved grace period or moving its deadline.
+    pub refreshing: bool,
     pub handoff_trials: Vec<String>,
     /// A trusted directory update can confirm a removed model or identity.
     /// Eligibility alone (e.g. a cooldown) never proves a model loss.
@@ -74,6 +77,7 @@ impl Default for Member {
             credit_blocked: false,
             services: Vec::new(),
             handoff_blocked: false,
+            refreshing: false,
             handoff_trials: Vec::new(),
             lost: true,
         }
@@ -276,6 +280,8 @@ struct Worker {
     services: Vec<usize>,
     #[serde(skip)]
     handoff_blocked: bool,
+    #[serde(skip)]
+    refreshing: bool,
     #[serde(skip)]
     handoff_trials: Vec<String>,
     /// Previous completed shifts, trimmed to the last 24 hours.
@@ -684,10 +690,12 @@ impl Rotation {
             let before = w.ready;
             if w.services != m.services
                 || w.handoff_blocked != m.handoff_blocked
+                || w.refreshing != m.refreshing
                 || w.handoff_trials != m.handoff_trials
             {
                 w.services.clone_from(&m.services);
                 w.handoff_blocked = m.handoff_blocked;
+                w.refreshing = m.refreshing;
                 w.handoff_trials.clone_from(&m.handoff_trials);
                 changed = true;
             }

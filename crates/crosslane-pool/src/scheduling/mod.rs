@@ -177,6 +177,13 @@ impl Live {
         let formerly_enforced = self.persistent.last_enforced.is_some();
         let next = cfg.pool.untagged.as_ref();
         let executing = next.is_some_and(UntaggedConfig::executing);
+        if self.persistent.rotation.tighten_extensions(
+            now,
+            next,
+            cfg.pool.max_concurrent_per_account,
+        ) {
+            self.changed();
+        }
         if let Some(old) = &previous {
             // Do not join confirmations across a period of legacy routing.
             // Clear only the evidence, keeping the identity and its rest.
@@ -587,6 +594,11 @@ impl Scheduler {
                     // publication. Never assign speculative shifts. The first
                     // actual roster is fenced by the normal grant barrier.
                     let policy = next.pool.untagged.as_ref();
+                    checkpoint.rotation.tighten_extensions(
+                        now,
+                        policy,
+                        next.pool.max_concurrent_per_account,
+                    );
                     if let Some(c) = policy.filter(|c| c.executing()) {
                         checkpoint.last_enforced = Some(c.clone());
                     }

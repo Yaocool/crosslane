@@ -327,6 +327,9 @@ impl Live {
                 },
             );
         }
+        let check_handoffs = live
+            .configured()
+            .is_some_and(|c| c.rotation.extension_minutes() > 0);
         for (id, row) in &mut rows {
             row.duplicate = duplicates.contains(&row.key)
                 || live.persistent.identity_conflict.contains(&row.key)
@@ -334,10 +337,24 @@ impl Live {
             // A duplicate has no authoritative profile. Once it is unique,
             // no sample from either side of the conflict may grant access.
             let old = live.inventory.get(id);
-            if let Some(prior) = old.filter(|prior| prior.info.tags != row.info.tags) {
+            // Demand remembers the IDs admitted at request arrival. A new
+            // member could otherwise be pinned out of handoff for the entire
+            // hint window. Forget only the affected service's placement hint.
+            // Existing requests keep their original authorization snapshot.
+            let new_member = check_handoffs
+                && row.info.enabled
+                && live.manages(&row.info.tags)
+                && old.is_none_or(|prior| {
+                    (!prior.info.fallback && prior.key != row.key) || !prior.info.enabled
+                });
+            if new_member || old.is_some_and(|prior| prior.info.tags != row.info.tags) {
                 for service in &live.policy.proxy_service {
-                    if service.includes_provider_account("kiro", id, &prior.info.tags)
-                        != service.includes_provider_account("kiro", id, &row.info.tags)
+                    let included = service.includes_provider_account("kiro", id, &row.info.tags);
+                    if (new_member && included)
+                        || old.is_some_and(|prior| {
+                            service.includes_provider_account("kiro", id, &prior.info.tags)
+                                != included
+                        })
                     {
                         live.persistent.rotation.forget_service(&service.id);
                         live.shadow.forget_service(&service.id);
@@ -664,6 +681,16 @@ impl Live {
         let mut used = HashSet::new();
         let mut members = Vec::with_capacity(rows.len());
         let check_relief = cfg.is_some_and(|c| c.rotation.extension_minutes() > 0);
+        // An explicit account ID may admit tagged accounts to the service,
+        // while some of its routes still require an untagged identity. Keep
+        // those routes covered even after a membership change drops old hints.
+        let untagged_routes = cfg
+            .filter(|_| check_relief)
+            .into_iter()
+            .flat_map(|c| &c.claude.failover)
+            .filter(|rule| rule.enabled && rule.untagged_only)
+            .flat_map(|rule| &rule.service_ids)
+            .collect::<HashSet<_>>();
         for row in &rows {
             if !used.insert(row.key.as_str()) {
                 continue;
@@ -703,19 +730,22 @@ impl Live {
                 eligible: present && claude && (row.ready() || row.reason == "updating"),
                 credit_blocked: row.credit_blocked,
                 services: if check_relief && present && claude {
-                    policy
-                        .proxy_service
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, svc)| {
-                            svc.enabled && svc.includes_provider_account("kiro", &row.id, &row.tags)
-                        })
-                        .map(|(index, _)| index)
-                        .collect()
+                    let mut scopes = Vec::new();
+                    for (index, svc) in policy.proxy_service.iter().enumerate() {
+                        if svc.enabled && svc.includes_provider_account("kiro", &row.id, &row.tags)
+                        {
+                            scopes.push(index);
+                            if row.tags.is_empty() && untagged_routes.contains(&svc.id) {
+                                scopes.push(index + policy.proxy_service.len());
+                            }
+                        }
+                    }
+                    scopes
                 } else {
                     Vec::new()
                 },
                 handoff_blocked: check_relief && !row.ready(),
+                refreshing: check_relief && row.reason == "refreshing" && !row.credit_blocked,
                 handoff_trials: if check_relief && present && claude {
                     row.catalog.trials.clone()
                 } else {
