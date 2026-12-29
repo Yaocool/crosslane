@@ -106,7 +106,7 @@ pub enum SubscriptionCommand {
         #[command(flatten)]
         scope: ScopeArgs,
     },
-    /// 按套餐汇总身份库账号数和本月预估费用，不返回用户明细。
+    /// 按套餐汇总参与计费的账号数和本月预估费用，不返回用户明细。
     #[command(
         after_help = "示例：\n  crosslane admin kiro subscription summary\n  crosslane --json admin kiro subscription summary --region us-east-1"
     )]
@@ -211,14 +211,6 @@ fn print_user_summary(summary: &Value) -> Result<()> {
             ]
         })
         .collect::<Vec<_>>();
-    if let Some(count) = summary["unclassified_accounts"].as_u64().filter(|n| *n > 0) {
-        rows.push(vec![
-            "未归类".into(),
-            count.to_string(),
-            count.to_string(),
-            "-".into(),
-        ]);
-    }
     rows.push(vec![
         "合计".into(),
         summary["total_accounts"].to_string(),
@@ -228,7 +220,7 @@ fn print_user_summary(summary: &Value) -> Result<()> {
     println!(
         "{}",
         render_table(
-            &["套餐", "账号数", "未估算账号数", "本月预估费用(USD)"],
+            &["套餐", "计费账号数", "未估算账号数", "本月预估费用(USD)"],
             &rows
         )
     );
@@ -597,6 +589,16 @@ pub(super) async fn run(
             return Err(anyhow!(message));
         }
     };
+    // Older daemons count directory users and can include pending seats in plan counts.
+    if matches!(command, SubscriptionCommand::Summary { .. })
+        && result["summary"].get("unclassified_accounts").is_some()
+    {
+        let message = "当前 crosslaned 返回目录账号总数，请升级 crosslaned 后重新查询计费账号数。";
+        if json_output {
+            print_json(&json!({"error":{"code":"unsupported_daemon","message":message}}))?;
+        }
+        bail!("unsupported_daemon: {message}");
+    }
     if json_output {
         print_json(&result)
     } else {

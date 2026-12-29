@@ -444,10 +444,10 @@ async fn discovery_and_user_queries_preserve_native_results_and_group_boundaries
 }
 
 #[tokio::test]
-async fn user_summary_shows_plan_counts_partial_costs_and_unclassified_users() {
+async fn user_summary_shows_only_billable_accounts_and_partial_costs() {
     let result = json!({
         "summary":{
-            "total_accounts":3,"unclassified_accounts":1,"unestimated_accounts":2,
+            "total_accounts":2,"unestimated_accounts":1,
             "total_estimated_monthly_cost_usd":12.3,
             "by_plan":[
                 {"plan":"pro","account_count":1,"unestimated_accounts":0,"estimated_monthly_cost_usd":12.3},
@@ -475,12 +475,15 @@ async fn user_summary_shows_plan_counts_partial_costs_and_unclassified_users() {
     );
     let text = successful(&output);
     assert!(!text.contains("UserId") && !text.contains("GROUP"));
+    assert!(
+        text.contains("计费账号数") && !text.contains("未归类"),
+        "{text}"
+    );
     for expected in [
         "pro 1 0 12.30",
         "pro-plus 1 1 -",
         "power 0 0 0.00",
-        "未归类 1 1 -",
-        "合计 3 2 12.30",
+        "合计 2 1 12.30",
     ] {
         assert!(
             text.lines()
@@ -494,6 +497,32 @@ async fn user_summary_shows_plan_counts_partial_costs_and_unclassified_users() {
         serde_json::from_str::<Value>(&successful(&output)).unwrap(),
         result
     );
+}
+
+#[tokio::test]
+async fn user_summary_rejects_legacy_directory_totals_in_both_formats() {
+    for unclassified in [0, 1] {
+        let legacy = json!({"summary":{
+            "total_accounts":1 + unclassified, "unclassified_accounts":unclassified,
+            "unestimated_accounts":unclassified, "total_estimated_monthly_cost_usd":20.0,
+            "by_plan":[{"plan":"pro","account_count":1,"unestimated_accounts":0,"estimated_monthly_cost_usd":20.0}]
+        }});
+        let args = ["admin", "kiro", "subscription", "summary"];
+        let (_, output) = cli(&args, Ok(legacy.clone())).await;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("升级 crosslaned"));
+
+        let (_, output) = cli(&[&args[..], &["--json"]].concat(), Ok(legacy)).await;
+        assert!(!output.status.success());
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["error"]["code"], "unsupported_daemon");
+        assert!(response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("升级 crosslaned"));
+        assert!(response.get("summary").is_none());
+    }
 }
 
 #[tokio::test]
