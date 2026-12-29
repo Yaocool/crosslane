@@ -1058,6 +1058,24 @@ async fn an_explicitly_different_profile_cannot_contribute_activation_or_cost() 
 }
 
 #[tokio::test]
+async fn activation_during_the_subscription_query_is_not_in_the_future() {
+    let (server, client) = fixture(vec![direct("KIRO_ENTERPRISE_PRO_PLUS")]).await;
+    Mock::given(header("x-amz-target", TARGET))
+        .respond_with(|_: &wiremock::Request| {
+            let mut row = active();
+            row["activationDate"] = json!(time::OffsetDateTime::now_utc().unix_timestamp() + 1);
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"subscriptions":[row]}))
+                .set_delay(std::time::Duration::from_millis(1100))
+        })
+        .mount(&server)
+        .await;
+    let list = client.users(&ScopeSelector::default()).await.unwrap();
+    assert!(list.users[0].activated_at.is_some());
+    assert!(list.users[0].estimated_monthly_cost_usd.is_some());
+}
+
+#[tokio::test]
 async fn future_activation_does_not_turn_into_a_known_zero_cost() {
     let (server, client) = fixture(vec![direct("KIRO_ENTERPRISE_PRO_PLUS")]).await;
     let mut row = active();

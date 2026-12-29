@@ -56,6 +56,13 @@ fn unique<T: PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
 }
 
 impl ActivationLookup {
+    fn new(now: OffsetDateTime) -> Self {
+        Self {
+            month: BillingMonth::for_utc_date(now.date()),
+            by_user: HashMap::new(),
+        }
+    }
+
     pub(super) fn estimate(&self, user: &EnterpriseUser) -> Option<AccountEstimate> {
         let empty = UserSubscriptions::default();
         let subscriptions = self.by_user.get(&user.user_id).unwrap_or(&empty);
@@ -121,11 +128,6 @@ impl EnterpriseClient {
         users: &[EnterpriseUser],
         groups: GroupClaims<'_>,
     ) -> Result<ActivationLookup, EnterpriseError> {
-        let now = OffsetDateTime::now_utc();
-        let mut lookup = ActivationLookup {
-            month: BillingMonth::for_utc_date(now.date()),
-            by_user: HashMap::new(),
-        };
         let (groups, membership_verified) = match groups {
             GroupClaims::Application(groups) => (groups, false),
             GroupClaims::Inherited(groups) => (groups, true),
@@ -137,7 +139,7 @@ impl EnterpriseClient {
             .filter_map(|claim| Some((claim.principal_id.as_str(), billable_plan(claim)?)))
             .collect();
         if users.is_empty() || (group_plans.is_empty() && direct_plans.is_empty()) {
-            return Ok(lookup);
+            return Ok(ActivationLookup::new(OffsetDateTime::now_utc()));
         }
         let subscriptions = self
             .pages(
@@ -155,6 +157,10 @@ impl EnterpriseClient {
             .await?;
 
         let upgrades = self.upgrades().await;
+        // A user may activate while AWS pages are in flight. Check all dates
+        // and the billing month against the same instant after the reads.
+        let now = OffsetDateTime::now_utc();
+        let mut lookup = ActivationLookup::new(now);
         let user_ids: HashSet<_> = users.iter().map(|user| user.user_id.as_str()).collect();
         for row in &subscriptions {
             let Some((id, plan)) = scoped_subscription(row, scope) else {
