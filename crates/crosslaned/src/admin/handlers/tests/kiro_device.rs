@@ -225,6 +225,27 @@ async fn device_login_never_saves_another_user_or_an_unverified_identity() {
 }
 
 #[tokio::test]
+async fn sso_login_rejects_reused_tokens_even_without_a_stored_user_id() {
+    let first = sample_account("acc_00000001", "one@example.com", true);
+    let (_dir, state) = state_with(vec![first]).await;
+    for reuse_access in [true, false] {
+        let mut next = sample_account("acc_00000002", "two@example.com", true);
+        next.upstream_user_id = Some("id-two".into());
+        if reuse_access {
+            next.credentials.refresh_token = Some("different-refresh".into());
+        } else {
+            next.credentials.access_token = "different-access".into();
+        }
+        let error = accounts::save_sso_account(&state, next, Default::default())
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("登录令牌"));
+        assert!(!error.message.contains("secret"));
+    }
+    assert_eq!(state.with_accounts(|store| store.len()), 1);
+}
+
+#[tokio::test]
 async fn device_login_checks_input_and_cancels_before_first_poll() {
     let (_dir, state, server) = fixture().await;
     for (key, value) in [

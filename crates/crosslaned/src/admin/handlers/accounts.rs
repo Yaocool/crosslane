@@ -558,6 +558,19 @@ pub(super) async fn save_sso_account(
     account.subscription = limits.normalized_subscription();
     let summary = summarize(&account, &state.runtime_config_snapshot().pool);
     commit_account_change(state, move |store| {
+        // Check under the same lock as the user ID and email uniqueness checks.
+        // A new SSO login must never attach another account's grant, including
+        // legacy accounts whose upstream user ID has not been recorded yet.
+        let credentials = &account.credentials;
+        if store.all().iter().any(|existing| {
+            existing.credentials.access_token == credentials.access_token
+                || (credentials.refresh_token.is_some()
+                    && existing.credentials.refresh_token == credentials.refresh_token)
+        }) {
+            return Err(RpcError::bad_params(
+                "Kiro 登录令牌已被其他账号使用，未保存账号",
+            ));
+        }
         store
             .insert(account)
             .map_err(|error| RpcError::bad_params(error.to_string()))
