@@ -170,6 +170,8 @@ mode = "observe"
 # 已核准的规则可在 triggers 中追加 "capacity_shortage" 并切换至 "overflow"。
 # 零普通名额时仍需 allow_zero_on_duty = true，转入量受规则和共享预算限制。
 triggers = ["member_loss", "sustained_load"]
+# Claude Code 客户端工具和多轮历史需要 scheduling_schema >= 6。
+# 核准目标工具能力后，在上方追加 "capacity_shortage"，将下行改为 ["stateless_text", "claude_code"]。
 request_classes = ["stateless_text"]
 max_share = 0.50
 max_inflight = 25

@@ -28,6 +28,11 @@ Kiro 工具调用在返回客户端前会校验是否匹配本次请求的工具
 Copilot Messages 请求会移除上游不支持的 Anthropic `safeguards` 扩展，token counting
 请求也使用相同适配，避免新版 Claude Code 请求被拒绝。
 
+Kiro 调度支持 `scheduling_schema >= 6` 时，可按服务、Key 和型号
+[开启 Claude Code 容量分流](kiro-scheduling.md#52-claude-code-客户端工具和多轮历史)。
+Claude 满载时，获批的目标会收到历史对话、客户端工具定义和已完成的工具结果。
+工具仍由 Claude Code 执行。只允许 Claude 处理的请求可带 `X-Crosslane-Require-Original-Model: true`。
+
 ## Kiro 模型映射下的思考摘要
 
 `/v1/messages` 的 JSON 响应和 SSE `message_start` 保留客户端请求的模型 ID。

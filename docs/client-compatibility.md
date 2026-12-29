@@ -36,6 +36,13 @@ server-tool handling.
 Copilot Messages requests omit the unsupported Anthropic `safeguards` extension,
 including on token-counting requests, so newer Claude Code requests are accepted.
 
+With Kiro scheduling schema 6 or later, an operator can [enable Claude Code
+overflow](kiro-scheduling.md#52-claude-code-客户端工具和多轮历史) for a specific
+service, key and model. When Claude capacity runs out, the approved target
+receives the conversation history, client tool definitions and completed tool
+results. Claude Code still executes the tools. Use
+`X-Crosslane-Require-Original-Model: true` to keep a request on Claude.
+
 ## Thinking with Kiro model mapping
 
 On `/v1/messages`, the JSON response and SSE `message_start` keep the requested
