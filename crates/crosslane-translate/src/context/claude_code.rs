@@ -17,6 +17,19 @@ pub(crate) fn is_compaction_instruction(text: &str) -> bool {
                 && text.contains(&format!("\n\n{SUMMARY_PREFIX}"))))
 }
 
+/// Recognize a terminal user turn without rewriting the request. Routing
+/// needs this check even when a relay has stripped the client User-Agent.
+pub fn is_claude_code_compaction_turn(content: &Value, tool_choice: Option<&str>) -> bool {
+    if matches!(tool_choice, Some("any" | "tool")) {
+        return false;
+    }
+    let text = content.as_str().or_else(|| {
+        let last = content.as_array()?.last()?;
+        (last["type"] == "text").then_some(last["text"].as_str()?)
+    });
+    text.is_some_and(is_compaction_instruction)
+}
+
 /// The caller must first validate the request and identify a Claude Code
 /// User-Agent. Only its known terminal summary instruction enables this mode;
 /// ordinary generation keeps its system prompt and tool contracts intact.
@@ -24,13 +37,6 @@ pub(crate) fn is_compaction_instruction(text: &str) -> bool {
 /// constraints and examples, but are history that a bounded summarization can
 /// partition. Deferred, undiscovered tools remain outside the model context.
 pub fn prepare_claude_code_compaction(request: &mut ClaudeRequest) -> bool {
-    if request
-        .tool_choice
-        .as_ref()
-        .is_some_and(|choice| matches!(choice.r#type.as_str(), "any" | "tool"))
-    {
-        return false;
-    }
     let Some(message) = request
         .messages
         .iter()
@@ -38,12 +44,8 @@ pub fn prepare_claude_code_compaction(request: &mut ClaudeRequest) -> bool {
     else {
         return false;
     };
-    let text = message.content.as_str().or_else(|| {
-        message.content.as_array()?.last().and_then(|block| {
-            (block.get("type")?.as_str()? == "text").then_some(block.get("text")?.as_str()?)
-        })
-    });
-    if message.role != "user" || !text.is_some_and(is_compaction_instruction) {
+    let choice = request.tool_choice.as_ref().map(|c| c.r#type.as_str());
+    if message.role != "user" || !is_claude_code_compaction_turn(&message.content, choice) {
         return false;
     }
     // The count endpoint may prepare clones of the same effective request.

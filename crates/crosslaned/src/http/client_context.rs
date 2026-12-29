@@ -88,6 +88,12 @@ fn claude_identity(metadata: Option<&Value>) -> Option<(Option<String>, Option<S
     ))
 }
 
+/// A bare User-Agent prefix is enough for telemetry, but routing a relayed
+/// turn requires Claude Code metadata when the product token is missing.
+pub(super) fn has_claude_metadata(context: &ClientContext, metadata: Option<&Value>) -> bool {
+    context.client_kind == ClientKind::ClaudeCode && claude_identity(metadata).is_some()
+}
+
 pub(super) fn extract(headers: &HeaderMap, body: &[u8]) -> ClientContext {
     let envelope: Envelope<'_> = serde_json::from_slice(body).unwrap_or_default();
     let metadata = bounded_metadata(envelope.metadata);

@@ -27,6 +27,7 @@ use super::{
 };
 use crate::state::AdmissionGuard;
 
+mod claude_code;
 #[cfg(test)]
 mod tests;
 
@@ -62,7 +63,6 @@ pub(super) fn classify(
         || provider.lock_kiro_mapping
         || provider.continuation_account.is_some()
         || requires_original(headers)
-        || context.conversation_ref().is_some()
     {
         return Default::default();
     }
@@ -71,6 +71,26 @@ pub(super) fn classify(
         return Default::default();
     };
     let class = match parsed {
+        Some(value)
+            if protocol == ProviderProtocol::ClaudeMessages
+                && policy
+                    .claude
+                    .failover
+                    .iter()
+                    .any(|rule| rule.enabled && rule.partial.includes_claude_code())
+                && (headers
+                    .get("user-agent")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(super::is_claude_user_agent)
+                    || crate::http::client_context::has_claude_metadata(
+                        context,
+                        value.get("metadata"),
+                    ))
+                && claude_code::self_contained(value) =>
+        {
+            sized_class("claude_code", provider.body.len())
+        }
+        _ if context.conversation_ref().is_some() => return Default::default(),
         Some(value) => request_class_value(value, provider.body.len(), protocol, headers),
         None => request_class(&provider.body, protocol, headers),
     };
@@ -78,6 +98,7 @@ pub(super) fn classify(
         && key.is_some_and(|key| {
             policy.claude.failover.iter().any(|rule| {
                 rule.enabled
+                    && rule.partial.allows_request_class(&class)
                     && rule.service_ids.contains(&service.service.id)
                     && rule.api_key_ids.contains(&key.id)
                     && resolve_model_alias(&provider.upstream_model, &rule.source_models).is_some()
@@ -368,7 +389,7 @@ impl Scope<'_> {
         if can_transfer
             && !strict
             && !request.exact_model
-            && context.conversation_ref().is_none()
+            && (context.conversation_ref().is_none() || class.starts_with("claude_code:"))
             && provider.continuation_account.is_none()
         {
             request.class = class;
@@ -451,7 +472,9 @@ impl Scope<'_> {
             self.check(&canonical)?;
             request.exact_model = true;
             request.failover = Some(rule.name.clone());
-            if !request.class.is_empty() && request.root.can_transfer() {
+            if !rule.partial.allows_request_class(&request.class) {
+                request.class.clear();
+            } else if request.root.can_transfer() {
                 request.target = self.transfer_target(rule, &canonical);
             }
             ModelRoute {
@@ -799,9 +822,8 @@ pub(super) fn original_target<'a>(
         .ok_or_else(|| original_unavailable(format))
 }
 
-/// Check the original wire envelope, before any normalizer drops fields.
-/// Only independent, text-only calls are eligible. A client may further
-/// restrict routing; no incoming header can grant additional permission.
+/// The default class is limited to independent, text-only calls. Check the
+/// original wire envelope before any normalizer drops fields.
 fn request_class(body: &[u8], protocol: ProviderProtocol, headers: &HeaderMap) -> String {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         return String::new();
@@ -864,6 +886,10 @@ fn request_class_value(
         }
         _ => return String::new(),
     };
+    sized_class(kind, len)
+}
+
+fn sized_class(kind: &str, len: usize) -> String {
     let bucket = match len {
         0..=8192 => "short",
         8193..=65536 => "medium",

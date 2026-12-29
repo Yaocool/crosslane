@@ -1336,7 +1336,7 @@ async fn handle_pool(state: &Arc<AppState>, params: serde_json::Value) -> Handle
     let ready = scores.iter().filter(|s| s.ready).count();
     let simulated = schedule.as_ref().is_some_and(|s| s["mode"] == "observe");
     to_value(serde_json::json!({
-        "scheduling_schema":5,
+        "scheduling_schema":6,
         "schedule":schedule,
         "preview": preview,
         "simulated":simulated,
