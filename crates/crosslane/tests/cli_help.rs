@@ -728,6 +728,8 @@ fn config_migrate_help_and_guide_explain_scope_preview_and_default_rotation_offl
         "--dry-run",
         "不显示配置值",
         "仅追加注释",
+        "容量分流",
+        "不会自动启用调度或分流",
         "crosslane config migrate --dry-run",
     ] {
         assert!(help.contains(hint), "{help}");
@@ -740,6 +742,8 @@ fn config_migrate_help_and_guide_explain_scope_preview_and_default_rotation_offl
         "crosslane config migrate --dry-run",
         "crosslane --json config migrate --dry-run",
         "scheduling_reference_added",
+        "capacity_reference_added",
+        "容量分流模板",
         "needs_restart",
         "60 分钟",
         "30 分钟",

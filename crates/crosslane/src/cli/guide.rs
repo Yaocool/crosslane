@@ -253,7 +253,7 @@ Copilot API 地址优先使用账号 token 返回的 endpoint；仅当缺失且�
         }
         "pool" => {
             "`crosslane pool --provider kiro --model <模型> --explain` 展示 Kiro 账号可调度性、排队和评分，省略 --provider 聚合全部来源。\n\
-             升级后可用 `crosslane config migrate --dry-run` 检查缺少的字段。缺少调度配置时，迁移只为调度部分添加注释示例。轮换默认值和迁移步骤见 `crosslane guide config`。\n\
+             升级后可用 `crosslane config migrate --dry-run` 检查缺少的字段和注释模板。迁移不会自动启用账号调度或容量分流。轮换默认值和迁移步骤见 `crosslane guide config`。\n\
              使用 `crosslane pool scheduling observe --tag prod` 观察指定标签，`pool scheduling status` 核对容量，`pool scheduling enable` 开始执行。hold 冻结自动调整，disable 退回观察并保留已有轮休。使用 `pool list --group pending` 查看待确认账号。[pool.scheduling] 兼容 [pool.untagged]，二者只配置一组。默认仅调度无标签账号，scope = \"all\" 也覆盖标签账号，服务授权保持不变。\n\
              `--provider copilot` 展示 Copilot 账号认证状态及已发现模型，可用 --model 检查某个模型。--explain 不提供 Kiro 式评分。两者均可 --watch。Kiro 评分原理见 `crosslane guide balance`。"
         }
@@ -283,13 +283,17 @@ Copilot API 地址优先使用账号 token 返回的 endpoint；仅当缺失且�
 
 升级后补齐配置
   1. 先升级并启动 crosslaned，用 `crosslane config path` 核对服务使用的文件。
-  2. 用 `crosslane config migrate --dry-run` 预览各模块缺少的默认字段。预览不写文件、不备份、不重载。
+  2. 用 `crosslane config migrate --dry-run` 预览待补齐的默认字段和注释模板。预览不写文件、不备份、不重载。
   3. 用 `crosslane config migrate` 执行。服务保留已有设置，核对磁盘和运行配置，有变化时备份原文件、写入并更新配置快照。未生效的磁盘编辑需要先单独处理。迁移不会重启服务。
   4. 再运行 `crosslane --json config migrate --dry-run`，确认 changed 为 false。
 
 JSON 中 changed 为 true 时，预览表示有待写入的变更，执行表示已写入变更。added 仅列出新增字段的完整路径，不显示配置值。backup_file 给出备份路径，needs_restart 列出待重启字段。
 
-迁移也会补齐调度以外的模块。未配置账号调度时，调度部分只追加注释示例，scheduling_reference_added 单独记录这项变更，不会自动启用调度。新版轮换默认每班 60 分钟，轮休 30 分钟，每 10 分钟错峰交班，容量不足时采用 adaptive 策略。已有自定义值会保留。
+账号调度示例和容量分流模板都以注释形式追加，不计入 added，也不会自动启用调度或分流。scheduling_reference_added 表示是否追加账号调度示例。追加容量分流模板时，capacity_reference_added 为 true，否则省略该字段。
+
+Kiro Claude 容量分流模板包含目标预算、分流规则和模型映射，默认关闭。用 `crosslane config path` 定位文件并查看注释。使用前请核对已有预算和映射，避免重复定义。
+
+新版轮换默认每班 60 分钟，轮休 30 分钟，每 10 分钟错峰交班，容量不足时采用 adaptive 策略。已有自定义值会保留。
 
 `crosslane config list` 显示每个模块的适用来源，`show <模块> --effective` 查看合并默认值后的配置。`config edit admin` 与 `config edit status-http` 同时展示管理鉴权及独立监听（默认 127.0.0.1:7651），可原子修改依赖设置；未改设置退出时不写文件、不重载服务，仍提示待重启字段；首次启用详见 `crosslane guide admin`。新建 Copilot 实例会在配置文件中写入默认 Client ID；用 `crosslane config path` 定位文件，或在组织要求自有 OAuth App 时用 `crosslane provider edit copilot --setting 'client_id="Iv1.your-app"'` 覆盖。Kiro SSO 用 `config edit sso`，不是 Copilot 的 Azure SSO URL。`config reset <模块>` 只重置所选模块，status-http 另会关闭 REST 并保留令牌，admin 重置会清除令牌；不指定模块会重置 Kiro 与全局运行参数、清除管理令牌和模型映射、关闭 REST/状态监听，同时保留提供源、API key、服务、模型禁用规则和告警。socket 默认值取自 daemon；旧 daemon 未提供默认值时保留当前 socket。server.host/port 仅是新建服务默认值，已有服务用 service edit 修改；status_http 支持热重载；admin.socket 和 TLS 模式切换需重启 daemon。"#
         }

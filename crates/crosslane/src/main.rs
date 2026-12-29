@@ -164,7 +164,7 @@ enum Command {
     },
     /// 查看、迁移、编辑、重载与重置配置。模块可按适用来源查看。
     #[command(
-        after_help = "`config list` 标明模块的适用来源。Kiro 专项配置与 Copilot 的 [[provider]] 设置不要混用，全局配置仍共用。config show 默认脱敏，只有显式使用 --show-secrets 才显示完整配置。升级后可用 config migrate --dry-run 预览缺少的字段。\n\n示例：\n  crosslane config list\n  crosslane config show pool --effective\n  crosslane config migrate --dry-run\n  crosslane config validate\n\n操作说明：crosslane guide config"
+        after_help = "`config list` 标明模块的适用来源。Kiro 专项配置与 Copilot 的 [[provider]] 设置不要混用，全局配置仍共用。config show 默认脱敏，只有显式使用 --show-secrets 才显示完整配置。升级后可用 config migrate --dry-run 预览待补齐的字段和注释模板。\n\n示例：\n  crosslane config list\n  crosslane config show pool --effective\n  crosslane config migrate --dry-run\n  crosslane config validate\n\n操作说明：crosslane guide config"
     )]
     Config {
         #[command(subcommand)]
@@ -1038,7 +1038,7 @@ enum ConfigCommand {
     Path,
     /// 升级后补齐各模块缺少的默认字段，保留已有设置。
     #[command(
-        after_help = "由运行中的 crosslaned 迁移其 config.toml。先用 --dry-run 查看新增字段路径，不显示配置值。缺少账号调度配置时仅追加注释示例，不启用调度。执行时有改动才备份并写入文件，同步更新配置快照。不会自动重启服务。\n\n示例：\n  crosslane config migrate --dry-run\n  crosslane --json config migrate --dry-run\n  crosslane config migrate"
+        after_help = "由运行中的 crosslaned 迁移其 config.toml。先用 --dry-run 查看新增字段路径和待追加的模板，不显示配置值。缺少账号调度或容量分流配置时，对应部分仅追加注释模板，不会自动启用调度或分流。执行时有改动才备份并写入文件，同步更新配置快照。不会自动重启服务。\n\n示例：\n  crosslane config migrate --dry-run\n  crosslane --json config migrate --dry-run\n  crosslane config migrate"
     )]
     Migrate {
         /// 仅预览变更，不写入、备份或重载配置。

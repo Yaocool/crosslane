@@ -81,6 +81,7 @@ async fn migrate_json_exposes_only_the_typed_summary_and_sends_an_explicit_mode(
         let mut expected = summary(dry_run, true);
         if dry_run {
             args.push("--dry-run");
+            expected["capacity_reference_added"] = json!(true);
         } else {
             expected["backup_file"] = json!("/daemon/config.toml.bak");
         }
@@ -105,6 +106,7 @@ async fn migrate_json_exposes_only_the_typed_summary_and_sends_an_explicit_mode(
 async fn migrate_distinguishes_comment_only_preview_applied_fields_and_no_change() {
     let mut preview = summary(true, true);
     preview["scheduling_reference_added"] = json!(true);
+    preview["capacity_reference_added"] = json!(true);
     let output = invoke(
         &["config", "migrate", "--dry-run"],
         true,
@@ -113,13 +115,20 @@ async fn migrate_distinguishes_comment_only_preview_applied_fields_and_no_change
     .await;
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
-    for hint in ["迁移预览", "未写入", "仅为注释", "不启用调度"] {
+    for hint in [
+        "迁移预览",
+        "未写入",
+        "将追加账号调度示例，仅为注释，不启用调度",
+        "将追加容量分流模板，仅为注释，不启用分流",
+    ] {
         assert!(text.contains(hint), "{text}");
     }
+    assert!(!text.contains("个字段"));
     assert!(!text.contains("已迁移"));
     assert!(!text.contains("备份"));
 
     let mut applied = summary(false, true);
+    applied["capacity_reference_added"] = json!(true);
     applied["added"] = json!([
         "sso.login_timeout_secs",
         "pool.scheduling.rotation.shortage_policy"
@@ -132,6 +141,8 @@ async fn migrate_distinguishes_comment_only_preview_applied_fields_and_no_change
     let text = String::from_utf8(output.stdout).unwrap();
     for hint in [
         "配置已迁移",
+        "已追加容量分流模板，仅为注释，不启用分流",
+        "已补齐 2 个字段",
         "sso.login_timeout_secs",
         "pool.scheduling.rotation.shortage_policy",
         "/daemon/config.toml.bak",
@@ -139,6 +150,7 @@ async fn migrate_distinguishes_comment_only_preview_applied_fields_and_no_change
     ] {
         assert!(text.contains(hint), "{text}");
     }
+    assert!(!text.contains("账号调度示例"));
 
     let output = invoke(
         &["config", "migrate"],
@@ -149,6 +161,7 @@ async fn migrate_distinguishes_comment_only_preview_applied_fields_and_no_change
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("无需迁移"));
+    assert!(!text.contains("容量分流"));
     assert!(!text.contains("备份"));
     assert!(!text.contains("重载"));
 }
