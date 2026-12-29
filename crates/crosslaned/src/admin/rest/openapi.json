@@ -2608,7 +2608,7 @@
         ],
         "summary": "Summarize Kiro account counts and estimated monthly costs by plan",
         "operationId": "kiro_enterprise_user_summary",
-        "description": "Returns only data.summary for the selected AWS identity store, including totals and per-plan estimates. Uses the same scope selectors and cost rules as /kiro/enterprise/users, including full-month pricing for verified upgrades recorded by this daemon. When the optional activation lookup fails, account counts remain available. Check unestimated_accounts for incomplete costs. The details endpoint provides activation_lookup_error.",
+        "description": "Returns only data.summary for the selected AWS identity store, including totals and per-plan estimates. Uses the same scope selectors and cost rules as /kiro/enterprise/users, including full-month pricing for verified upgrades recorded by this daemon. If any ListUserSubscriptions page fails, the request fails without partial totals. Access denied returns 403 and invalid pagination returns 502. Check unestimated_accounts for incomplete costs.",
         "responses": {
           "200": {
             "description": "Account counts and estimated monthly costs without user or scope details",

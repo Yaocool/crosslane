@@ -5,7 +5,8 @@ use time::OffsetDateTime;
 
 use super::{
     cost::{usd, AccountEstimate, BillingMonth},
-    identity, EnterpriseClient, EnterpriseScope, EnterpriseUser, Plan, Service, SubscriptionClaim,
+    identity, EnterpriseClient, EnterpriseError, EnterpriseScope, EnterpriseUser, Plan, Service,
+    SubscriptionClaim,
 };
 
 pub(super) enum GroupClaims<'a> {
@@ -24,7 +25,6 @@ pub(super) fn active_plan(claim: &SubscriptionClaim) -> Option<Plan> {
 pub(super) struct ActivationLookup {
     month: BillingMonth,
     by_user: HashMap<String, Vec<ActiveSubscription>>,
-    pub error: Option<&'static str>,
 }
 
 struct ActiveSubscription {
@@ -39,13 +39,6 @@ fn unique<T: PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
 }
 
 impl ActivationLookup {
-    pub(super) fn apply(&self, user: &mut EnterpriseUser) {
-        if let Some(estimate) = self.estimate(user) {
-            user.activated_at = estimate.activated_at;
-            user.estimated_monthly_cost_usd = estimate.cents.map(usd);
-        }
-    }
-
     pub(super) fn estimate(&self, user: &EnterpriseUser) -> Option<AccountEstimate> {
         let rows = self
             .by_user
@@ -82,19 +75,37 @@ impl ActivationLookup {
 }
 
 impl EnterpriseClient {
-    /// Activation belongs to the user's effective subscription, including group grants.
-    /// Keep this optional read out of the assignment and cancellation paths.
+    /// Detail queries can still return the directory and claims if the lookup fails.
+    pub(super) async fn apply_activations(
+        &self,
+        scope: &EnterpriseScope,
+        users: &mut [EnterpriseUser],
+        groups: GroupClaims<'_>,
+    ) -> Option<&'static str> {
+        let lookup = match self.load_activations(scope, users, groups).await {
+            Ok(lookup) => lookup,
+            Err(error) => return Some(error.code),
+        };
+        for user in users {
+            if let Some(estimate) = lookup.estimate(user) {
+                user.activated_at = estimate.activated_at;
+                user.estimated_monthly_cost_usd = estimate.cents.map(usd);
+            }
+        }
+        None
+    }
+
+    /// Summary counts depend on complete subscription statuses, including group grants.
     pub(super) async fn load_activations(
         &self,
         scope: &EnterpriseScope,
         users: &[EnterpriseUser],
         groups: GroupClaims<'_>,
-    ) -> ActivationLookup {
+    ) -> Result<ActivationLookup, EnterpriseError> {
         let now = OffsetDateTime::now_utc();
         let mut lookup = ActivationLookup {
             month: BillingMonth::for_utc_date(now.date()),
             by_user: HashMap::new(),
-            error: None,
         };
         let (groups, membership_verified) = match groups {
             GroupClaims::Application(groups) => (groups, false),
@@ -107,9 +118,9 @@ impl EnterpriseClient {
             .filter_map(|claim| Some((claim.principal_id.as_str(), active_plan(claim)?)))
             .collect();
         if users.is_empty() || (group_plans.is_empty() && direct_plans.is_empty()) {
-            return lookup;
+            return Ok(lookup);
         }
-        let subscriptions = match self
+        let subscriptions = self
             .pages(
                 Service::Subscriptions,
                 &scope.identity_center_region,
@@ -122,14 +133,7 @@ impl EnterpriseClient {
                 "subscriptions",
                 "nextToken",
             )
-            .await
-        {
-            Ok(rows) => rows,
-            Err(error) => {
-                lookup.error = Some(error.code);
-                return lookup;
-            }
-        };
+            .await?;
 
         let upgrades = self.upgrades().await;
         for row in &subscriptions {
@@ -160,7 +164,7 @@ impl EnterpriseClient {
                     upgraded,
                 });
         }
-        lookup
+        Ok(lookup)
     }
 }
 

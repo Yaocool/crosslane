@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use activation::{ActivationLookup, GroupClaims};
+use activation::GroupClaims;
 use transport::{AwsTransport, Service};
 
 const MAX_PAGES: usize = 100;
@@ -296,10 +296,14 @@ impl EnterpriseClient {
     }
 
     pub async fn users(&self, selector: &ScopeSelector) -> Result<UserList, EnterpriseError> {
-        let (mut list, activations) = self.user_directory(selector).await?;
-        for user in &mut list.users {
-            activations.apply(user);
-        }
+        let mut list = self.user_directory(selector).await?;
+        list.activation_lookup_error = self
+            .apply_activations(
+                &list.scope,
+                &mut list.users,
+                GroupClaims::Application(&list.group_subscriptions),
+            )
+            .await;
         Ok(list)
     }
 
@@ -307,17 +311,21 @@ impl EnterpriseClient {
         &self,
         selector: &ScopeSelector,
     ) -> Result<UserSummaryResult, EnterpriseError> {
-        let (list, activations) = self.user_directory(selector).await?;
+        let list = self.user_directory(selector).await?;
+        let activations = self
+            .load_activations(
+                &list.scope,
+                &list.users,
+                GroupClaims::Application(&list.group_subscriptions),
+            )
+            .await?;
         let accounts = list.users.iter().map(|user| activations.estimate(user));
         Ok(UserSummaryResult {
             summary: UserSummary::from_accounts(accounts),
         })
     }
 
-    async fn user_directory(
-        &self,
-        selector: &ScopeSelector,
-    ) -> Result<(UserList, ActivationLookup), EnterpriseError> {
+    async fn user_directory(&self, selector: &ScopeSelector) -> Result<UserList, EnterpriseError> {
         let scope = self.scope(selector).await?;
         let claims = self.claims(&scope).await?;
         let raw = self
@@ -354,20 +362,12 @@ impl EnterpriseClient {
             .into_iter()
             .filter(|claim| claim.principal_type == "GROUP")
             .collect::<Vec<_>>();
-        let activations = self
-            .load_activations(
-                &scope,
-                &users,
-                GroupClaims::Application(&group_subscriptions),
-            )
-            .await;
-        let list = UserList {
+        Ok(UserList {
             scope,
             users,
-            activation_lookup_error: activations.error,
+            activation_lookup_error: None,
             group_subscriptions,
-        };
-        Ok((list, activations))
+        })
     }
 
     pub async fn user_subscription(
@@ -406,18 +406,17 @@ impl EnterpriseClient {
             .into_iter()
             .filter(|claim| claim.principal_type == "GROUP" && groups.contains(&claim.principal_id))
             .collect::<Vec<_>>();
-        let activations = self
-            .load_activations(
+        let activation_lookup_error = self
+            .apply_activations(
                 &scope,
-                std::slice::from_ref(&user),
+                std::slice::from_mut(&mut user),
                 GroupClaims::Inherited(&group_subscriptions),
             )
             .await;
-        activations.apply(&mut user);
         Ok(UserSubscription {
             scope,
             user,
-            activation_lookup_error: activations.error,
+            activation_lookup_error,
             group_subscriptions,
         })
     }

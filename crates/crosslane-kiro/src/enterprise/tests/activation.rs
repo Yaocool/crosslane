@@ -787,6 +787,45 @@ async fn conflicting_activations_are_not_resolved_by_response_order() {
 }
 
 #[tokio::test]
+async fn failed_activation_lookup_cannot_report_zero_group_seats_or_count_statusless_claims() {
+    for grant in [
+        claim(json!({"group":"team"}), "KIRO_ENTERPRISE_PRO_PLUS"),
+        json!({"principal":{"user":USER},"type":{"amazonQ":"KIRO_ENTERPRISE_PRO_PLUS"}}),
+    ] {
+        let (server, client) = fixture(vec![grant]).await;
+        Mock::given(header("x-amz-target", TARGET))
+            .respond_with(
+                ResponseTemplate::new(403).set_body_json(json!({"__type":"AccessDeniedException"})),
+            )
+            .mount(&server)
+            .await;
+        let error = client
+            .user_summary(&ScopeSelector::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "aws_access_denied");
+        assert_eq!(error.http_status, 403);
+    }
+}
+
+#[tokio::test]
+async fn summary_propagates_invalid_subscription_pagination() {
+    let (server, client) = fixture(vec![direct("KIRO_ENTERPRISE_PRO_PLUS")]).await;
+    target(
+        &server,
+        TARGET,
+        json!({"subscriptions":[active()],"nextToken":"repeated"}),
+    )
+    .await;
+    let error = client
+        .user_summary(&ScopeSelector::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "upstream_protocol_error");
+    assert_eq!(error.http_status, 502);
+}
+
+#[tokio::test]
 async fn failed_activation_page_preserves_claims_discards_partial_data_and_redacts_errors() {
     let (server, client) = fixture(vec![direct("KIRO_ENTERPRISE_PRO_PLUS")]).await;
     Mock::given(header("x-amz-target", TARGET))
@@ -797,37 +836,42 @@ async fn failed_activation_page_preserves_claims_discards_partial_data_and_redac
             ResponseTemplate::new(200)
                 .set_body_json(json!({"subscriptions":[active()],"nextToken":"next"})),
         )
-        .expect(2)
+        .expect(3)
         .mount(&server)
         .await;
     Mock::given(header("x-amz-target", TARGET))
         .and(body_json(json!({"instanceArn":INSTANCE,"subscriptionRegion":"us-east-1","maxResults":1000,"nextToken":"next"})))
         .respond_with(
             ResponseTemplate::new(400)
+                .insert_header("x-amzn-requestid", "activation-access-denied")
                 .set_body_json(json!({"__type":"AccessDeniedException","message":SECRET})),
         )
-        .expect(2)
+        .expect(3)
         .mount(&server)
         .await;
     let result = client.users(&ScopeSelector::default()).await.unwrap();
     assert_eq!(result.activation_lookup_error, Some("aws_access_denied"));
     assert!(json!(result).get("summary").is_none());
-    let report = json!(client
+    let show = client
+        .user_subscription(&ScopeSelector::default(), USER)
+        .await
+        .unwrap();
+    assert_eq!(show.activation_lookup_error, result.activation_lookup_error);
+    assert_eq!(show.user.activated_at, None);
+    assert_eq!(show.user.estimated_monthly_cost_usd, None);
+    let error = client
         .user_summary(&ScopeSelector::default())
         .await
-        .unwrap());
-    assert_eq!(report.as_object().unwrap().len(), 1);
-    assert!(!report.to_string().contains(SECRET));
-    let summary = &report["summary"];
-    assert_eq!(summary["by_plan"][1]["account_count"], 1);
-    assert_eq!(summary["by_plan"][1]["unestimated_accounts"], 1);
+        .unwrap_err();
+    assert_eq!(error.code, "aws_access_denied");
+    assert_eq!(error.http_status, 403);
+    assert_eq!(error.operation.as_deref(), Some(TARGET));
+    assert_eq!(error.upstream_status, Some(400));
     assert_eq!(
-        summary["by_plan"][1]["estimated_monthly_cost_usd"],
-        Value::Null
+        error.upstream_request_id.as_deref(),
+        Some("activation-access-denied")
     );
-    assert_eq!(summary["unclassified_accounts"], 0);
-    assert_eq!(summary["unestimated_accounts"], 1);
-    assert_eq!(summary["total_estimated_monthly_cost_usd"], Value::Null);
+    assert!(!json!(error).to_string().contains(SECRET));
     assert_eq!(result.users[0].activated_at, None);
     assert_eq!(
         json!(result.users[0]).get("estimated_monthly_cost_usd"),
