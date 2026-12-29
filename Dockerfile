@@ -10,7 +10,7 @@ COPY crates ./crates
 FROM builder-base AS builder-slim
 RUN --mount=type=cache,id=crosslane-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=crosslane-cargo-target,target=/src/target,sharing=locked \
-    cargo build --release --locked -p crosslane -p crosslaned --no-default-features \
+    cargo build --release --locked -p crosslane -p crosslaned --no-default-features --features claude-code-auto-mode \
     && install -D -m 0755 /src/target/release/crosslane /out/crosslane \
     && install -D -m 0755 /src/target/release/crosslaned /out/crosslaned
 

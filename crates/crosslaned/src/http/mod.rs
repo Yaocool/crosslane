@@ -10,6 +10,8 @@ pub(crate) mod crs;
 #[cfg(feature = "crs")]
 pub(crate) use crs::redaction_notice::NoticeHistory;
 mod handlers;
+#[cfg(feature = "claude-code-auto-mode")]
+pub(crate) use handlers::auto_mode::review_input_preserved;
 #[cfg(test)]
 mod model_scope_tests;
 pub(crate) use handlers::fallback_models;

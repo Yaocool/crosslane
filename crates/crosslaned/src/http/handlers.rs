@@ -348,6 +348,8 @@ mod entrypoints;
 use entrypoints::{attempt_diagnostics, read_bounded_body, record_failed_request};
 pub use entrypoints::{claude_messages, openai_chat};
 
+#[cfg(feature = "claude-code-auto-mode")]
+pub(super) mod auto_mode;
 mod chat;
 mod hosted_web;
 mod kiro_route;

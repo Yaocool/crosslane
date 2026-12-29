@@ -37,10 +37,11 @@ fn build_version() -> &'static str {
     VERSION
         .get_or_init(|| {
             format!(
-                "{}\nfeatures: crs={} sso={}",
+                "{}\nfeatures: crs={} sso={} claude-code-auto-mode={}",
                 env!("CARGO_PKG_VERSION"),
                 cfg!(feature = "crs"),
-                cfg!(feature = "sso")
+                cfg!(feature = "sso"),
+                cfg!(feature = "claude-code-auto-mode")
             )
         })
         .as_str()

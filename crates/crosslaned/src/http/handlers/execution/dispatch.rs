@@ -326,6 +326,9 @@ async fn dispatch_upstream(
             model.to_owned(),
             payload.clone(),
             locked_mapping_rule.map(str::to_owned).or_else(|| {
+                if policy.auxiliary && policy.exact_model {
+                    return None;
+                }
                 first_mapping(
                     requested_model,
                     &config.model_mapping,

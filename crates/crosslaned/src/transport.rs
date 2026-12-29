@@ -92,6 +92,24 @@ impl GenerationAdmission for Dispatch<'_> {
         self.retry
     }
 
+    #[cfg(feature = "claude-code-auto-mode")]
+    fn validate_input(&self, original: &str, outgoing: &str) -> Result<(), KiroError> {
+        let route = self.lease.route();
+        // Only the classifier sends an auxiliary generation. Hosted searches
+        // use the separate search transport and never enter this hook.
+        if route.auxiliary && route.exact_model {
+            let cfg = self.state.config.current();
+            let review = &cfg.claude_code.auto_mode;
+            if !review.enabled
+                || review.classifier_model != route.source
+                || !crate::http::review_input_preserved(original, outgoing)
+            {
+                return Err(KiroError::unsent_route_change());
+            }
+        }
+        Ok(())
+    }
+
     fn record_429(&self) {
         self.lease.record_429();
     }

@@ -6,7 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["sso"]
+default = ["sso", "claude-code-auto-mode"]
+claude-code-auto-mode = []
 sso = ["dep:chromiumoxide", "dep:tempfile"]
 crs = ["crosslane-translate/crs", "crosslane-kiro/crs"]
 

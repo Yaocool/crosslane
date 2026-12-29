@@ -168,6 +168,8 @@ pub struct AppState {
     runtime_handle: Option<tokio::runtime::Handle>,
     runtime_config: RwLock<Config>,
     pub admission: Arc<AdmissionGate>,
+    #[cfg(feature = "claude-code-auto-mode")]
+    pub(crate) auto_mode_reviews: Arc<AdmissionGate>,
     pub adaptive_feedback: AdaptiveFeedback,
     pub connections: Arc<AdmissionGate>,
     pub body_budget: Arc<BodyBudget>,
@@ -361,6 +363,10 @@ impl AppState {
             runtime_handle: tokio::runtime::Handle::try_current().ok(),
             runtime_config: RwLock::new(current.as_ref().clone()),
             admission: Arc::new(AdmissionGate::new(admission_limit)),
+            #[cfg(feature = "claude-code-auto-mode")]
+            auto_mode_reviews: Arc::new(AdmissionGate::new(
+                current.claude_code.auto_mode.max_concurrency,
+            )),
             adaptive_feedback: AdaptiveFeedback::default(),
             connections: Arc::new(AdmissionGate::new(connection_limit)),
             body_budget: Arc::new(BodyBudget::new(128 * 1024 * 1024)),
@@ -731,6 +737,9 @@ impl AppState {
         applying.status_http = previous.status_http.clone();
         applying.admin.rest = previous.admin.rest.clone();
         applying.upstream = previous.upstream.clone();
+        // Publish the reviewer and its concurrency limit together only after
+        // provider and listener changes have passed all rollback points.
+        applying.claude_code = previous.claude_code.clone();
         if managed {
             // The proposed listeners need their new bind settings. Until all
             // binds succeed they must still authorize against one committed
@@ -861,6 +870,9 @@ impl AppState {
             self.meter.replace_configs(&next.api_key);
         }
         self.meter.set_daily_limit(next.pool.daily_credit_limit);
+        #[cfg(feature = "claude-code-auto-mode")]
+        self.auto_mode_reviews
+            .set_maximum(next.claude_code.auto_mode.max_concurrency);
         let before_expiry = next.effective_token_refresh_before_expiry();
         let ide_changed = previous.upstream.ide_version != next.upstream.ide_version;
         if ide_changed || previous.effective_token_refresh_before_expiry() != before_expiry {

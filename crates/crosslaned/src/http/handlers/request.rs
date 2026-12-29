@@ -33,6 +33,11 @@ use super::super::responses::{
 };
 use super::provider_gateway::{execute_provider, SelectedProviderRoute};
 
+#[cfg(feature = "claude-code-auto-mode")]
+type PendingReview = Option<Box<super::auto_mode::Review>>;
+#[cfg(not(feature = "claude-code-auto-mode"))]
+type PendingReview = ();
+
 pub(super) async fn handle_claude(
     service: ServiceHttpState,
     trace_id: String,
@@ -95,7 +100,7 @@ async fn handle_claude_with_context(
         ErrorFormat::Claude,
     )
     .await?;
-    super::provider_balance::execute(
+    let (response, _review) = super::provider_balance::execute(
         &state.provider_scheduler,
         &state.stats,
         &service.service.id,
@@ -111,25 +116,27 @@ async fn handle_claude_with_context(
             let key = authenticated_key.clone();
             let connection = connection_guard.clone();
             let admission = admission_guard.clone();
-            async move {
-                handle_claude_route(
-                    service,
-                    trace_id,
-                    path,
-                    headers,
-                    route,
-                    key,
-                    connection,
-                    admission,
-                    client_context,
-                )
-                .await
-                .map(|response| (response, ()))
-            }
+            handle_claude_route(
+                service,
+                trace_id,
+                path,
+                headers,
+                route,
+                key,
+                connection,
+                admission,
+                client_context,
+            )
         },
     )
-    .await
-    .map(|(response, ())| response)
+    .await?;
+    // Only the selected provider can trigger review. The classifier invokes
+    // the tool-free Kiro path directly and cannot re-enter this wrapper.
+    #[cfg(feature = "claude-code-auto-mode")]
+    if let Some(review) = _review {
+        return review.complete(response).await;
+    }
+    Ok(response)
 }
 
 fn requests_claude_web_search(body: &Value) -> bool {
@@ -181,7 +188,7 @@ async fn handle_claude_route(
     connection_guard: crate::state::AdmissionGuard,
     admission_guard: crate::state::AdmissionGuard,
     client_context: &crosslane_core::client_context::ClientContext,
-) -> Result<Response, ApiError> {
+) -> Result<(Response, PendingReview), ApiError> {
     let body: Value = serde_json::from_slice(&provider_route.body).unwrap_or_default();
     let search_request = requests_claude_web_search(&body);
     if search_request {
@@ -242,7 +249,7 @@ async fn handle_claude_route(
     .await;
     if search_request {
         response
-            .map(super::hosted_web::claude_search_response)
+            .map(|(response, review)| (super::hosted_web::claude_search_response(response), review))
             .map_err(|error| {
                 let mut error = super::hosted_web::unsupported_search(error.message);
                 error.format = ErrorFormat::Claude;
@@ -254,7 +261,7 @@ async fn handle_claude_route(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_claude_route_inner(
+pub(super) async fn handle_claude_route_inner(
     service: ServiceHttpState,
     trace_id: String,
     path: String,
@@ -266,7 +273,7 @@ async fn handle_claude_route_inner(
     client_context: &crosslane_core::client_context::ClientContext,
     class: String,
     original: Option<Box<kiro_route::Original>>,
-) -> Result<Response, ApiError> {
+) -> Result<(Response, PendingReview), ApiError> {
     let state = Arc::clone(&service.app);
     let started = Instant::now();
     if provider_route.provider_kind == "copilot" {
@@ -296,7 +303,8 @@ async fn handle_claude_route_inner(
                 admission_guard,
                 client_context,
             ))
-            .await;
+            .await
+            .map(|(response, _)| (response, PendingReview::default()));
         }
     }
     let allow_model_fallback = !provider_route.automatic && !provider_route.web_search_operation;
@@ -319,7 +327,8 @@ async fn handle_claude_route_inner(
             false,
             client_context.clone(),
         )
-        .await;
+        .await
+        .map(|response| (response, PendingReview::default()));
     }
     let lock_kiro_mapping = provider_route.lock_kiro_mapping;
     let locked_original_model = provider_route.original_model.clone();
@@ -385,6 +394,23 @@ async fn handle_claude_route_inner(
         .is_some_and(is_claude_user_agent);
     let context_input_estimate = estimate_context_management_input_tokens(&request);
     let context_edit_stats = apply_context_management_edits(&mut request, context_input_estimate);
+    // Review the selected attempt's effective transcript. Never replay text,
+    // permissions or tool output discarded by a checkpoint or context edit.
+    #[cfg(feature = "claude-code-auto-mode")]
+    let review = super::auto_mode::Review::capture(
+        &service,
+        &provider_route,
+        &account_ids,
+        &headers,
+        authenticated_key.as_ref(),
+        client_context,
+        &trace_id,
+        &connection_guard,
+        &admission_guard,
+        &request,
+    );
+    #[cfg(not(feature = "claude-code-auto-mode"))]
+    let review = ();
     // Native requests cannot occupy reserved Claude capacity while
     // downloading attachments. The lease rechecks the actual group later.
     let config = state.config.current();
@@ -554,7 +580,8 @@ async fn handle_claude_route_inner(
         .flatten();
     let mut options = TranslationOptions::new(route.mapped.clone(), "AI_EDITOR");
     options.enable_request_redaction = config.features.enable_request_redaction;
-    options.enhance_system_prompt = config.features.enhance_system_prompt && !client_compaction;
+    options.enhance_system_prompt =
+        config.features.enhance_system_prompt && !client_compaction && !policy.auxiliary;
     options.web_search_replay = Some(state.web_search_replay.clone());
     options.enable_prompt_cache = config.features.enable_prompt_cache;
     options.separate_compaction_instruction = client_compaction;
@@ -619,6 +646,7 @@ async fn handle_claude_route_inner(
     let mut admitted_payload_bytes = initial_payload_bytes;
     if initial_payload_bytes > config.context.max_upstream_payload_bytes
         && config.context.auto_compact_on_overflow
+        && !policy.auxiliary
         && !client_compaction
     {
         policy.root.disable_transfer();
@@ -1079,6 +1107,14 @@ async fn handle_claude_route_inner(
         config.context.auto_compact_on_overflow || client_compaction,
         compaction_decision,
     );
+    // A review must see the exact actions. Never summarize its evidence.
+    if policy.auxiliary && compaction_decision.is_some() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "review exceeds model context",
+            ErrorFormat::Claude,
+        ));
+    }
     if transferred
         && (compaction_decision.is_some()
             || !kiro_route::prepare_transfer(
@@ -1299,7 +1335,10 @@ async fn handle_claude_route_inner(
                 &account_ids,
             ));
         }
-        Err(error) if config.context.auto_compact_on_overflow || client_compaction => {
+        Err(error)
+            if !policy.auxiliary
+                && (config.context.auto_compact_on_overflow || client_compaction) =>
+        {
             let retry_plan = match &error {
                 ExecuteError::ContextLimit(limit) => {
                     Some((resolved_compaction_decision(limit), Vec::new(), false))
@@ -1568,7 +1607,7 @@ async fn handle_claude_route_inner(
         replay_scope.zip(replay_source)
     };
     if request.stream {
-        return Ok(stream::response(
+        let response = stream::response(
             upstream,
             StreamProtocol::Claude,
             StreamContext {
@@ -1637,7 +1676,8 @@ async fn handle_claude_route_inner(
                 _connection_guard: connection_guard,
                 _admission_guard: admission_guard,
             },
-        ));
+        );
+        return Ok((response, review));
     }
     nonstream_claude(
         state,
@@ -1683,6 +1723,7 @@ async fn handle_claude_route_inner(
         redaction_notice,
     )
     .await
+    .map(|response| (response, review))
 }
 
 pub(super) async fn handle_openai(

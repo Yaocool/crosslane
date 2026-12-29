@@ -998,7 +998,17 @@ async fn failed_first_policy_preflight_preserves_legacy_and_allows_retry() {
     let mut next = legacy.clone();
     next.pool.untagged = Some(UntaggedConfig::default());
     next.features.enable_model_fallback = !legacy.features.enable_model_fallback;
+    next.claude_code.auto_mode.max_concurrency = 1;
     assert!(state.apply_config_transaction(&next).await.is_err());
+    assert_eq!(
+        state.config.current().claude_code.auto_mode,
+        legacy.claude_code.auto_mode
+    );
+    #[cfg(feature = "claude-code-auto-mode")]
+    assert_eq!(
+        state.auto_mode_reviews.maximum(),
+        legacy.claude_code.auto_mode.max_concurrency
+    );
     assert!(state.runtime_config_snapshot().pool.untagged.is_none());
     assert_eq!(
         state.config.current().features.enable_model_fallback,
@@ -1009,5 +1019,7 @@ async fn failed_first_policy_preflight_preserves_legacy_and_allows_retry() {
     assert!(state.pool().schedule_snapshot("").is_none());
     state.apply_config_transaction(&next).await.unwrap();
     assert!(state.runtime_config_snapshot().pool.untagged.is_some());
+    #[cfg(feature = "claude-code-auto-mode")]
+    assert_eq!(state.auto_mode_reviews.maximum(), 1);
     assert!(state.paths.data_dir.join("pool-rotation.seq").is_file());
 }

@@ -33,6 +33,12 @@ pub trait GenerationAdmission: Send + Sync {
         false
     }
 
+    /// A caller may require parts of the current input to survive transport
+    /// preparation unchanged. Check the actual masked copy before sending it.
+    fn validate_input(&self, _original: &str, _outgoing: &str) -> Result<(), KiroError> {
+        Ok(())
+    }
+
     /// Withdraw the uncommitted account reservation when no stream is free.
     fn blocked(&self);
     fn remaining(&self) -> Option<Duration>;

@@ -1758,8 +1758,23 @@ impl KiroClient {
         // masked; tools are restored and checkpoints made replayable locally.
         #[cfg(feature = "crs")]
         let prepared_payload = payload.clone();
-        payload =
+        let outgoing =
             crosslane_translate::prepare_redacted_kiro_payload(&payload, &content_secrets(account));
+        if let Some(guard) = admission {
+            guard.validate_input(
+                &payload
+                    .conversation_state
+                    .current_message
+                    .user_input_message
+                    .content,
+                &outgoing
+                    .conversation_state
+                    .current_message
+                    .user_input_message
+                    .content,
+            )?;
+        }
+        payload = outgoing;
         validate_kiro_tool_history(&payload).map_err(|message| KiroError {
             status: Some(400),
             endpoint: endpoint.name.into(),

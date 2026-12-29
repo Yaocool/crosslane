@@ -151,6 +151,12 @@ impl RouteRequest {
         );
     }
 
+    /// Require the service, key and account access checks at acquisition
+    /// and every physical send, including retries on the legacy queue.
+    pub fn bind_guarded_policy(&self, cfg: &Config) {
+        self.bind_authority(cfg, true);
+    }
+
     pub(super) fn bind_authority(&self, cfg: &Config, guarded: bool) {
         self.root
             .bind_authority(self.permission_signature(cfg), guarded, || {

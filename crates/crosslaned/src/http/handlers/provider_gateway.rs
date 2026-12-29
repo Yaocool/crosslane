@@ -485,7 +485,7 @@ fn resolve_copilot_route(
     Ok(())
 }
 
-fn authorize_provider(
+pub(super) fn authorize_provider(
     config: &Config,
     service: &ProxyServiceConfig,
     authenticated_key: Option<&AuthenticatedApiKey>,
