@@ -168,24 +168,23 @@ async fn validate(
         )
     })?;
     let user_id = accounts::authenticated_sso_user_id(&limits)?;
+    // Some directories put a display name in the email field. In that case
+    // the address from this login is a local label for the stable Kiro ID.
+    // Never discard a conflicting or malformed address in favour of a label.
     let actual = limits
         .user_info
         .as_ref()
-        .and_then(|user| email(&user.email).ok());
+        .filter(|user| user.email.contains('@'))
+        .map(|user| email(&user.email))
+        .transpose()?;
     account.email = match (expected, actual) {
         (Some(expected), Some(actual)) if expected != actual => {
             return Err(RpcError::bad_params(
                 "Kiro 登录邮箱与指定邮箱不符，未保存账号",
             ))
         }
-        (Some(_), None) => {
-            return Err(RpcError::bad_params(
-                "Kiro 未返回完整邮箱，无法核实指定账号。未保存账号，可使用原有 SSO 登录",
-            ))
-        }
         (_, Some(actual)) => actual,
-        // Some directories put a display name in the email field. Only
-        // unpinned logins can supply a local address for that stable identity.
+        (Some(local), None) => local,
         (None, None) => {
             login
                 .ask(|reply| Phase::ConfirmEmail {

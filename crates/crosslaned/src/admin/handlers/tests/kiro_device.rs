@@ -9,7 +9,7 @@ const START: &str = "https://example.awsapps.com/start";
 const PROFILE: &str = "arn:aws:codewhisperer:eu-central-1:123456789012:profile/first";
 const SECOND: &str = "arn:aws:codewhisperer:us-east-1:123456789012:profile/second";
 
-async fn fixture() -> (TempDir, Arc<AppState>, MockServer) {
+async fn service() -> (TempDir, Arc<AppState>, MockServer) {
     let (dir, state) = state_with(vec![]).await;
     let server = MockServer::start().await;
     let mut config = Config::default();
@@ -31,6 +31,11 @@ async fn fixture() -> (TempDir, Arc<AppState>, MockServer) {
         )
         .unwrap(),
     );
+    (dir, state, server)
+}
+
+async fn fixture() -> (TempDir, Arc<AppState>, MockServer) {
+    let (dir, state, server) = service().await;
     Mock::given(method("POST"))
         .and(path("/client/register"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -211,7 +216,8 @@ async fn device_login_confirms_only_offered_profiles_and_missing_email() {
 async fn device_login_never_saves_another_user_or_an_unverified_identity() {
     for identity in [
         json!({"email":"same@different.example","userId":"user-1"}),
-        json!({"email":"same","userId":"user-1"}),
+        json!({"email":"other@invalid address","userId":"user-1"}),
+        json!({"email":"same","userId":" "}),
         json!({"email":"same@example.com"}),
     ] {
         let (_dir, state, server) = fixture().await;
@@ -221,6 +227,111 @@ async fn device_login_never_saves_another_user_or_an_unverified_identity() {
         let task = start(&state, input).await;
         assert_eq!(progress(&state, &task).await["status"], "failed");
         assert!(state.with_accounts(|store| store.is_empty()));
+    }
+}
+
+#[tokio::test]
+async fn device_logins_keep_local_emails_and_oidc_grants_separate_without_prompting() {
+    let (_dir, state, server) = service().await;
+    let mut tasks = Vec::new();
+    // Both browser modes use the same grant exchange and account transaction.
+    // Exercise them without sending a browser to an external identity provider.
+    for (row, code, identity) in [
+        (
+            "one",
+            "AAAA-1111",
+            json!({"userId":"id-one","email":"Display Name"}),
+        ),
+        ("two", "BBBB-2222", json!({"userId":"id-two"})),
+        (
+            "three",
+            "CCCC-3333",
+            json!({"userId":"id-three","email":null}),
+        ),
+        ("repeat", "DDDD-4444", json!({"userId":"id-one"})),
+    ] {
+        let client = format!("client-{row}");
+        let secret = format!("secret-{row}");
+        let device = format!("private-{row}");
+        let bearer = format!("Bearer access-{row}");
+        Mock::given(path("/client/register"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "clientId": client, "clientSecret": secret
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/device_authorization"))
+            .and(body_json(
+                json!({"clientId":client,"clientSecret":secret,"startUrl":START}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "deviceCode":device, "userCode":code, "expiresIn":30, "interval":1,
+                "verificationUri":"https://example.awsapps.com/start/#/device"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/token"))
+            .and(body_json(json!({
+                "clientId":client,"clientSecret":secret,"deviceCode":device,
+                "grantType":"urn:ietf:params:oauth:grant-type:device_code"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "accessToken":format!("access-{row}"), "refreshToken":format!("refresh-{row}"), "expiresIn":3600
+            })))
+            .expect(1)
+            .mount(&server).await;
+        Mock::given(path("/ListAvailableProfiles"))
+            .and(header("authorization", bearer.as_str()))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"profiles":[{"arn":PROFILE}]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/getUsageLimits"))
+            .and(header("authorization", bearer.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"userInfo":identity})))
+            .mount(&server)
+            .await;
+
+        let mut input = params();
+        input["email"] = json!(format!("{row}@example.com"));
+        let result = call(&state, method::V2_LOGIN_START, input).await;
+        assert_eq!(result["challenge"]["user_code"], code);
+        let task = json!({"provider":"kiro","task_id":result["id"]});
+        assert!(!tasks.contains(&task));
+        let status = progress(&state, &task).await;
+        if row == "repeat" {
+            assert_eq!(status["status"], "failed");
+            assert!(status["error"]
+                .as_str()
+                .unwrap()
+                .contains("already registered"));
+        } else {
+            assert_eq!(status["status"], "authorized");
+            assert_eq!(status["account"]["email"], format!("{row}@example.com"));
+        }
+        tasks.push(task);
+    }
+    let saved = AccountStore::load(&state.paths.accounts_file)
+        .await
+        .unwrap();
+    assert_eq!(saved.len(), 3);
+    for row in ["one", "two", "three"] {
+        let account = saved.find(&format!("{row}@example.com")).unwrap();
+        assert_eq!(account.upstream_user_id, Some(format!("id-{row}")));
+        assert_eq!(account.credentials.client_id, Some(format!("client-{row}")));
+        assert_eq!(
+            account.credentials.client_secret,
+            Some(format!("secret-{row}"))
+        );
+        assert_eq!(account.credentials.access_token, format!("access-{row}"));
+        assert_eq!(
+            account.credentials.refresh_token,
+            Some(format!("refresh-{row}"))
+        );
     }
 }
 

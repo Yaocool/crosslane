@@ -553,10 +553,15 @@ pub struct UsageLimits {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageUserInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "usage_email")]
     pub email: String,
     #[serde(default)]
     pub user_id: String,
+}
+
+// A directory may return a stable user ID with a missing or null email.
+fn usage_email<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
