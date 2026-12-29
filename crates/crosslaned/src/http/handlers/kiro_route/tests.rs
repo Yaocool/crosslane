@@ -15,6 +15,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use crate::http::router_for_service;
 use crate::http::tests::{account_with_usage, body_json, discovered_model};
 
+mod claude_code_overflow;
 #[path = "../../../transport/http_tests.rs"]
 mod transport_http;
 
@@ -303,6 +304,17 @@ impl Fixture {
         body: Value,
         strict: bool,
     ) -> axum::response::Response {
+        self.call_as(path, body, strict, "codex_cli_rs/0.147.0 (test)")
+            .await
+    }
+
+    async fn call_as(
+        &self,
+        path: &str,
+        body: Value,
+        strict: bool,
+        user_agent: &str,
+    ) -> axum::response::Response {
         let mut request = if body.is_null() {
             Request::get(path)
         } else {
@@ -310,7 +322,7 @@ impl Fixture {
         }
         .header(header::AUTHORIZATION, "Bearer sk-test-route")
         .header(header::CONTENT_TYPE, "application/json")
-        .header(header::USER_AGENT, "codex_cli_rs/0.147.0 (test)");
+        .header(header::USER_AGENT, user_agent);
         if strict {
             request = request.header("x-crosslane-require-original-model", "true");
         }
@@ -1473,31 +1485,33 @@ async fn transferred_generation_failures_inside_http_200_stop_new_transfers() {
     }
 }
 
-#[tokio::test]
-async fn capacity_shortage_serves_only_authorized_stateless_requests_and_never_replays() {
+fn overflow_settings() -> Config {
     use crosslane_core::config::{PartialMode, PartialTrigger, ShortagePolicy};
-    for status in [200, 503, 502, 500, 504] {
-        let mut config = settings();
-        let policy = config.pool.untagged.as_mut().unwrap();
-        policy.rotation.shortage_policy = ShortagePolicy::Adaptive;
-        let rule = &mut policy.claude.failover[0];
-        rule.when = FailoverWhen::Never;
-        rule.allow_empty_start = false;
-        rule.partial.mode = PartialMode::Overflow;
-        rule.partial.triggers = vec![PartialTrigger::CapacityShortage];
-        rule.partial.allow_zero_on_duty = true;
+    let mut config = settings();
+    let policy = config.pool.untagged.as_mut().unwrap();
+    policy.rotation.shortage_policy = ShortagePolicy::Adaptive;
+    let rule = &mut policy.claude.failover[0];
+    rule.when = FailoverWhen::Never;
+    rule.allow_empty_start = false;
+    rule.partial.mode = PartialMode::Overflow;
+    rule.partial.triggers = vec![PartialTrigger::CapacityShortage];
+    config
+}
+
+impl Fixture {
+    async fn with_source(config: Config, status: u16, exhausted: bool) -> Self {
         config.validate().unwrap();
-        let fixture = Fixture::new(config, status, false).await;
+        let fixture = Self::new(config, status, false).await;
         let pool = fixture.state.pool();
         let mut accounts = pool.snapshot().await;
-        let mut source = account_with_usage("spent", "source@example.invalid", true, None);
+        let mut source = account_with_usage("source", "source@example.invalid", true, None);
         source.machine_id = "b".repeat(64);
         source.profile_arn =
-            Some("arn:aws:codewhisperer:us-east-1:111111111111:profile/spent".into());
-        source.credit_exhausted = true;
+            Some("arn:aws:codewhisperer:us-east-1:111111111111:profile/source".into());
+        source.credit_exhausted = exhausted;
         accounts.push(source.clone());
         pool.replace_accounts(accounts).await;
-        pool.get("spent")
+        pool.get("source")
             .await
             .unwrap()
             .set_supported_models([SOURCE.into()])
@@ -1508,6 +1522,19 @@ async fn capacity_shortage_serves_only_authorized_stateless_requests_and_never_r
             CatalogSample::upstream(now - 1, now, vec![SOURCE.into()])
         ));
         pool.reconcile_schedule().await;
+        fixture
+    }
+}
+
+#[tokio::test]
+async fn capacity_shortage_serves_only_authorized_stateless_requests_and_never_replays() {
+    for status in [200, 503, 502, 500, 504] {
+        let mut config = overflow_settings();
+        config.pool.untagged.as_mut().unwrap().claude.failover[0]
+            .partial
+            .allow_zero_on_duty = true;
+        let fixture = Fixture::with_source(config, status, true).await;
+        let pool = fixture.state.pool();
         let strict = fixture.call("/v1/messages", prompt(SOURCE), true).await;
         assert!(!strict.0.is_success(), "{strict:?}");
         assert!(fixture.wire_models().await.is_empty());
