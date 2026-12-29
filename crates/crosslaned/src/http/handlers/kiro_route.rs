@@ -275,34 +275,25 @@ impl Scope<'_> {
         Ok(candidates.contains(&selected.as_str()).then_some(selected))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn plan(
+    /// Apply limits known before translation to generation and its read-only
+    /// count preview. Recheck the actual target window on the prepared payload.
+    pub fn apply_messages_constraints(
         &self,
-        provider: &SelectedProviderRoute,
-        requested: &str,
-        protocol: ProviderProtocol,
-        streaming: bool,
-        headers: &HeaderMap,
-        context: &ClientContext,
-        strict: bool,
-    ) -> Result<Plan, ApiError> {
-        // Token counting has no provider-reselection wrapper.
-        let class = if !strict
-            && self
-                .config
-                .pool
-                .untagged
-                .as_ref()
-                .is_some_and(|cfg| cfg.executing())
+        policy: &mut RouteRequest,
+        request: &super::ClaudeRequest,
+    ) {
+        policy.prefer_long_shift |= request.messages.len() > 1
+            || !request.tools.is_empty()
+            || request.max_tokens >= super::DEFAULT_OUTPUT_TOKEN_ESTIMATE;
+        if policy
+            .target
+            .as_deref()
+            .and_then(|target| super::model_token_limit(self.state, target, false))
+            .is_some_and(|limit| request.max_tokens > limit)
         {
-            request_class(&provider.body, protocol, headers)
-        } else {
-            String::new()
-        };
-        self.plan_classified(
-            provider, requested, class, streaming, headers, context, strict,
-        )
-        .await
+            policy.class.clear();
+            policy.target = None;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

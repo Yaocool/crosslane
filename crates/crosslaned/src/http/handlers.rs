@@ -633,6 +633,30 @@ pub async fn count_tokens(State(service): State<ServiceHttpState>, request: Requ
     }
 }
 
+/// Counting and generation must expose the same history to each model,
+/// including when a conditional transfer rebuilds the translated payload.
+fn claude_payload(
+    _state: &AppState,
+    request: &ClaudeRequest,
+    options: &TranslationOptions,
+    client_compaction: bool,
+) -> KiroPayload {
+    let mut payload = claude_to_kiro(request, options);
+    payload.restore_summary_secrets = client_compaction;
+    if client_compaction {
+        crosslane_translate::prepare_compaction_source_history(&mut payload);
+        #[cfg(feature = "crs")]
+        if let Some(intent) = payload.model_request_intent.as_mut() {
+            intent.crs_native_summary = true;
+        }
+    }
+    #[cfg(feature = "crs")]
+    if !client_compaction {
+        super::crs::redaction_notice::strip_history(&mut payload, &_state.redaction_notices);
+    }
+    payload
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn count_tokens_route(
     service: ServiceHttpState,
@@ -684,6 +708,15 @@ async fn count_tokens_route(
             ErrorFormat::Claude,
         )
     })?;
+    let (class, _) = kiro_route::classify(
+        &service,
+        &provider_route,
+        authenticated_key.as_ref(),
+        ProviderProtocol::ClaudeMessages,
+        &headers,
+        &client_context,
+        Some(&value),
+    );
     let object = value.as_object_mut().ok_or_else(|| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -736,6 +769,9 @@ async fn count_tokens_route(
     let compaction_normalization = normalize_compaction_boundary(&mut request);
     let boundary_applied = compaction_normalization.boundary_applied;
     crosslane_translate::validate_claude_count(&request).map_err(claude_validation_error)?;
+    // Generation decides which tool results to clear before fetching remote
+    // media. A candidate model's token count must not change that decision.
+    let edit_input = has_context_edits.then(|| estimate_context_management_input_tokens(&request));
     let config = state.config.current();
     let account_ids = match &provider_route.account_ids {
         Some(ids) => Arc::clone(ids),
@@ -754,16 +790,17 @@ async fn count_tokens_route(
         mapping: route,
         request: mut policy,
     } = scope
-        .plan(
+        .plan_classified(
             &provider_route,
             &request.model,
-            ProviderProtocol::ClaudeMessages,
+            class,
             request.stream,
             &headers,
             &client_context,
             boundary_applied || replay_applied.is_some(),
         )
         .await?;
+    scope.apply_messages_constraints(&mut policy, &request);
     scope
         .admit(&_admission_guard, &route.mapped, &policy)
         .await?;
@@ -779,6 +816,9 @@ async fn count_tokens_route(
     }
     normalize_compaction_boundary(&mut request);
     crosslane_translate::validate_claude_count(&request).map_err(claude_validation_error)?;
+    let context_edit_stats = edit_input
+        .map(|tokens| apply_context_management_edits(&mut request, tokens))
+        .unwrap_or_default();
     tracing::info!(
         trace_id = %trace_id,
         protocol = "claude_count_tokens",
@@ -818,6 +858,21 @@ async fn count_tokens_route(
         policy.class.clear();
         policy.target = None;
     }
+    let admit_preview = |preview: &crosslane_pool::RoutePreview| {
+        if !preview.visible && !preview.transferred {
+            return Err(upstream_error(
+                ExecuteError::Pool(PoolError::Unavailable(preview.reason.clone())),
+                ErrorFormat::Claude,
+            ));
+        }
+        if !_admission_guard.classify(
+            &config,
+            preview.group == Some(crosslane_core::config::AccountGroup::Claude),
+        ) {
+            return Err(ApiError::overloaded(ErrorFormat::Claude));
+        }
+        Ok(())
+    };
     let mut transferred = false;
     let authorization_model = if config
         .pool
@@ -839,18 +894,7 @@ async fn count_tokens_route(
                 .preview_route(&config.features.default_model_id, &account_ids, &policy)
                 .await;
         }
-        if !preview.visible && !preview.transferred {
-            return Err(upstream_error(
-                ExecuteError::Pool(PoolError::Unavailable(preview.reason)),
-                ErrorFormat::Claude,
-            ));
-        }
-        if !_admission_guard.classify(
-            &config,
-            preview.group == Some(crosslane_core::config::AccountGroup::Claude),
-        ) {
-            return Err(ApiError::overloaded(ErrorFormat::Claude));
-        }
+        admit_preview(&preview)?;
         transferred = preview.transferred;
         preview.model
     } else {
@@ -875,63 +919,102 @@ async fn count_tokens_route(
         )
     };
     provider_gateway::ensure_model_enabled(&config, &route.mapped, ErrorFormat::Claude)?;
-    provider_gateway::ensure_model_enabled(&config, &authorization_model, ErrorFormat::Claude)?;
-    provider_gateway::authorize_model(
-        authenticated_key.as_ref(),
-        "kiro",
-        &authorization_model,
-        ErrorFormat::Claude,
-    )?;
-    // Count using the same resolved model and compaction mode as generation.
-    // Both affect whether a mapped Messages turn gets a public summary hint.
-    let mut normal = TranslationOptions::new(authorization_model.clone(), "AI_EDITOR");
+    let mut normal = TranslationOptions::new(authorization_model, "AI_EDITOR");
     normal.enable_request_redaction = config.features.enable_request_redaction;
     normal.enhance_system_prompt = config.features.enhance_system_prompt && !client_compaction;
     normal.enable_prompt_cache = config.features.enable_prompt_cache;
     normal.separate_compaction_instruction = client_compaction;
     normal.conversation_id = conversation_id;
-    normal.additional_model_request_fields_schema = state
-        .resolved_model_info(&authorization_model)
-        .and_then(|model| model.additional_model_request_fields_schema);
-    let mut original_payload = claude_to_kiro(&original_request, &normal);
-    original_payload.restore_summary_secrets = original_client_compaction;
-    if original_client_compaction {
-        crosslane_translate::prepare_compaction_source_history(&mut original_payload);
-    }
-    state.prepare_model_request(&mut original_payload);
-    let original_input_tokens = state
-        .tokenizer
-        .estimate_kiro_payload(&original_payload)
-        .await
-        .map_err(|error| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error,
-                ErrorFormat::Claude,
+    let count_error = |error| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error,
+            ErrorFormat::Claude,
+        )
+    };
+    // A long, unedited history needs only one translation and count per
+    // candidate. Preserve both totals for replayed or edited histories.
+    let count_original = context_edit_stats.changed()
+        || compaction_normalization.changed()
+        || replay_applied.is_some()
+        || original_client_compaction != client_compaction;
+    let (original_input_tokens, input_tokens) = loop {
+        let model = &normal.model_id;
+        provider_gateway::ensure_model_enabled(&config, model, ErrorFormat::Claude)?;
+        provider_gateway::authorize_model(
+            authenticated_key.as_ref(),
+            "kiro",
+            model,
+            ErrorFormat::Claude,
+        )?;
+        normal.additional_model_request_fields_schema = state
+            .resolved_model_info(model)
+            .and_then(|model| model.additional_model_request_fields_schema);
+        let prepare = |request: &ClaudeRequest, compact| {
+            let mut payload = claude_payload(&state, request, &normal, compact);
+            // Generation archives calls to tools no longer in the catalog.
+            // Include those records in both window and byte admission.
+            sanitize_kiro_tool_history(&mut payload);
+            state.prepare_model_request(&mut payload);
+            payload
+        };
+        let original = if count_original {
+            Some(
+                state
+                    .tokenizer
+                    .estimate_kiro_payload(&prepare(&original_request, original_client_compaction))
+                    .await
+                    .map_err(count_error)? as u64,
             )
-        })?;
-    let mut effective_request = request.clone();
-    let context_edit_stats = apply_context_management_edits(
-        &mut effective_request,
-        u64::try_from(original_input_tokens).unwrap_or(u64::MAX),
-    );
-    let mut effective_payload = claude_to_kiro(&effective_request, &normal);
-    effective_payload.restore_summary_secrets = client_compaction;
-    if client_compaction {
-        crosslane_translate::prepare_compaction_source_history(&mut effective_payload);
-    }
-    state.prepare_model_request(&mut effective_payload);
-    let input_tokens = state
-        .tokenizer
-        .estimate_kiro_payload(&effective_payload)
-        .await
-        .map_err(|error| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error,
-                ErrorFormat::Claude,
-            )
-        })?;
+        } else {
+            None
+        };
+        let payload = prepare(&request, client_compaction);
+        if !transferred {
+            let tokens = state
+                .tokenizer
+                .estimate_kiro_payload(&payload)
+                .await
+                .map_err(count_error)? as u64;
+            break (original.unwrap_or(tokens), tokens);
+        }
+        let accounting = PreparedPayloadAccounting::new(&payload).map_err(count_error)?;
+        let tokens = accounting
+            .input_tokens(&state.tokenizer)
+            .await
+            .map_err(count_error)?;
+        if kiro_route::transfer_fits(
+            &state,
+            model,
+            crosslane_pool::failover::TransferSize {
+                input_tokens: tokens,
+                max_output_tokens: Some(request.max_tokens),
+                payload_bytes: accounting.bytes,
+            },
+        ) && initial_compaction_decision(
+            &state,
+            model,
+            tokens,
+            compact_trigger_tokens(request.context_management.as_ref()),
+            config.context.auto_compact_on_overflow,
+        )
+        .is_none()
+        {
+            break (original.unwrap_or(tokens), tokens);
+        }
+        // Generation declines this target before sending. Recount once on
+        // the original route, without acquiring a lease or running a summary.
+        policy.target = None;
+        policy.class.clear();
+        let source = state
+            .pool()
+            .preview_route(&route.mapped, &account_ids, &policy)
+            .await;
+        admit_preview(&source)?;
+        transferred = false;
+        normal.model_id = source.model;
+    };
+    let authorization_model = normal.model_id;
     let mut response = json!({"input_tokens":input_tokens});
     if has_context_edits {
         response["context_management"] = json!({
@@ -964,7 +1047,7 @@ async fn count_tokens_route(
         attempts: Vec::new(),
         duration_ms: started.elapsed().as_millis() as u64,
         status: 200,
-        input_tokens: input_tokens as u64,
+        input_tokens,
         output_tokens: 0,
         credits: 0.0,
         error: None,

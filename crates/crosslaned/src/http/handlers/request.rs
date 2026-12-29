@@ -1,24 +1,24 @@
 use super::kiro_route;
 use super::{
-    apply_context_management_edits, authenticate, claude_loaded_tools,
-    claude_pending_server_tool_uses, claude_to_kiro, claude_validation_error,
-    claude_web_tool_names, compact_history_for_limits, compact_target_from_maximum,
-    compact_trigger_tokens, context_maximum, enforce_claude_user_agent, enforce_codex_user_agent,
-    enforce_context, enforce_payload_budget, estimate_context_management_input_tokens,
-    estimated_credits, execute_upstream, initial_compaction_decision, is_claude_user_agent,
-    loaded_tool_bytes, loaded_tool_count, loaded_tool_names, logged_user_agent,
-    matches_type_family, nonstream_claude, nonstream_openai, normalize_compaction_boundary,
-    openai_to_kiro, openai_tool_identities, payload_metrics, prepare_kiro_payload,
-    prepare_upstream, prepend_attempt_logs, prepend_execute_error_attempts, reapply_compaction,
-    reserve_credits, resolved_compaction_decision, resume_tool_search_payload,
-    resume_web_search_payload, run_compaction, serialized_payload_bytes, stream,
-    tool_search_budget_with_compaction, upstream_error, upstream_overflow_compaction_decision,
-    validate_claude, validate_claude_generation, validate_openai, ApiError, AppState, Arc, Bytes,
-    ClaudeRequest, ClaudeServerEvent, ClaudeToolSearchCatalog, ClaudeWebSearchTrace,
-    CompactionDecision, CompactionReason, CompactionRequest, Duration, Engine, ErrorFormat,
-    ExecuteError, HeaderMap, Instant, IpAddr, OpenAiRequest, PreparedPayloadAccounting,
-    RequestDiagnostics, Response, ServiceHttpState, StatusCode, StreamContext, StreamExt,
-    StreamProtocol, TranslationOptions, UpstreamExecution, Url, Uuid, Value,
+    apply_context_management_edits, authenticate, claude_loaded_tools, claude_payload,
+    claude_pending_server_tool_uses, claude_validation_error, claude_web_tool_names,
+    compact_history_for_limits, compact_target_from_maximum, compact_trigger_tokens,
+    context_maximum, enforce_claude_user_agent, enforce_codex_user_agent, enforce_context,
+    enforce_payload_budget, estimate_context_management_input_tokens, estimated_credits,
+    execute_upstream, initial_compaction_decision, is_claude_user_agent, loaded_tool_bytes,
+    loaded_tool_count, loaded_tool_names, logged_user_agent, matches_type_family, nonstream_claude,
+    nonstream_openai, normalize_compaction_boundary, openai_to_kiro, openai_tool_identities,
+    payload_metrics, prepare_kiro_payload, prepare_upstream, prepend_attempt_logs,
+    prepend_execute_error_attempts, reapply_compaction, reserve_credits,
+    resolved_compaction_decision, resume_tool_search_payload, resume_web_search_payload,
+    run_compaction, serialized_payload_bytes, stream, tool_search_budget_with_compaction,
+    upstream_error, upstream_overflow_compaction_decision, validate_claude,
+    validate_claude_generation, validate_openai, ApiError, AppState, Arc, Bytes, ClaudeRequest,
+    ClaudeServerEvent, ClaudeToolSearchCatalog, ClaudeWebSearchTrace, CompactionDecision,
+    CompactionReason, CompactionRequest, Duration, Engine, ErrorFormat, ExecuteError, HeaderMap,
+    Instant, IpAddr, OpenAiRequest, PreparedPayloadAccounting, RequestDiagnostics, Response,
+    ServiceHttpState, StatusCode, StreamContext, StreamExt, StreamProtocol, TranslationOptions,
+    UpstreamExecution, Url, Uuid, Value,
 };
 use crosslane_core::provider::ProviderProtocol;
 use crosslane_translate::{
@@ -415,9 +415,7 @@ async fn handle_claude_route_inner(
             )
             .await?
     };
-    policy.prefer_long_shift |= request.messages.len() > 1
-        || !request.tools.is_empty()
-        || request.max_tokens >= super::DEFAULT_OUTPUT_TOKEN_ESTIMATE;
+    scope.apply_messages_constraints(&mut policy, &request);
     scope
         .admit(&admission_guard, &route.mapped, &policy)
         .await?;
@@ -564,19 +562,7 @@ async fn handle_claude_route_inner(
     options.additional_model_request_fields_schema = state
         .resolved_model_info(&route.mapped)
         .and_then(|model| model.additional_model_request_fields_schema);
-    let mut payload = claude_to_kiro(&request, &options);
-    #[cfg(feature = "crs")]
-    if !client_compaction {
-        super::super::crs::redaction_notice::strip_history(&mut payload, &state.redaction_notices);
-    }
-    payload.restore_summary_secrets = client_compaction;
-    if client_compaction {
-        crosslane_translate::prepare_compaction_source_history(&mut payload);
-        #[cfg(feature = "crs")]
-        if let Some(intent) = payload.model_request_intent.as_mut() {
-            intent.crs_native_summary = true;
-        }
-    }
+    let mut payload = claude_payload(&state, &request, &options, client_compaction);
     // Client-managed ToolSearch also uses deferred definitions, without a
     // proxy-managed server-tool catalog. Count them before catalog extraction.
     let deferred_tool_count = request
@@ -1024,7 +1010,7 @@ async fn handle_claude_route_inner(
         options.additional_model_request_fields_schema = state
             .resolved_model_info(&resolved_model)
             .and_then(|info| info.additional_model_request_fields_schema);
-        selected.payload = claude_to_kiro(&request, &options);
+        selected.payload = claude_payload(&state, &request, &options, false);
         prepare_kiro_payload(
             &mut selected.payload,
             "request-preparation",
