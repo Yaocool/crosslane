@@ -35,6 +35,10 @@ mod kiro_scheduling;
 #[path = "end_to_end/model_policy.rs"]
 mod model_policy;
 
+#[cfg(feature = "claude-code-auto-mode")]
+#[path = "end_to_end/claude_code_auto_mode.rs"]
+mod claude_code_auto_mode;
+
 #[path = "end_to_end/latency.rs"]
 mod latency;
 
