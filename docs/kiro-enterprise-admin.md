@@ -24,7 +24,7 @@ callers need access to the management socket or must run inside the container.
 | `profiles` | Verify AWS identity and list profiles in the selected region |
 | `scope` | Discover and validate the profile, Identity Center instance, application and identity store |
 | `users` | Directory users, activation times and monthly estimates, with application GROUP claims listed separately |
-| `summary` | Account counts and estimated monthly costs by plan and in total, without user details |
+| `summary` | Billable account counts and estimated monthly costs by plan and in total, without user details |
 | `list` | All application USER/GROUP claims, including pending plans |
 | `show <USER>` | Activation time, estimated monthly cost, direct subscriptions and currently inherited group subscriptions |
 | `add <USER> --plan <PLAN>` | Activate a direct subscription; reject an existing one |
@@ -185,7 +185,7 @@ Paths below are relative to `/admin/v1/kiro/enterprise`.
 | GET | `/profiles` | Verify the AWS caller and discover profiles in that account/region |
 | GET | `/scope` | Resolve/validate Profile, Identity Center instance, application and identity store |
 | GET | `/users` | Directory profiles, activation times, monthly estimates and direct claims, plus separate group claims |
-| GET | `/users/summary` | Only `data.summary`, with account counts and estimated costs by plan and in total |
+| GET | `/users/summary` | Only `data.summary`, with billable account counts and estimated costs by plan and in total |
 | GET | `/subscriptions` | All USER/GROUP claims for the application, including pending plans |
 | GET | `/users/{user}/subscription` | Subscription activation time, estimated monthly cost, direct claims and claims inherited through current group memberships |
 | POST | `/users/{user}/subscription` | Activate a direct USER subscription; existing direct claims return 409 |
@@ -228,39 +228,44 @@ access. Use `/users/{user}/subscription` (CLI `show`) for one user's direct and
 currently inherited claims. Missing directory names remain null; missing emails
 produce an empty array.
 
-Read `data.summary.total_accounts` from `/users/summary` for the number of users in the
-selected AWS identity store, including those without a subscription. Plans come from
-claims for the selected region and application.
+Read `data.summary.total_accounts` from `/users/summary` for the number of billable
+accounts in the selected AWS region and application.
 For Kiro accounts added to the current Crosslane instance, use
 `GET /admin/v1/accounts?provider=kiro` and read the pre-pagination `data.total`.
 
-`data.users[].activated_at` and `data.user.activated_at` give the current Kiro
-subscription's activation time in whole Unix seconds. CLI `users` and `show`
-display UTC. Crosslane matches active Kiro entries in `ListUserSubscriptions`
+`data.users[].activated_at` and `data.user.activated_at` give the activation time
+of the Kiro subscription used for the estimate in whole Unix seconds. CLI `users` and `show`
+display UTC. Crosslane matches `ACTIVE` or `CANCELLED` Kiro entries in `ListUserSubscriptions`
 by user ID, current plan and grant source, excluding records that explicitly
 belong to another profile. Only the selected tier's `activationDate` is used.
-Pending subscriptions and missing, future or conflicting dates for that tier yield `null`.
+Users with only `PENDING` subscriptions get `null`, as do users with missing,
+future or conflicting dates for the selected tier. After all subscription pages
+arrive, Crosslane uses a single UTC timestamp to validate activation dates and
+determine the billing month.
 Directory creation, last activity and assignment dates never supply this value.
 
+Crosslane treats null optional scope and grant source fields as absent.
 If AWS omits `aggregatedSubscriptionType`, only direct claims can match.
 For group-only access, the list reports an activation time only when the user's
 subscription record explicitly identifies the selected `applicationArn`. If AWS
 omits it, the list returns `null`. Use `/users/{user}/subscription` to verify
 group membership and look up the user's activation time.
 
-The optional lookup requires `user-subscriptions:ListUserSubscriptions`. If AWS
-denies this call or any page fails, `data.activation_lookup_error` contains a
-code such as `aws_access_denied`. Each user's activation time and cost are then `null`, and the
-user and claim data remain available. Successful lookups omit the error field.
+Looking up subscription status and activation time requires `user-subscriptions:ListUserSubscriptions`.
+If AWS denies this call or any page fails, `/users` and `/users/{user}/subscription` return
+an error code such as `aws_access_denied` in `data.activation_lookup_error`. Activation
+times and costs are then `null`, and user and claim data remain available.
+Successful lookups omit the error field.
 Failures in profile discovery, directory reads or application claims still fail
 the request.
 
 ### Estimated subscription fee for the current month
 
 `data.users[].estimated_monthly_cost_usd` and `data.user.estimated_monthly_cost_usd`
-give a per-user USD estimate for the current UTC month. Crosslane counts the
-matched active plan once per user. If the plan or activation time is uncertain,
-the value is `null`.
+give a per-user USD estimate for the current UTC month. Crosslane counts one
+plan per user. It estimates `CANCELLED` seats the same way as `ACTIVE` seats,
+without shortening the interval on cancellation. If the plan or activation
+time is uncertain, the value is `null`.
 
 For a new subscription, the estimate starts at activation or 00:00 UTC on the first of this month,
 whichever is later. It ends at 00:00 UTC on the first of next month. Multiply
@@ -280,8 +285,8 @@ change this month's estimate. The upgrade adjustment preserves AWS's `activated_
 The daemon records AWS-accepted direct upgrades in `kiro-upgrades.json` in its data
 directory. It stores only a combined hash of the scope and user ID, the target plan
 and acceptance time. Previews and failed requests do not create upgrade records.
-Both endpoints apply the full monthly price only when a record for this UTC month
-matches the active direct subscription and activation is no later than acceptance.
+Both endpoints apply the upgrade adjustment only when a record for this UTC month
+matches an `ACTIVE` or `CANCELLED` direct subscription and activation is no later than acceptance.
 A new assignment clears the corresponding record. Upgrades made through the AWS
 console, another installation or an older version may lack a record. In that case
 the estimate uses the activation timestamp and may be low if AWS reset it.
@@ -293,25 +298,37 @@ AWS independently. A successful summary response contains only `data.summary`.
 It excludes users, emails, group claims and scope details. The user list omits
 `summary`. The corresponding CLI commands are `subscription summary` and `subscription users`.
 
+The summary needs complete subscription status data to identify group subscriptions
+and exclude pending seats. If any page of `ListUserSubscriptions` fails, `/users/summary`
+returns an error without partial totals. Access denied returns HTTP 403
+(`aws_access_denied`). A repeated pagination token returns HTTP 502
+(`upstream_protocol_error`). If an older daemon returns directory totals, the CLI
+reports `unsupported_daemon` and asks you to upgrade `crosslaned`.
+
 | Field | Meaning |
 | --- | --- |
-| `total_accounts` | Directory users, counting each UserId once |
+| `total_accounts` | Billable users, counted once per UserId. Equals the sum of the per-plan `account_count` values |
 | `total_estimated_monthly_cost_usd` | Sum of per-user estimates rounded to cents for the current month |
 | `by_plan[]` | Each `plan` with its `account_count`, `estimated_monthly_cost_usd` and `unestimated_accounts` |
-| `unclassified_accounts` | Users with no subscription or no identifiable current plan, equal to the total less the sum of all plan counts |
-| `unestimated_accounts` | Users with a null estimate, including unclassified users |
+| `unestimated_accounts` | Users included in `total_accounts` whose estimated cost is `null` |
 
-When multiple active plans match in the same profile, Crosslane follows
-[Kiro enterprise billing](https://kiro.dev/docs/enterprise/billing/) and counts the
-highest tier once. An explicitly active higher direct grant takes precedence even
-if AWS currently returns only the lower group's activation record.
-If that tier has no reliable activation date, its account count
-still includes the user and the cost is `null`. When no active record matches,
-a unique current direct plan still counts. Pending changes and group principals
-do not add accounts. Each subtotal and the overall
-total sum known estimates only. Empty sets cost zero. A nonempty set with no
-known costs returns `null`. If `unestimated_accounts` is positive, call `/users` with
-the same scope to inspect user details and any `data.activation_lookup_error`.
+Crosslane compares direct grants explicitly marked `ACTIVE` or `CANCELLED` with
+matching user subscriptions in the same profile. Each user counts once at the
+highest tier. If that tier has no reliable activation date, the cost is `null`.
+For example, a user with active Power and cancelled Pro still counts toward
+Power even if AWS currently returns only the Pro activation date.
+Only when no tier is confirmed can direct grants without a status establish
+a single unambiguous plan. A matching direct subscription marked `PENDING` or
+another non-billable status excludes its grant from the calculation. A separate
+`ACTIVE` or `CANCELLED` subscription for that tier still counts once.
+
+`PENDING` subscriptions contribute neither plan counts nor costs. Users without
+a subscription, with only pending subscriptions or with no identifiable billable
+plan remain in `/users` and are excluded from the summary. Groups do not add accounts.
+Subtotals and the overall total include only known estimates. Empty sets cost zero.
+A nonempty set with no known costs returns `null`. If `unestimated_accounts`
+is positive, call `/users` with the same scope to inspect user details and
+any `data.activation_lookup_error`.
 
 ### Request and response examples
 
@@ -395,7 +412,6 @@ Cache-Control: no-store
     "summary": {
       "total_accounts": 1,
       "total_estimated_monthly_cost_usd": 50.0,
-      "unclassified_accounts": 0,
       "unestimated_accounts": 0,
       "by_plan": [
         {"plan": "pro", "account_count": 0, "estimated_monthly_cost_usd": 0.0, "unestimated_accounts": 0},
@@ -524,7 +540,7 @@ q:CreateAssignment
   -> sso:CreateApplicationAssignment
 ```
 
-User activation time queries also call `user-subscriptions:ListUserSubscriptions`.
+Activation time queries and billable account summaries use `user-subscriptions:ListUserSubscriptions`.
 See the [AWS Kiro subscription report sample](https://github.com/aws-samples/sample-kiro-subscription-report/blob/main/kiro_subscription_report.py)
 for the upstream response fields. Subscription changes do not require that call. The Kiro console additionally uses actions
 such as `sso-directory:SearchUsers`, `sso-directory:DescribeUsers` and
