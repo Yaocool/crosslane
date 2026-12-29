@@ -1123,7 +1123,7 @@ pub struct ConfigMigrateParams {
     pub dry_run: bool,
 }
 
-/// `config.migrate` 只返回文件路径及字段名，不包含配置内容。
+/// `config.migrate` 返回文件路径和变更摘要，不包含配置内容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigMigrateResult {
     pub config_file: String,
@@ -1135,6 +1135,9 @@ pub struct ConfigMigrateResult {
     pub added: Vec<String>,
     /// 调度参考仅以注释形式追加，不启用调度。
     pub scheduling_reference_added: bool,
+    /// 容量分流模板仅以注释形式追加，不启用分流。旧版服务不返回此字段。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capacity_reference_added: bool,
     pub needs_restart: Vec<String>,
 }
 
@@ -1406,7 +1409,7 @@ mod tests {
             let parsed: ConfigMigrateParams = serde_json::from_value(params.clone()).unwrap();
             assert_eq!(serde_json::to_value(parsed).unwrap(), params);
         }
-        let preview = json!({
+        let mut preview = json!({
             "config_file":"config.toml",
             "dry_run":true,
             "changed":true,
@@ -1416,6 +1419,12 @@ mod tests {
             "needs_restart":[]
         });
         let parsed: ConfigMigrateResult = serde_json::from_value(preview.clone()).unwrap();
+        assert!(!parsed.capacity_reference_added);
+        assert_eq!(serde_json::to_value(parsed).unwrap(), preview);
+
+        preview["capacity_reference_added"] = json!(true);
+        let parsed: ConfigMigrateResult = serde_json::from_value(preview.clone()).unwrap();
+        assert!(parsed.capacity_reference_added);
         assert_eq!(serde_json::to_value(parsed).unwrap(), preview);
     }
 

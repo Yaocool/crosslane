@@ -1,11 +1,14 @@
 use super::*;
 use crate::bootstrap::render_default_config;
 
+const SCHEDULING: &str = include_str!("../../../crosslane/tests/fixtures/scheduling.toml");
+
 fn migrate(raw: &str) -> Migration {
     let first = plan(raw).unwrap();
     let second = plan(&first.text).unwrap();
     assert_eq!(first.text, second.text);
     assert!(!second.scheduling_reference_added);
+    assert!(!second.capacity_reference_added);
     assert!(second.added.is_empty());
     assert!(equivalent(&checked(raw).unwrap(), &first.config).unwrap());
     first
@@ -17,6 +20,85 @@ fn default_template_needs_no_migration() {
     let result = migrate(&fresh);
     assert_eq!(result.text, fresh);
     assert!(!result.scheduling_reference_added);
+    assert!(!result.capacity_reference_added);
+    assert!(result.text.contains(CAPACITY_FAILOVER_TEMPLATE));
+    assert!(result.config.pool.untagged.is_none());
+    assert!(result.config.model_mapping.is_empty());
+}
+
+#[test]
+fn old_scheduling_example_gets_only_the_missing_capacity_reference() {
+    let old = r#"# [pool.untagged.claude.failover.partial]
+# mode = "off"
+# triggers = ["member_loss", "sustained_load"]
+# request_classes = ["stateless_text"]
+"#;
+    let raw = DEFAULT_CONFIG_TOML.replace(CAPACITY_FAILOVER_TEMPLATE, old);
+    let result = migrate(&raw);
+    assert!(result.added.is_empty());
+    assert!(!result.scheduling_reference_added);
+    assert!(result.capacity_reference_added);
+    assert_eq!(result.text, format!("{raw}\n{CAPACITY_FAILOVER_TEMPLATE}"));
+    assert!(result.config.pool.untagged.is_none());
+    assert!(result.config.model_mapping.is_empty());
+}
+
+#[test]
+fn edited_template_is_preserved_and_a_truncated_template_is_supplemented() {
+    let edited = DEFAULT_CONFIG_TOML.replace("# max_share = 1.0", "# max_share = 0.25");
+    assert_eq!(migrate(&edited).text, edited);
+    let truncated = edited.replace(
+        "# request_classes = [\"stateless_text\", \"claude_code\"]\n",
+        "",
+    );
+    let result = migrate(&truncated);
+    assert!(result.capacity_reference_added);
+    assert!(result.text.starts_with(&truncated));
+    assert!(result.text.ends_with(CAPACITY_FAILOVER_TEMPLATE));
+}
+
+#[test]
+fn template_detection_uses_tables_and_the_trigger_instead_of_the_heading() {
+    for name in ["untagged", "scheduling"] {
+        let raw = capacity_template(name)
+            .replace(
+                r#"triggers = ["capacity_shortage"]"#,
+                "triggers = [ # keep both\n#    'member_loss',\n#    'capacity_shortage',\n# ]",
+            )
+            .lines()
+            .skip(1)
+            .map(|line| format!("  {line}\r\n"))
+            .collect::<String>();
+        let result = migrate(&raw);
+        assert!(!result.capacity_reference_added);
+        assert!(result.scheduling_reference_added);
+        assert!(result.text.contains(&format!("# [pool.{name}]\r\n")));
+        assert_eq!(result.text.matches("capacity_shortage").count(), 1);
+    }
+    for incomplete in [
+        CAPACITY_FAILOVER_TEMPLATE.replace(
+            r#"triggers = ["capacity_shortage"]"#,
+            "triggers = ['member_loss'] # capacity_shortage",
+        ),
+        CAPACITY_FAILOVER_TEMPLATE.replace("[[model_mapping]]", "[model_mapping]"),
+        CAPACITY_FAILOVER_TEMPLATE.replace("pool.untagged.claude", "pool.scheduling.claude"),
+    ] {
+        let result = migrate(&incomplete);
+        assert!(result.capacity_reference_added);
+        assert!(result.text.ends_with(&capacity_template("scheduling")));
+    }
+}
+
+#[test]
+fn multiline_text_cannot_hide_a_missing_capacity_template() {
+    let raw = format!(
+        "[features]\nrequest_redaction_notice_text = '''\n{CAPACITY_FAILOVER_TEMPLATE}'''\n"
+    );
+    let result = migrate(&raw);
+    assert!(result.capacity_reference_added);
+    assert!(result
+        .text
+        .contains(&format!("'''\n{CAPACITY_FAILOVER_TEMPLATE}'''")));
 }
 
 #[test]
@@ -38,6 +120,10 @@ key = 'private-value' # key note
     assert!(result.config.pool.untagged.is_none());
     assert!(result.config.model_mapping.is_empty());
     assert!(result.scheduling_reference_added);
+    assert!(result.capacity_reference_added);
+    assert!(result
+        .text
+        .contains(&CAPACITY_FAILOVER_TEMPLATE.replace("pool.untagged.", "pool.scheduling.")));
     assert!(!result.added.iter().any(|p| p == "admin.socket"));
     assert!(result.text.contains("# [pool.scheduling]\n"));
     for line in raw.lines() {
@@ -87,6 +173,8 @@ fn old_and_new_spelling_keep_shorthand_and_never_double_apply_it() {
             assert!(applied.claude.failover.is_empty());
             assert!(result.config.model_mapping.is_empty());
             assert!(!result.scheduling_reference_added);
+            assert!(result.capacity_reference_added);
+            assert!(result.text.contains(&format!("# [pool.{name}.claude.failover.partial]")));
         }
     }
 }
@@ -110,8 +198,9 @@ fn dotted_inline_implicit_and_windows_files_keep_their_meaning() {
 
 #[test]
 fn existing_failover_and_tag_permissions_are_unchanged() {
-    let raw = include_str!("../../../crosslane/tests/fixtures/scheduling.toml");
+    let raw = SCHEDULING;
     let result = migrate(raw);
+    assert!(result.capacity_reference_added);
     assert_eq!(
         result
             .config
@@ -137,6 +226,151 @@ fn existing_failover_and_tag_permissions_are_unchanged() {
         next["pool"]["untagged"]["transfer_target"],
         old["pool"]["untagged"]["transfer_target"]
     );
+}
+
+#[test]
+fn fill_only_capacity_rules_and_their_budgets_without_extending_permissions() {
+    let raw = SCHEDULING
+        .replace("pool.untagged", "pool.scheduling")
+        .replace(
+            r#"triggers = ["member_loss"]"#,
+            r#"triggers = ["capacity_shortage"] # keep"#,
+        )
+        .replace(
+            "max_share = 0.75",
+            "max_share = 0.75\nmax_inflight = 7 # per rule",
+        )
+        .replace("max_idle_ms = 10000\n", "")
+        .replace(
+            r#"target_models = ["gpt-5.6-sol"]"#,
+            r#"target_models = ["kiro/gpt-5.6-sol"]"#,
+        );
+    let result = migrate(&raw);
+    assert!(!result.capacity_reference_added);
+    assert!(result
+        .text
+        .contains(r#"triggers = ["capacity_shortage"] # keep"#));
+    assert!(result.text.contains("max_inflight = 7 # per rule"));
+    assert!(result
+        .added
+        .iter()
+        .any(|path| path == "pool.scheduling.claude.failover.1.partial.request_classes"));
+    let old: Value = raw.parse().unwrap();
+    let next: Value = result.text.parse().unwrap();
+    let before = &old["pool"]["scheduling"];
+    let after = &next["pool"]["scheduling"];
+    assert_eq!(
+        after["claude"]["failover"][0],
+        before["claude"]["failover"][0]
+    );
+    assert_eq!(after["transfer_target"][1], before["transfer_target"][1]);
+    let rule = &after["claude"]["failover"][1];
+    assert_eq!(rule["enabled"].as_bool(), Some(true));
+    assert_eq!(rule["partial"]["max_share"].as_float(), Some(0.75));
+    assert_eq!(
+        rule["partial"]["request_classes"],
+        Value::try_from(["stateless_text"]).unwrap()
+    );
+    assert_eq!(rule["partial"]["hold_seconds"].as_integer(), Some(15));
+    assert_eq!(rule["quality"]["max_idle_ms"].as_integer(), Some(0));
+    assert_eq!(
+        after["transfer_target"][0]["max_inflight"].as_integer(),
+        Some(20)
+    );
+    assert_eq!(
+        after["transfer_target"][0]["starts_per_second"].as_integer(),
+        Some(5)
+    );
+}
+
+#[test]
+fn inline_capacity_rule_keeps_explicit_classes_and_shorthand() {
+    let (_, resources) = SCHEDULING.split_once("[[model_mapping]]").unwrap();
+    let raw = format!(
+        r#"
+[pool.untagged]
+failover = "overflow"
+transfer_target = [{{model = "gpt-5.6-sol", max_inflight = 8}}]
+[pool.untagged.claude]
+failover = [
+    {{ name = "first", enabled = false, service_ids = ["svc"], api_key_ids = ["ak"], source_models = ["claude-opus-5"], target_mapping = "to-sol", partial = {{ triggers = ["capacity_shortage"], request_classes = ['claude_code'], max_share = 0.35 }} }}, # keep
+]
+[[model_mapping]]{resources}"#
+    );
+    let result = migrate(&raw);
+    // No quality approval was configured. Supply it only in the example.
+    assert!(result.capacity_reference_added);
+    let off = migrate(&raw.replace("failover = \"overflow\"", "failover = \"off\""));
+    let restored = off
+        .text
+        .replace("failover = \"off\"", "failover = \"overflow\"");
+    assert!(equivalent(&result.config, &checked(&restored).unwrap()).unwrap());
+    assert!(result.text.contains("request_classes = ['claude_code']"));
+    assert!(result.text.contains("# keep"));
+    let doc: Value = result.text.parse().unwrap();
+    let policy = &doc["pool"]["untagged"];
+    let rule = &policy["claude"]["failover"][0];
+    assert_eq!(rule["enabled"].as_bool(), Some(false));
+    assert_eq!(rule["when"].as_str(), Some("never"));
+    assert!(rule.get("quality").is_none());
+    assert!(rule["partial"].get("mode").is_none());
+    assert_eq!(rule["partial"]["max_share"].as_float(), Some(0.35));
+    assert_eq!(rule["partial"]["max_inflight"].as_integer(), Some(50));
+    assert_eq!(
+        policy["transfer_target"][0]["max_inflight"].as_integer(),
+        Some(8)
+    );
+    assert_eq!(
+        policy["transfer_target"][0]["fast_window_seconds"].as_integer(),
+        Some(10)
+    );
+}
+
+#[test]
+fn capacity_budget_is_never_created_or_duplicated_from_shorthand() {
+    let (_, rules) = SCHEDULING
+        .split_once("[[pool.untagged.claude.failover]]")
+        .unwrap();
+    let rules = rules.replace(
+        r#"triggers = ["member_loss"]"#,
+        r#"triggers = ["capacity_shortage"]"#,
+    );
+    for fallback in ["", "fallback_model = 'gpt-5.6-sol'"] {
+        let raw = format!("[pool.untagged]\n{fallback}\n[[pool.untagged.claude.failover]]{rules}");
+        let result = migrate(&raw);
+        assert_eq!(result.capacity_reference_added, fallback.is_empty());
+        let doc: Value = result.text.parse().unwrap();
+        assert!(doc["pool"]["untagged"].get("transfer_target").is_none());
+    }
+}
+
+#[test]
+fn positional_arrays_accepted_by_the_loader_are_preserved_during_migration() {
+    let (_, resources) = SCHEDULING.split_once("[[model_mapping]]").unwrap();
+    let rule = r#"name = "capacity"
+service_ids = ["svc"]
+api_key_ids = ["ak"]
+source_models = ["claude-opus-5"]
+target_mapping = "to-sol""#;
+    let positional = r#"partial = ["overflow", ["capacity_shortage"]]"#;
+    let named = r#"partial = { mode = "overflow", triggers = ["capacity_shortage"] }"#;
+    for (target, partial) in [
+        (r#"{model = "gpt-5.6-sol"}"#, positional),
+        (r#"["kiro", "gpt-5.6-sol"]"#, named),
+    ] {
+        let raw = format!(
+            "[pool.scheduling]\ntransfer_target = [{target}]\n[[pool.scheduling.claude.failover]]\n{rule}\n{partial}\nquality = {{accepted = false}}\n[[model_mapping]]{resources}"
+        );
+        let result = migrate(&raw);
+        assert!(result.capacity_reference_added);
+        if partial == positional {
+            assert!(result.text.contains(positional));
+        } else {
+            assert!(result
+                .text
+                .contains(&format!("transfer_target = [{target}]")));
+        }
+    }
 }
 
 #[test]

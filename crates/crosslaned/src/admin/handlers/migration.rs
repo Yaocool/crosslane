@@ -56,10 +56,11 @@ async fn migrate(state: &AppState, dry_run: bool) -> Result<ConfigMigrateResult>
         backup_file: None,
         added: migration.added,
         scheduling_reference_added: migration.scheduling_reference_added,
+        capacity_reference_added: migration.capacity_reference_added,
         needs_restart: restart.into_iter().map(String::from).collect(),
     };
-    // Migration adds only redundant defaults. Never apply pending edits or
-    // force an unapproved tag, provider or route change during a rollback.
+    // Migration adds only redundant defaults and comments. Never apply pending
+    // edits or force an unapproved tag, provider or route change during a rollback.
     ensure!(
         equivalent(&running, &next)?,
         "磁盘存在尚未生效的配置，请先核对并重载，迁移不会代为启用这些改动"
