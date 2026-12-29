@@ -41,6 +41,16 @@ pub(super) async fn ensure_supported(
     if schema < 1 {
         bail!("当前 daemon 不支持无标签轮换与目标组映射。请先升级 crosslaned 再发布配置");
     }
+    if schema < 6
+        && config.pool.untagged.as_ref().is_some_and(|p| {
+            p.claude
+                .failover
+                .iter()
+                .any(|rule| rule.partial.includes_claude_code())
+        })
+    {
+        bail!("当前 daemon 不支持 Claude Code 工具和历史消息分流，请先升级 crosslaned");
+    }
     if schema < 5 && config.pool.untagged.is_some() {
         let doc = raw.parse::<toml::Value>()?;
         if ["scheduling", "untagged"].iter().any(|table| {
@@ -693,6 +703,7 @@ pub(super) fn preview_config(config: &Config) -> Option<Value> {
             "name": f.name, "service_ids": f.service_ids, "api_key_ids": f.api_key_ids,
             "source_models": f.source_models, "target": target, "state":state,
             "when": f.when, "partial":f.partial.mode,
+            "request_classes":f.partial.request_classes,
             "triggers":f.partial.triggers, "allow_zero_on_duty":f.partial.allow_zero_on_duty,
             "max_share": f.partial.max_share, "max_inflight":f.partial.max_inflight,
             "approved_cost_ratio":f.approved_quality().map(|q|q.cost_ratio),
@@ -880,7 +891,7 @@ pub(super) fn render_preview_config(preview: &Value) -> String {
             "    服务 {}  Key ID {}  源模型 {}\n\
              全组 {}  已核准费用比 {}\n\
              部分分流 {}  部分转入比例上限 {}  部分转入并发上限 {}\n\
-             触发条件 {}  允许零名额分流 {}\n",
+             触发条件 {}  允许零名额分流 {}  请求类型 {}\n",
             list("service_ids"),
             list("api_key_ids"),
             list("source_models"),
@@ -891,6 +902,7 @@ pub(super) fn render_preview_config(preview: &Value) -> String {
             text(&rule["max_inflight"]),
             list("triggers"),
             text(&rule["allow_zero_on_duty"]),
+            list("request_classes"),
         ));
     }
     out.push_str("用 crosslane pool --provider kiro --model <模型> --explain 核对当前可用容量。\n");

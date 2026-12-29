@@ -697,7 +697,7 @@ pub struct FailoverConfig {
     /// Permit one real, eligible request after passive health evidence has expired.
     pub allow_recovery_probe: bool,
     pub partial: PartialFailoverConfig,
-    /// Explicit approval for stateless text, using an independently verified target.
+    /// Explicit approval for the configured request classes on a verified target.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quality: Option<FailoverQualityConfig>,
     /// Explicitly limit this rule to untagged accounts when a service mixes scopes.
@@ -798,6 +798,28 @@ impl Default for PartialFailoverConfig {
 }
 
 impl PartialFailoverConfig {
+    pub fn includes_claude_code(&self) -> bool {
+        self.request_classes
+            .iter()
+            .any(|name| name == "claude_code")
+    }
+
+    /// The wire classifier also labels samples by protocol and size. Only
+    /// known labels can opt into a rule, including after a policy reload.
+    pub fn allows_request_class(&self, class: &str) -> bool {
+        let Some((kind, "short" | "medium" | "long")) = class.split_once(':') else {
+            return false;
+        };
+        match kind {
+            "messages" | "chat" | "responses" => self
+                .request_classes
+                .iter()
+                .any(|name| name == "stateless_text"),
+            "claude_code" => self.includes_claude_code(),
+            _ => false,
+        }
+    }
+
     /// Only an explicitly approved deficit trigger can outlive full takeover.
     pub fn permits_resume(&self) -> bool {
         self.resume_after_full

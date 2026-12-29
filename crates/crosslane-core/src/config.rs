@@ -2846,7 +2846,7 @@ quota_error_threshold = 50
 # allow_empty_start = false          # 纯备用启动需显式批准
 # allow_recovery_probe = false       # 无可比实时样本时，是否允许受限的真实业务验证
 
-# 仅在完成同类无状态文本的质量、费用和能力验收后才能开放。
+# 仅在完成所选请求类型的质量、费用和能力验收后才能开放。
 # cost_ratio 是已核准的目标与源价格比上界，时限和比例须按实测填写。
 # [pool.untagged.claude.failover.quality]
 # accepted = false
@@ -2862,6 +2862,7 @@ quota_error_threshold = 50
 # triggers = ["member_loss", "sustained_load"]
 # allow_zero_on_duty = false         # 仅有可信同型号大池资格的局部缺班
 # resume_after_full = false         # 预先明确批准后才可接续同型号的实际缺口
+# 在 triggers 中启用 "capacity_shortage" 后，可在下方追加 "claude_code" 允许客户端工具和多轮历史补缺。
 # request_classes = ["stateless_text"]
 # max_share = 1.0                   # 部分分流占源需求的准入比例上限
 # max_inflight = 50                 # 规则合计的部分分流上限，非 GPT 单号上限

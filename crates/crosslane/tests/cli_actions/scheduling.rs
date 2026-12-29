@@ -977,6 +977,42 @@ async fn estimated_large_demand_reports_both_shared_limits_and_unclipped_stock()
 }
 
 #[tokio::test]
+async fn claude_code_request_class_requires_schema_six_before_writing() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("config.toml");
+    let raw = POLICY.replace(
+        r#"triggers = ["member_loss"]"#,
+        "triggers = ['capacity_shortage']\nrequest_classes = ['stateless_text', 'claude_code']",
+    );
+    fs::write(&file, &raw).unwrap();
+    let (out, _) = run_human(&["config", "validate", file.to_str().unwrap()], vec![]).await;
+    assert_success(&out);
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("stateless_text, claude_code"));
+    let args = ["pool", "scheduling", "observe"];
+    let (out, requests) = run(
+        &args,
+        vec![config_path(&file), json!({"scheduling_schema":5})],
+    )
+    .await;
+    assert!(!out.status.success());
+    assert_eq!(methods(&requests), [method::CONFIG_PATH, method::POOL]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), raw);
+    let mut replies = reload_results(&file);
+    replies[1] = json!({"scheduling_schema":6});
+    let (out, _) = run(&args, replies).await;
+    assert_success(&out);
+    let saved: Config = toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        saved.pool.untagged.unwrap().claude.failover[1]
+            .partial
+            .request_classes,
+        ["stateless_text", "claude_code"]
+    );
+}
+
+#[tokio::test]
 async fn catalog_pacing_requires_v5_before_writing_either_policy_format() {
     let workspace = tempfile::tempdir().unwrap();
     let file = workspace.path().join("config.toml");

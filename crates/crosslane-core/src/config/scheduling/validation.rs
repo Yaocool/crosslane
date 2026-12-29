@@ -734,10 +734,22 @@ fn validate_partial(field: &str, f: &FailoverConfig, load: &SustainedLoadConfig)
             return invalid_config(format!("{field}.quality"), "require bounded timeouts, a success rate in [0, 1] and a finite non-negative cost_ratio");
         }
     }
-    if p.request_classes != ["stateless_text"] {
+    if p.request_classes.is_empty()
+        || !unique_ids(&p.request_classes)
+        || !p
+            .request_classes
+            .iter()
+            .all(|name| matches!(name.as_str(), "stateless_text" | "claude_code"))
+    {
         return invalid_config(
             format!("{field}.partial.request_classes"),
-            "only [\"stateless_text\"] is supported",
+            "choose one or both of stateless_text and claude_code without duplicates",
+        );
+    }
+    if p.includes_claude_code() && !p.triggers.contains(&PartialTrigger::CapacityShortage) {
+        return invalid_config(
+            format!("{field}.partial.request_classes"),
+            "claude_code requires the capacity_shortage trigger",
         );
     }
     if p.mode != PartialMode::Off && p.triggers.is_empty()

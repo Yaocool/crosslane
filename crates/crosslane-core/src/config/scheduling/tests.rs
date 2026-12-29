@@ -792,6 +792,31 @@ fn unknown_routing_selectors_are_not_echoed() {
 }
 
 #[test]
+fn claude_code_overflow_requires_explicit_class_and_capacity_trigger() {
+    let mut cfg = config();
+    let rule = &mut cfg.pool.untagged.as_mut().unwrap().claude.failover[0];
+    assert!(rule.partial.allows_request_class("messages:medium"));
+    assert!(!rule.partial.allows_request_class("claude_code:long"));
+    rule.partial.request_classes.push("claude_code".into());
+    invalid(&cfg, ".partial.request_classes");
+    let rule = &mut cfg.pool.untagged.as_mut().unwrap().claude.failover[0];
+    rule.partial.triggers.push(PartialTrigger::CapacityShortage);
+    cfg.validate().unwrap();
+    let rule = &mut cfg.pool.untagged.as_mut().unwrap().claude.failover[0];
+    rule.partial.request_classes = vec!["claude_code".into()];
+    assert!(rule.partial.allows_request_class("claude_code:long"));
+    assert!(!rule.partial.allows_request_class("messages:short"));
+    assert!(!rule.partial.allows_request_class("claude_code:unknown"));
+    cfg.validate().unwrap();
+    for classes in [vec![], vec!["claude_code".into(), "claude_code".into()]] {
+        cfg.pool.untagged.as_mut().unwrap().claude.failover[0]
+            .partial
+            .request_classes = classes;
+        invalid(&cfg, ".partial.request_classes");
+    }
+}
+
+#[test]
 fn partial_permissions_cannot_expand_into_a_different_trigger_or_class() {
     let base = config();
     let check = |field: &str, change: fn(&mut FailoverConfig)| {
