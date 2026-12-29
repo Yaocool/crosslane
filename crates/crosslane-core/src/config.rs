@@ -2522,8 +2522,12 @@ fn validate_provider_scope(
     Ok(())
 }
 
+/// 新安装与升级共用的容量分流模板。占位 ID 只能用于注释，不能写入有效规则。
+pub const CAPACITY_FAILOVER_TEMPLATE: &str = include_str!("config/capacity_failover.toml");
+
 /// 首次运行写入的默认配置，每个字段附说明。
-pub const DEFAULT_CONFIG_TOML: &str = r#"# ============================================================================
+pub const DEFAULT_CONFIG_TOML: &str = concat!(
+    r#"# ============================================================================
 # crosslane 配置文件
 # ============================================================================
 #
@@ -2887,72 +2891,7 @@ quota_error_threshold = 50
 # backoff_max_seconds = 120
 # recovery_reset_seconds = 120
 
-# 以下仅适用于经过业务核验的条件分流。按真实目标共用一份转入上限。
-# [[pool.untagged.transfer_target]]
-# provider = "kiro"
-# model = "gpt-5.6-sol"
-# max_inflight = 50
-# starts_per_second = 5
-# start_burst = 50
-# fast_window_seconds = 10
-# fast_failure_count = 3
-# fast_failure_identities = 2
-# slow_count = 3
-# slow_fraction = 0.25
-# slow_windows = 2
-# healthy_windows = 3
-
-# 限单个 Kiro 目标。请先创建非 Claude 映射，并填写真实的服务、Key 和 Claude 型号。
-# [[pool.untagged.claude.failover]]
-# name = "claude-to-sol"
-# enabled = false
-# untagged_only = false
-# service_ids = ["svc_example"]
-# api_key_ids = ["ak_example"]
-# source_models = ["claude-opus-5", "claude-sonnet-5"]
-# when = "claude_group_empty"
-# target_mapping = "sol-non-claude"
-# absence_recheck_seconds = 5
-# max_round_seconds = 60
-# recovery_stable_seconds = 120
-# recovery_grace_seconds = 300
-# allow_empty_start = false          # 纯备用启动需显式批准
-# allow_recovery_probe = false       # 无可比实时样本时，是否允许受限的真实业务验证
-
-# 仅在完成所选请求类型的质量、费用和能力验收后才能开放。
-# cost_ratio 是已核准的目标与源价格比上界，时限和比例须按实测填写。
-# [pool.untagged.claude.failover.quality]
-# accepted = false
-# max_ttft_ms = 0
-# max_idle_ms = 0
-# max_duration_ms = 0
-# min_success_rate = 0.0
-# cost_ratio = 0.0
-
-# [pool.untagged.claude.failover.partial]
-# safe_on_hold = false
-# mode = "off"                 # off / observe / overflow / adaptive
-# triggers = ["member_loss", "sustained_load"]
-# allow_zero_on_duty = false         # 仅有可信同型号大池资格的局部缺班
-# resume_after_full = false         # 预先明确批准后才可接续同型号的实际缺口
-# 在 triggers 中启用 "capacity_shortage" 后，可在下方追加 "claude_code" 允许客户端工具和多轮历史补缺。
-# request_classes = ["stateless_text"]
-# max_share = 1.0                   # 部分分流占源需求的准入比例上限
-# max_inflight = 50                 # 规则合计的部分分流上限，非 GPT 单号上限
-# target_utilization = 0.80
-# hold_seconds = 15
-# increase_every_seconds = 5
-# increase_by = 2
-# recover_seconds = 60
-# decrease_every_seconds = 5
-# decrease_by = 2
-# max_extra_ttft_ms = 200
-# max_extra_cost_ratio = 0.0        # 同等预算，不接受预计溢价
-# min_quality_samples = 100
-# quality_window_seconds = 300
-# retry_ratio = 0.05
-# retry_window_seconds = 60
-# max_retries_per_request = 1
+# 可选的 Claude 容量分流配置见下方模型映射后的完整模板，默认关闭。
 
 # ----------------------------------------------------------------------------
 # Kiro 协议转换与工具功能
@@ -3297,6 +3236,9 @@ login_timeout_secs = 120
 # range 的结束时间（Unix 毫秒）。
 # end_at = 1787673600000
 
+"#,
+    include_str!("config/capacity_failover.toml"),
+    r#"
 # ----------------------------------------------------------------------------
 # Webhook 告警目标（可重复数组，默认为空）
 # ----------------------------------------------------------------------------
@@ -3325,7 +3267,8 @@ login_timeout_secs = 120
 # telegram_chat_id = "123456789"
 # custom JSON/文本模板；支持 {{event}}、{{title}}、{{message}} 占位符。
 # custom_template = '{"event":"{{event}}","title":"{{title}}","message":"{{message}}"}'
-"#;
+"#
+);
 
 #[cfg(test)]
 mod tests;

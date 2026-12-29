@@ -383,6 +383,50 @@ fn commented_rotation_example_matches_the_opt_in_defaults() {
 }
 
 #[test]
+fn capacity_template_is_complete_and_disabled_even_with_valid_bindings() {
+    assert!(DEFAULT_CONFIG_TOML.contains(CAPACITY_FAILOVER_TEMPLATE));
+    let template = CAPACITY_FAILOVER_TEMPLATE
+        .lines()
+        .map(|line| line.strip_prefix("# ").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let raw = format!(
+        r#"{template}
+[[api_key]]
+id = "ak_example"
+name = "test"
+key = "test-only"
+[[proxy_service]]
+id = "svc_example"
+name = "test"
+host = "127.0.0.1"
+port = 6201
+api_key_ids = ["ak_example"]
+"#
+    );
+    let config: Config = toml::from_str(&raw).unwrap();
+    config.validate().unwrap();
+    let policy = config.pool.untagged.unwrap();
+    assert_eq!(policy.transfer_target.len(), 1);
+    assert_eq!(policy.claude.failover.len(), 1);
+    let rule = &policy.claude.failover[0];
+    assert!(!rule.enabled);
+    assert_eq!(rule.when, FailoverWhen::Never);
+    assert!(!rule.quality.as_ref().unwrap().accepted);
+    assert_eq!(rule.partial.mode, PartialMode::Off);
+    assert_eq!(rule.partial.triggers, [PartialTrigger::CapacityShortage]);
+    assert_eq!(
+        rule.partial.request_classes,
+        ["stateless_text", "claude_code"]
+    );
+    assert_eq!(config.model_mapping.len(), 1);
+    let mapping = &config.model_mapping[0];
+    assert!(!mapping.enabled);
+    assert_eq!(mapping.name, rule.target_mapping);
+    assert_eq!(mapping.target_models[0], policy.transfer_target[0].model);
+}
+
+#[test]
 fn endpoint_preference_defaults_to_runtime_and_preserves_explicit_choices() {
     let existing: Config =
         toml::from_str("[upstream]\nagent_mode = \"spec\"\n").expect("existing configuration");
