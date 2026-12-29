@@ -1,4 +1,4 @@
-//! Short-lived progress for manual Kiro device logins. The task registry never
+//! Short-lived progress for Kiro device logins. The task registry never
 //! owns OIDC secrets. Only the polling future can exchange a grant or save it.
 
 use std::collections::HashMap;

@@ -20,6 +20,7 @@ pub(super) async fn handle_capabilities(state: &Arc<AppState>) -> Handled {
     to_value(json!({
         "schema_version": 2,
         "copilot_headless_device_flow": cfg!(feature = "sso"),
+        "kiro_headless_device_flow": cfg!(feature = "sso"),
         "claude_code_auto_mode": cfg!(feature = "claude-code-auto-mode"),
         "rpc_versions": [1, 2],
         "provider_kinds": descriptors.iter().map(|provider| provider.kind.as_str()).collect::<BTreeSet<_>>(),

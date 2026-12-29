@@ -1,4 +1,4 @@
-//! Kiro's manual device flow is independent of the Chromium SSO feature.
+//! Kiro device authorization, with optional daemon-side Chromium sign-in.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::super::{accounts, Handled};
 use crate::providers::kiro_login::{Login, Phase};
-use crate::sso::device::{self, Failure, Grant};
+use crate::sso::device::{self, Failure, Grant, Mode};
 use crate::state::AppState;
 
 #[derive(Deserialize)]
@@ -22,6 +22,13 @@ struct Start {
     start_url: Option<String>,
     region: String,
     email: Option<String>,
+    browser: Option<BrowserCredentials>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserCredentials {
+    password: String,
 }
 
 fn email(value: &str) -> Result<String, RpcError> {
@@ -39,10 +46,19 @@ fn email(value: &str) -> Result<String, RpcError> {
 pub(crate) async fn start(state: &Arc<AppState>, params: Value) -> Handled {
     let input: Start = serde_json::from_value(params)
         .map_err(|_| RpcError::bad_params("invalid Kiro device login parameters"))?;
-    if input.provider != "kiro" || input.auth != "device-flow" {
+    if input.provider != "kiro" {
         return Err(RpcError::bad_params("expected Kiro device-flow login"));
     }
     let expected = input.email.as_deref().map(email).transpose()?;
+    match (input.auth.as_str(), &input.browser) {
+        ("device-flow", None) => {}
+        ("device-flow-headless", Some(browser)) if expected.is_some() && !browser.password.is_empty() => {
+            if !cfg!(feature = "sso") {
+                return Err(RpcError::bad_params("Kiro headless device login requires a daemon built with SSO browser support"));
+            }
+        }
+        _ => return Err(RpcError::bad_params("Kiro device-flow-headless requires an email and browser password; manual device-flow does not accept a password")),
+    }
     if let Some(address) = &expected {
         if state.with_accounts(|store| store.find(address).is_some()) {
             return Err(RpcError::bad_params(format!(
@@ -72,10 +88,24 @@ pub(crate) async fn start(state: &Arc<AppState>, params: Value) -> Handled {
         .map_err(RpcError::bad_params)?;
     let login = state.providers.kiro_logins.create(&state.shutdown)?;
     let mut result = login.status();
-    result["challenge"] = json!(challenge);
+    let mode = match input.browser {
+        #[cfg(feature = "sso")]
+        Some(browser) => Mode::Headless {
+            challenge,
+            email: expected.clone().expect("validated browser email"),
+            password: browser.password,
+            timeout: Duration::from_secs(state.config.current().sso.login_timeout_secs),
+        },
+        #[cfg(not(feature = "sso"))]
+        Some(_) => unreachable!("browser support checked before starting OIDC"),
+        None => {
+            result["challenge"] = json!(challenge);
+            Mode::Manual
+        }
+    };
     let state = Arc::clone(state);
     tokio::spawn(async move {
-        let phase = run(&state, &login, grant, expected)
+        let phase = run(&state, &login, grant, mode, expected)
             .await
             .unwrap_or_else(|error| Phase::Failed {
                 error: error.message,
@@ -96,18 +126,23 @@ async fn run(
     state: &Arc<AppState>,
     login: &Login,
     grant: Grant,
+    mode: Mode,
     expected: Option<String>,
 ) -> Result<Phase, RpcError> {
     let builder_id = grant.builder_id;
-    let credentials = tokio::select! {
-        _ = login.cancelled.cancelled() => return Ok(Phase::Cancelled),
-        result = grant.authorize() => match result {
-            Ok(credentials) => credentials,
-            Err(Failure::Expired) => return Ok(Phase::Expired),
-            Err(Failure::Denied) => return Ok(Phase::Denied),
-            Err(Failure::InvalidClient) => return Err(RpcError::internal("AWS device login client expired or is invalid")),
-            Err(Failure::Failed) => return Err(RpcError::internal("AWS device token exchange failed")),
+    let credentials = match grant.authorize(mode, &login.cancelled).await {
+        Ok(credentials) => credentials,
+        Err(Failure::Cancelled) => return Ok(Phase::Cancelled),
+        Err(Failure::Expired) => return Ok(Phase::Expired),
+        Err(Failure::Denied) => return Ok(Phase::Denied),
+        Err(Failure::InvalidClient) => {
+            return Err(RpcError::internal(
+                "AWS device login client expired or is invalid",
+            ))
         }
+        Err(Failure::Failed) => return Err(RpcError::internal("AWS device token exchange failed")),
+        #[cfg(feature = "sso")]
+        Err(Failure::Browser(message)) => return Err(RpcError::internal(message)),
     };
     // The device code is consumed. Keep the credentials only in this future
     // while discovering profiles and (if necessary) waiting for a choice.

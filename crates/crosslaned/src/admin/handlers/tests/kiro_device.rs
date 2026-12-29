@@ -87,6 +87,7 @@ fn params() -> Value {
 async fn call(state: &Arc<AppState>, name: &str, params: Value) -> Value {
     let result = expect_ok(dispatch(state, Request::new(1, name, params)).await);
     for secret in [
+        "browser-private",
         "device-private",
         "test-secret",
         "access-private",
@@ -95,6 +96,65 @@ async fn call(state: &Arc<AppState>, name: &str, params: Value) -> Value {
         assert!(!result.to_string().contains(secret));
     }
     result
+}
+
+#[tokio::test]
+async fn headless_device_login_requires_pinned_email_and_private_browser_password() {
+    let (_dir, state, server) = fixture().await;
+    let support = call(&state, method::V2_CAPABILITIES, json!({})).await;
+    assert_eq!(support["kiro_headless_device_flow"], cfg!(feature = "sso"));
+    let input = json!({
+        "provider":"kiro", "region":"eu-west-1", "auth":"device-flow-headless",
+        "email":"user@example.com", "browser":{"password":"browser-private"},
+    });
+    for (key, value) in [
+        ("email", Value::Null),
+        ("email", json!("invalid")),
+        ("auth", json!("device-flow")),
+        ("browser", Value::Null),
+        ("browser", json!({"password":""})),
+        (
+            "browser",
+            json!({"password":"browser-private","other":"field"}),
+        ),
+        ("browser", json!({"password":{"secret":"browser-private"}})),
+    ] {
+        let mut invalid = input.clone();
+        invalid[key] = value;
+        let response = dispatch(&state, Request::new(1, method::V2_LOGIN_START, invalid)).await;
+        assert!(matches!(response, Response::Err { .. }));
+        assert!(!serde_json::to_string(&response)
+            .unwrap()
+            .contains("browser-private"));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    #[cfg(not(feature = "sso"))]
+    {
+        let response = dispatch(&state, Request::new(1, method::V2_LOGIN_START, input)).await;
+        assert!(
+            matches!(response, Response::Err { error, .. } if error.message.contains("SSO browser support"))
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+    #[cfg(feature = "sso")]
+    {
+        // Cancel on the current-thread runtime before the background task runs.
+        let result = call(&state, method::V2_LOGIN_START, input).await;
+        assert!(result.get("challenge").is_none());
+        assert!(!result.to_string().contains("ABCD-EFGH"));
+        let task = json!({"provider":"kiro", "task_id":result["id"]});
+        assert_eq!(
+            call(&state, method::V2_LOGIN_CANCEL, task.clone()).await["status"],
+            "cancelled"
+        );
+        assert_eq!(progress(&state, &task).await["status"], "cancelled");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests
+            .iter()
+            .all(|r| !String::from_utf8_lossy(&r.body).contains("browser-private")));
+    }
+    assert!(state.with_accounts(|store| store.is_empty()));
 }
 
 async fn start(state: &Arc<AppState>, params: Value) -> Value {

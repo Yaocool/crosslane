@@ -1,4 +1,4 @@
-//! IAM Identity Center login. Only the authorization-code flow needs Chromium.
+//! IAM Identity Center login. Manual device authorization works without Chromium.
 
 pub(crate) mod device;
 

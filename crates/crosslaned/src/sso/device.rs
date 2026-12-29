@@ -4,6 +4,7 @@ use reqwest::Client;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::time::{sleep, timeout_at, Instant};
+use tokio_util::sync::CancellationToken;
 
 use super::{now_secs, AuthMethod, Credentials, Duration, Registration, TokenResponse, Url};
 
@@ -30,6 +31,17 @@ pub(crate) struct Challenge {
     interval_secs: u64,
 }
 
+pub(crate) enum Mode {
+    Manual,
+    #[cfg(feature = "sso")]
+    Headless {
+        challenge: Challenge,
+        email: String,
+        password: String,
+        timeout: Duration,
+    },
+}
+
 // Owned by a single polling future. No Debug / Serialize for private grant data.
 pub(crate) struct Grant {
     client: Client,
@@ -44,6 +56,9 @@ pub(crate) struct Grant {
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Failure {
+    Cancelled,
+    #[cfg(feature = "sso")]
+    Browser(&'static str),
     Denied,
     Expired,
     InvalidClient,
@@ -171,10 +186,32 @@ pub(crate) async fn start(
 }
 
 impl Grant {
-    pub async fn authorize(self) -> Result<Credentials, Failure> {
-        timeout_at(self.deadline, self.poll())
-            .await
-            .unwrap_or(Err(Failure::Expired))
+    pub async fn authorize(
+        self,
+        mode: Mode,
+        cancel: &CancellationToken,
+    ) -> Result<Credentials, Failure> {
+        let poll = async {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(Failure::Cancelled),
+                result = timeout_at(self.deadline, self.poll()) => result.unwrap_or(Err(Failure::Expired)),
+            }
+        };
+        match mode {
+            Mode::Manual => poll.await,
+            #[cfg(feature = "sso")]
+            Mode::Headless {
+                challenge,
+                email,
+                password,
+                timeout,
+            } => {
+                challenge
+                    .authorize_in_browser(email, password, timeout, poll)
+                    .await
+            }
+        }
     }
 
     async fn poll(mut self) -> Result<Credentials, Failure> {
@@ -238,5 +275,45 @@ impl Grant {
                 _ => return Err(Failure::Failed),
             }
         }
+    }
+}
+
+#[cfg(feature = "sso")]
+impl Challenge {
+    async fn authorize_in_browser(
+        self,
+        email: String,
+        password: String,
+        timeout: Duration,
+        poll: impl std::future::Future<Output = Result<Credentials, Failure>>,
+    ) -> Result<Credentials, Failure> {
+        use super::browser::BrowserSession;
+
+        let url = self
+            .verification_uri_complete
+            .as_deref()
+            .unwrap_or(&self.verification_uri);
+        // One polling future covers setup, redirects and consent. The token endpoint
+        // alone decides success, even if the page says authorization is complete.
+        tokio::pin!(poll);
+        let mut session = tokio::select! {
+            biased;
+            result = &mut poll => return result,
+            result = BrowserSession::launch_kiro_device(url, &email, &password, &self.user_code) =>
+                result.map_err(|_| Failure::Browser("无法启动 Chromium 或打开 Kiro 设备授权页，请检查浏览器安装或使用 --device-headless false"))?,
+        };
+        let result = tokio::select! {
+            biased;
+            result = poll => result,
+            _ = sleep(timeout) => Err(Failure::Browser("Kiro 无头设备登录超时，可使用 --device-headless false 手动授权")),
+            reason = session.take_kiro_failure().expect("Kiro device observer") => {
+                Err(Failure::Browser(match reason {
+                    Ok(reason) => reason.message(),
+                    Err(_) => "Kiro 无头设备登录浏览器已断开",
+                }))
+            }
+        };
+        session.close().await;
+        result
     }
 }
