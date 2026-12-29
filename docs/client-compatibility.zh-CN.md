@@ -5,7 +5,7 @@
 本文介绍工具与网页搜索、会话归属、CRS 传输和 Kiro 上游拒绝。服务监听与访问控制见
 [运维指南](startup-and-debugging.zh-CN.md#服务与客户端访问)，缓存、脱敏及压缩见[请求处理](request-processing.zh-CN.md)。
 
-[工具协议](#工具协议) · [思考摘要](#kiro-模型映射下的思考摘要) · [账号池不可用](#账号池不可用) · [网页搜索](#网页搜索) · [会话归属](#客户端与会话归属) · [CRS](#claude-relay-service-响应兼容) · [Kiro 端点与拒绝](#kiro-端点与上游拒绝)
+[工具协议](#工具协议) · [Claude Code 自动审批](#claude-code-自动审批) · [思考摘要](#kiro-模型映射下的思考摘要) · [账号池不可用](#账号池不可用) · [网页搜索](#网页搜索) · [会话归属](#客户端与会话归属) · [CRS](#claude-relay-service-响应兼容) · [Kiro 端点与拒绝](#kiro-端点与上游拒绝)
 
 ## 工具协议
 
@@ -32,6 +32,52 @@ Kiro 调度支持 `scheduling_schema >= 6` 时，可按服务、Key 和型号
 [开启 Claude Code 容量分流](kiro-scheduling.md#52-claude-code-客户端工具和多轮历史)。
 Claude 满载时，获批的目标会收到历史对话、客户端工具定义和已完成的工具结果。
 工具仍由 Claude Code 执行。只允许 Claude 处理的请求可带 `X-Crosslane-Require-Original-Model: true`。
+
+## Claude Code 自动审批
+
+默认构建和 Docker 的 slim、full 镜像都包含 `claude-code-auto-mode`，独立于 `crs`。
+旧配置没有 `[claude_code.auto_mode]` 时也默认开启。已有 `claude* → gpt-5.6-terra`
+等映射继续负责主请求。已经使用 Auto Mode 的用户无需修改客户端配置。
+使用 `--no-default-features` 自定义构建时，需显式加入 `--features claude-code-auto-mode`。
+
+```bash
+crosslaned --version
+crosslane claude-code auto-mode show
+crosslane claude-code auto-mode set --classifier-model gpt-5.6-terra --timeout-secs 10 --max-concurrency 10
+crosslane claude-code auto-mode disable
+crosslane claude-code auto-mode enable
+```
+
+每次 `set` 只改指定参数。命令会校验、保存并热重载配置。用 `--json` 可读取生效值。
+以下为默认配置。
+
+```toml
+[claude_code.auto_mode]
+enabled = true
+provider = "kiro"
+classifier_model = "gpt-5.6-terra"
+timeout_secs = 10
+max_concurrency = 10
+fail_closed = true
+```
+
+- 仅处理 Claude Code 发往 Kiro Messages 的 `dangerous_tool_use` 审核请求。
+  客户端须发送对应 beta 头和 `safeguards`。网关不会改变客户端的权限模式。
+  普通请求和 Copilot 路由保持原有行为。关闭此功能会停止提供审核结果。
+- 主请求释放账号槽位后，每轮所有客户端工具合并审核一次。审核使用完整 Kiro 模型 ID，
+  跳过 model-map 和模型回退，沿用同一服务的账号池与 API Key 权限，另计用量。
+  需要保证账号池能使用审核模型。纯文本轮次不发起审核。
+- 审核模型接收客户端权限上下文、压缩和清理后保留的近期对话、待执行工具的名称、ID 和参数。
+  不收集隐藏思考或图片。对话预算为 48 KiB，优先完整保留最近一轮用户指令。
+  指令超出预算时不自动放行。单轮最多 64 个工具，待审参数等合计上限 128 KiB。
+  审核结果取决于所选模型，建议保留客户端权限规则和沙箱。
+- 超时范围 1–120 秒，并发上限为每个 daemon 1–1024 次审核。并发满、超时、
+  资料不完整、模型不可用或判定格式错误时，客户端不会获得自动放行结果。
+  如果脱敏改变了待执行工具的参数、名称、ID 或权限上下文，整批工具都不会自动放行。
+  只涉及历史对话的脱敏不影响审核。每次发送或重试前及返回结果前，
+  网关都会重新检查服务、API Key 和模型权限。
+  `provider` 仅支持 `kiro`，`fail_closed` 仅支持 `true`。
+  可在日志中按 `proxy.claude_code.auto_mode` 查主请求和审核的 trace ID、耗时及结果。
 
 ## Kiro 模型映射下的思考摘要
 
@@ -157,7 +203,7 @@ Claude Messages 作为 CRS Console/CCR 上游时，使用
 使用 `./deploy/docker-setup.sh --build` 本地构建并部署，或
 `docker build --target runtime-full -t crosslane:full .` 仅构建镜像。
 如需只启用部分 feature，可为 `docker build` 传入
-`--build-arg CROSSLANED_FEATURES=crosslaned/sso`，此时关闭 `crs`。
+`--build-arg CROSSLANED_FEATURES=crosslaned/sso,crosslaned/claude-code-auto-mode`，此时关闭 `crs`。
 
 新构建的 `crosslaned --version` 会显示编译 feature；容器内运行
 `docker exec <容器名> crosslaned --version`，检查是否包含 `crs=true`。

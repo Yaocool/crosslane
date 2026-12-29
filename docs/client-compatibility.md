@@ -6,7 +6,7 @@ This guide covers tools, web search, conversation attribution, CRS transport, an
 upstream refusals. For listeners and access controls, see [operations](startup-and-debugging.md#services-and-client-access);
 for caching, redaction, and compaction, see [request processing](request-processing.md).
 
-[Tool protocols](#tool-protocols) · [Thinking](#thinking-with-kiro-model-mapping) · [Account availability](#account-pool-availability) · [Web search](#web-search) · [Attribution](#anonymous-client-and-conversation-attribution) · [CRS](#claude-relay-service-response-compatibility) · [Kiro endpoints and refusals](#kiro-endpoints-and-upstream-refusals)
+[Tool protocols](#tool-protocols) · [Claude Code Auto Mode](#claude-code-auto-mode) · [Thinking](#thinking-with-kiro-model-mapping) · [Account availability](#account-pool-availability) · [Web search](#web-search) · [Attribution](#anonymous-client-and-conversation-attribution) · [CRS](#claude-relay-service-response-compatibility) · [Kiro endpoints and refusals](#kiro-endpoints-and-upstream-refusals)
 
 ## Tool protocols
 
@@ -42,6 +42,59 @@ service, key and model. When Claude capacity runs out, the approved target
 receives the conversation history, client tool definitions and completed tool
 results. Claude Code still executes the tools. Use
 `X-Crosslane-Require-Original-Model: true` to keep a request on Claude.
+
+## Claude Code Auto Mode
+
+Default builds and both slim and full Docker images include `claude-code-auto-mode`.
+It is independent of `crs` and is enabled even if an existing config omits
+`[claude_code.auto_mode]`. Existing mappings such as `claude* → gpt-5.6-terra` continue
+to handle the main request. Users already in Auto Mode need no client changes.
+For custom builds with `--no-default-features`, add `--features claude-code-auto-mode`.
+
+```bash
+crosslaned --version
+crosslane claude-code auto-mode show
+crosslane claude-code auto-mode set --classifier-model gpt-5.6-terra --timeout-secs 10 --max-concurrency 10
+crosslane claude-code auto-mode disable
+crosslane claude-code auto-mode enable
+```
+
+`set` changes only the specified fields. The CLI validates, saves and reloads changes.
+Use `--json` to read effective values. The defaults are shown below.
+
+```toml
+[claude_code.auto_mode]
+enabled = true
+provider = "kiro"
+classifier_model = "gpt-5.6-terra"
+timeout_secs = 10
+max_concurrency = 10
+fail_closed = true
+```
+
+- Review applies only to Claude Code requests to Kiro Messages that include the
+  dangerous tool use beta header and a `dangerous_tool_use` entry in `safeguards`.
+  The gateway leaves the client's permission mode, ordinary requests and Copilot
+  routes unchanged. Disabling the feature stops supplying review results.
+- After the main request releases its account slot, the gateway batches the turn's
+  client tools into one separately metered review. The exact Kiro model ID bypasses
+  model mapping and fallback. The service's account pool and API key must allow it.
+  Text-only turns incur no additional call.
+- The reviewer receives the client's permission context, recent conversation after
+  checkpoint and context edits, and pending tool names, IDs and arguments. Hidden
+  thinking and images are excluded. The 48 KiB history budget prioritizes the latest
+  user instructions. If they cannot fit in full, the gateway withholds approval.
+  Each batch is limited to 64 actions and 128 KiB of combined tool data. Review quality
+  depends on the model. Keep client permission rules and sandboxing in place.
+- The deadline is 1–120 seconds. Each daemon can run 1–1024 reviews concurrently.
+  A full gate, timeout, incomplete evidence, unavailable model or malformed verdict
+  cannot grant approval. If redaction changes a pending tool's arguments, name, ID
+  or the permission context, the gateway withholds approval for the batch. Redactions
+  confined to prior conversation history do not block review. The gateway rechecks
+  service, API key and model permissions before each send, retry and verdict.
+  Only `provider = "kiro"` and `fail_closed = true` are supported.
+  Look for `proxy.claude_code.auto_mode` in logs for the parent and review trace IDs,
+  elapsed time and outcome.
 
 ## Thinking with Kiro model mapping
 
@@ -197,7 +250,7 @@ The setting does not change HTTP behavior in builds without `crs`.
 Full Docker images enable all Cargo features, including `sso` and `crs`, by default.
 Use `./deploy/docker-setup.sh --build` to build and deploy locally, or
 `docker build --target runtime-full -t crosslane:full .` to build an image only.
-To select a feature subset, pass `--build-arg CROSSLANED_FEATURES=crosslaned/sso`
+To select a feature subset, pass `--build-arg CROSSLANED_FEATURES=crosslaned/sso,crosslaned/claude-code-auto-mode`
 to `docker build`; this disables `crs`.
 
 New builds report compiled features with `crosslaned --version`; inside Docker,
