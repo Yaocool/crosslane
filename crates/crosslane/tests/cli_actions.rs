@@ -217,6 +217,199 @@ fn kiro_login_summary(email: &str) -> Value {
 }
 
 #[tokio::test]
+async fn kiro_device_batch_defaults_to_headless_and_pins_each_csv_email() {
+    let workspace = tempfile::tempdir().unwrap();
+    let (output, requests) = run_with_secret_input_in_workspace(
+        workspace.path(),
+        &["account", "add", "-p", "kiro", "--auth", "device-flow", "--batch", "-",
+          "--region", "eu-west-1", "--start-url", KIRO_SSO_START_URL],
+        "\u{feff}email,password\r\nONE@example.com,\" secret,\"\"one \"\r\ntwo@example.com,secret-two\r\n",
+        vec![
+            json!({"kiro_headless_device_flow": true}),
+            json!({"id":"device-1","status":"pending"}),
+            json!({"status":"confirm_email","user_id":"directory.user-1"}),
+            json!({"confirmed":true}),
+            json!({"status":"authorized","account":kiro_login_summary("one@example.com")}),
+            json!({"id":"device-2","status":"pending"}),
+            json!({"status":"confirm_email","user_id":"directory.user-2"}),
+            json!({"confirmed":true}),
+            json!({"status":"authorized","account":kiro_login_summary("two@example.com")}),
+        ],
+        None,
+    ).await;
+    assert_eq!(requests[0].method, method::V2_CAPABILITIES);
+    for (i, email, password) in [
+        (1, "one@example.com", " secret,\"one "),
+        (2, "two@example.com", "secret-two"),
+    ] {
+        let row = &requests[(i - 1) * 4 + 1..=i * 4];
+        let start = &row[0];
+        assert_eq!(start.method, method::V2_LOGIN_START);
+        assert_eq!(
+            start.params,
+            json!({
+                "provider":"kiro","auth":"device-flow-headless","region":"eu-west-1",
+                "start_url":KIRO_SSO_START_URL,"email":email,"browser":{"password":password}
+            })
+        );
+        let task = json!({"provider":"kiro","task_id":format!("device-{i}")});
+        for status in [&row[1], &row[3]] {
+            assert_eq!(status.method, method::V2_LOGIN_STATUS);
+            assert_eq!(status.params, task);
+        }
+        assert_eq!(row[2].method, method::V2_LOGIN_CONFIRM);
+        let mut label = task;
+        label["email"] = json!(email);
+        assert_eq!(row[2].params, label);
+    }
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["complete"], true);
+    assert_eq!(result["accounts"].as_array().unwrap().len(), 2);
+    assert!(!result.to_string().contains("secret"));
+    let progress = String::from_utf8_lossy(&output.stderr);
+    assert!(!progress.contains("secret"));
+    assert!(!progress.contains("请在任意设备"));
+    assert!(!progress.contains("输入该账号的本地登记邮箱"));
+}
+
+#[tokio::test]
+async fn kiro_device_batch_manual_sends_no_browser_credentials() {
+    let workspace = tempfile::tempdir().unwrap();
+    fs::write(
+        workspace.path().join("accounts.csv"),
+        "Test@example.com,fixture-secret\n",
+    )
+    .unwrap();
+    let (output, requests) = run_configured_cli(
+        workspace.path(),
+        &[
+            "account",
+            "add",
+            "-p",
+            "kiro",
+            "--auth",
+            "device-flow",
+            "--batch",
+            "accounts.csv",
+            "--device-headless",
+            "false",
+        ],
+        vec![
+            json!({"id":"device-1","challenge":{"user_code":"ABCD-EFGH","expires_at":2_000_000_000,
+                "verification_uri":"https://example.awsapps.com/start/#/device"}}),
+            json!({"status":"authorized","account":kiro_login_summary("test@example.com")}),
+        ],
+        true,
+        None,
+        None,
+    )
+    .await;
+    assert_success(&output);
+    assert_eq!(requests[0].method, method::V2_LOGIN_START);
+    assert_eq!(
+        requests[0].params,
+        json!({
+            "provider":"kiro","auth":"device-flow","region":"us-east-1",
+            "start_url":null,"email":"test@example.com"
+        })
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ABCD-EFGH"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("ABCD-EFGH"));
+    assert!(!format!("{output:?}").contains("fixture-secret"));
+}
+
+#[tokio::test]
+async fn kiro_device_single_supports_password_stdin_and_checks_daemon_support_first() {
+    let args = [
+        "account",
+        "add",
+        "-p",
+        "kiro",
+        "--auth",
+        "device-flow",
+        "--email",
+        "test@example.com",
+        "--password-stdin",
+        "--device-headless",
+        "true",
+    ];
+    let (output, requests) = run(&args, vec![json!({})]).await;
+    assert!(!output.status.success());
+    assert_eq!(requests[0].method, method::V2_CAPABILITIES);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--device-headless false"));
+    let workspace = tempfile::tempdir().unwrap();
+    let (output, requests) = run_with_secret_input_in_workspace(
+        workspace.path(),
+        &args,
+        " fixture-secret \r\n",
+        vec![
+            json!({"kiro_headless_device_flow": true}),
+            json!({"id":"device-1","status":"pending"}),
+            json!({"status":"authorized","account":kiro_login_summary("test@example.com")}),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        requests[1].params["browser"]["password"],
+        " fixture-secret "
+    );
+    assert_eq!(requests[1].params["auth"], "device-flow-headless");
+    assert!(!format!("{output:?}").contains("fixture-secret"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["email"],
+        "test@example.com"
+    );
+}
+
+#[tokio::test]
+async fn kiro_device_batch_cancels_profile_prompt_and_continues_without_guessing() {
+    let workspace = tempfile::tempdir().unwrap();
+    fs::write(
+        workspace.path().join("accounts.csv"),
+        "a@example.com,first-secret\nb@example.com,second-secret\n",
+    )
+    .unwrap();
+    let (output, requests) = run_configured_cli(
+        workspace.path(),
+        &[
+            "account",
+            "add",
+            "-p",
+            "kiro",
+            "--auth",
+            "device-flow",
+            "--batch",
+            "accounts.csv",
+        ],
+        vec![
+            json!({"kiro_headless_device_flow": true}),
+            json!({"id":"device-1","status":"pending"}),
+            json!({"status":"selecting_profile","profiles":["arn:a","arn:b"]}),
+            json!({"status":"cancelled"}),
+            json!({"id":"device-2","status":"pending"}),
+            json!({"status":"authorized","account":kiro_login_summary("b@example.com")}),
+        ],
+        true,
+        None,
+        None,
+    )
+    .await;
+    assert!(!output.status.success());
+    assert_eq!(requests[3].method, method::V2_LOGIN_CANCEL);
+    assert_eq!(
+        requests[3].params,
+        json!({"provider":"kiro","task_id":"device-1"})
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["complete"], false);
+    assert_eq!(result["cancelled"], false);
+    assert_eq!(result["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(result["accounts"][0]["email"], "b@example.com");
+    assert!(!format!("{output:?}").contains("secret"));
+}
+
+#[tokio::test]
 async fn kiro_single_legacy_and_csv_inputs_use_the_same_single_password_rpc() {
     let password = "  fixture,\"中文🙂  ";
     let cases = [

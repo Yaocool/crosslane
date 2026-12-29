@@ -1,4 +1,4 @@
-//! Interactive Kiro login. The daemon handles AWS polling and account storage.
+//! Kiro device login. The daemon owns the browser, AWS polling and account storage.
 
 use anyhow::{anyhow, Context, Result};
 use crosslane_ipc::protocol::{method, AccountSummary};
@@ -6,12 +6,22 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 
-use super::{print_json, AdminClient, ProviderLoginCancelled};
+use super::{
+    kiro_sso, print_json, read_batch_source, read_password_line, AdminClient,
+    ProviderLoginCancelled,
+};
+
+pub(super) struct Options {
+    pub start_url: Option<String>,
+    pub region: String,
+    pub headless: bool,
+    pub json: bool,
+}
 
 #[derive(Deserialize)]
 struct Started {
     id: String,
-    challenge: Challenge,
+    challenge: Option<Challenge>,
 }
 
 #[derive(Deserialize)]
@@ -36,60 +46,181 @@ enum Progress {
     Cancelled,
 }
 
-pub(super) async fn add(
-    client: &mut AdminClient,
-    start_url: Option<String>,
-    region: String,
-    email: Option<String>,
-    json: bool,
-) -> Result<()> {
-    let login: Started = client
-        .call(
-            method::V2_LOGIN_START,
-            json!({
-                "provider": "kiro", "auth": "device-flow", "start_url": start_url,
-                "region": region, "email": email,
-            }),
-        )
-        .await?;
-    let challenge = login.challenge;
-    let url = challenge
-        .verification_uri_complete
-        .as_ref()
-        .unwrap_or(&challenge.verification_uri);
-    eprintln!("请在任意设备的浏览器打开 {url}");
-    eprintln!(
-        "核对 Kiro 登录账号和设备码 {} 后授权，过期时间 {}。",
-        challenge.user_code,
-        crate::output::format_timestamp(challenge.expires_at)
-    );
-    eprintln!("等待授权，请保持终端打开。按 Ctrl+C 取消。");
-
-    let task = json!({"provider": "kiro", "task_id": login.id});
-    let result = tokio::select! {
-        result = wait(client, &task) => result,
-        _ = tokio::signal::ctrl_c() => Err(ProviderLoginCancelled.into()),
-    };
-    let account = match result {
-        Ok(account) => account,
-        Err(error) => {
-            // A concurrent commit may already have won the cancellation race.
-            match client
-                .call::<Progress>(method::V2_LOGIN_CANCEL, task.clone())
-                .await
-            {
-                Ok(Progress::Authorized { account }) => account,
-                Ok(Progress::Saving) => wait(client, &task).await?,
-                _ => return Err(error),
+impl Options {
+    pub(super) async fn add(
+        self,
+        client: &mut AdminClient,
+        email: Option<String>,
+        batch: Option<String>,
+    ) -> Result<()> {
+        let rows = match batch {
+            Some(file) => Some(kiro_sso::parse_csv(&read_batch_source(&file).await?)?),
+            None => None,
+        };
+        if self.headless {
+            // Check once, before sending any row's password to the daemon.
+            let capabilities: Value = client.call(method::V2_CAPABILITIES, json!({})).await?;
+            if capabilities["kiro_headless_device_flow"] != true {
+                return Err(anyhow!("当前 daemon 不支持 Kiro 无头设备登录，请升级到支持 SSO 的版本，或使用 --device-headless false 手动授权"));
             }
         }
-    };
-    if json {
-        print_json(&account)?;
-    } else {
-        println!("已添加 {}（{}）", account.email, account.id);
+        if let Some(rows) = rows {
+            return self.batch(client, rows).await;
+        }
+        let password = if self.headless {
+            Some(read_password_line().await?)
+        } else {
+            None
+        };
+        let mut interrupted = false;
+        let account = self
+            .login(
+                client,
+                email.as_deref(),
+                password,
+                !self.headless,
+                &mut interrupted,
+            )
+            .await?;
+        if self.json {
+            print_json(&account)?;
+        } else {
+            println!("已添加 {}（{}）", account.email, account.id);
+        }
+        Ok(())
     }
-    Ok(())
+
+    async fn batch(&self, client: &mut AdminClient, rows: Vec<(String, String)>) -> Result<()> {
+        let count = rows.len();
+        let mut accounts = Vec::new();
+        let mut errors = Vec::new();
+        let mut cancelled = false;
+        // At most one isolated browser or outstanding manual challenge per batch.
+        for (index, (email, password)) in rows.into_iter().enumerate() {
+            eprintln!("[{}/{}] 正在添加 Kiro 账号 {email}", index + 1, count);
+            let password = self.headless.then_some(password);
+            match self
+                .login(client, Some(&email), password, false, &mut cancelled)
+                .await
+            {
+                Ok(account) => {
+                    if !self.json {
+                        println!("已添加 {}（{}）", account.email, account.id);
+                    }
+                    eprintln!("[{}/{}] Kiro 账号 {email} 添加成功", index + 1, count);
+                    accounts.push(account);
+                }
+                Err(error) => {
+                    eprintln!("{email} 登录失败：{error}");
+                    errors.push(format!("{email}: {error}"));
+                    cancelled |= error.is::<ProviderLoginCancelled>();
+                }
+            }
+            // An in-flight save may complete after Ctrl+C. Report it but never
+            // start another row after the operator interrupted the batch.
+            if cancelled {
+                break;
+            }
+        }
+        if self.json {
+            print_json(&json!({
+                "accounts": accounts, "errors": errors, "complete": !cancelled && errors.is_empty(),
+                "cancelled": cancelled, "skipped": count - accounts.len() - errors.len(),
+            }))?;
+        }
+        if cancelled {
+            return Err(ProviderLoginCancelled.into());
+        }
+        if !errors.is_empty() {
+            return Err(anyhow!("{} 个 Kiro 账号登录失败", errors.len()));
+        }
+        Ok(())
+    }
+
+    async fn login(
+        &self,
+        client: &mut AdminClient,
+        email: Option<&str>,
+        password: Option<String>,
+        interactive: bool,
+        interrupted: &mut bool,
+    ) -> Result<AccountSummary> {
+        let mut params = json!({
+            "provider": "kiro", "auth": "device-flow", "start_url": self.start_url,
+            "region": self.region, "email": email,
+        });
+        if let Some(password) = password {
+            params["auth"] = json!("device-flow-headless");
+            params["browser"] = json!({"password": password});
+        }
+        let interrupt = tokio::signal::ctrl_c();
+        tokio::pin!(interrupt);
+        let login: Started = {
+            // Once sent, the start RPC can create a browser even if the client
+            // disconnects. Obtain its ID so an early Ctrl+C can still cancel it.
+            let start = client.call(method::V2_LOGIN_START, params);
+            tokio::pin!(start);
+            tokio::select! {
+                biased;
+                _ = &mut interrupt => {
+                    *interrupted = true;
+                    eprintln!("正在取消 Kiro 设备登录…");
+                    start.await?
+                }
+                result = &mut start => result?,
+            }
+        };
+        let task = json!({"provider": "kiro", "task_id": login.id});
+        let result = if *interrupted {
+            Err(ProviderLoginCancelled.into())
+        } else {
+            tokio::select! {
+                biased;
+                _ = interrupt => {
+                    *interrupted = true;
+                    Err(ProviderLoginCancelled.into())
+                }
+                result = async {
+                    self.show_instructions(login.challenge)?;
+                    wait(client, &task, email, interactive).await
+                } => result,
+            }
+        };
+        match result {
+            Ok(account) => Ok(account),
+            Err(error) => {
+                // A concurrent commit may already have won the cancellation race.
+                match client
+                    .call::<Progress>(method::V2_LOGIN_CANCEL, task.clone())
+                    .await
+                {
+                    Ok(Progress::Authorized { account }) => Ok(account),
+                    Ok(Progress::Saving) => wait(client, &task, email, interactive).await,
+                    _ => Err(error),
+                }
+            }
+        }
+    }
+
+    fn show_instructions(&self, challenge: Option<Challenge>) -> Result<()> {
+        if self.headless {
+            eprintln!("daemon 正在使用无头 Chromium 完成 Kiro 设备授权。");
+        } else {
+            let challenge = challenge.context("daemon 未返回 Kiro 设备授权信息")?;
+            let url = challenge
+                .verification_uri_complete
+                .as_ref()
+                .unwrap_or(&challenge.verification_uri);
+            eprintln!("请在任意设备的浏览器打开 {url}");
+            eprintln!(
+                "核对 Kiro 登录账号和设备码 {} 后授权，过期时间 {}。",
+                challenge.user_code,
+                crate::output::format_timestamp(challenge.expires_at)
+            );
+        }
+        eprintln!("等待授权，请保持终端打开。按 Ctrl+C 取消。");
+        Ok(())
+    }
 }
 
 // Tokio's blocking stdin reader keeps the runtime alive until Enter is pressed.
@@ -111,7 +242,13 @@ async fn read_answer() -> Result<String> {
     Ok(line.trim().to_owned())
 }
 
-async fn wait(client: &mut AdminClient, task: &Value) -> Result<AccountSummary> {
+async fn wait(
+    client: &mut AdminClient,
+    task: &Value,
+    email: Option<&str>,
+    interactive: bool,
+) -> Result<AccountSummary> {
+    let mut email_sent = false;
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let progress: Progress = client.call(method::V2_LOGIN_STATUS, task.clone()).await?;
@@ -123,6 +260,11 @@ async fn wait(client: &mut AdminClient, task: &Value) -> Result<AccountSummary> 
             Progress::Expired => return Err(anyhow!("Kiro 设备登录已过期，请重新发起登录")),
             Progress::Cancelled => return Err(ProviderLoginCancelled.into()),
             Progress::Failed { error } => return Err(anyhow!("Kiro 设备登录失败：{error}")),
+            Progress::SelectingProfile { .. } if !interactive => {
+                return Err(anyhow!(
+                    "需要手动选择 Kiro Profile，请单独使用 --auth device-flow --email <邮箱> 登录"
+                ));
+            }
             Progress::SelectingProfile { profiles } => {
                 for (index, profile) in profiles.iter().enumerate() {
                     eprintln!("  {}. {profile}", index + 1);
@@ -139,8 +281,20 @@ async fn wait(client: &mut AdminClient, task: &Value) -> Result<AccountSummary> 
                 answer["profile_arn"] = json!(profile);
             }
             Progress::ConfirmEmail { user_id } => {
-                eprintln!("Kiro 未返回完整邮箱。请核对已授权的用户 ID {user_id:?}，输入该账号的本地登记邮箱，留空取消：");
-                answer["email"] = json!(read_answer().await?);
+                if user_id.trim().is_empty() || email_sent {
+                    return Err(anyhow!("Kiro 设备登录缺少用户 ID 或重复请求登记邮箱"));
+                }
+                // Older daemons can still request a local label. Use only
+                // the address supplied for this task, never another CSV row.
+                answer["email"] = match email {
+                    Some(local) => json!(local),
+                    None if interactive => {
+                        eprintln!("Kiro 未返回完整邮箱。请核对已授权的用户 ID {user_id:?}，输入该账号的本地登记邮箱，留空取消：");
+                        json!(read_answer().await?)
+                    }
+                    None => return Err(anyhow!("Kiro 设备登录缺少本地登记邮箱")),
+                };
+                email_sent = true;
             }
         }
         client

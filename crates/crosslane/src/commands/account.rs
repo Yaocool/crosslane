@@ -127,7 +127,8 @@ pub enum AccountCommand {
     #[command(
         after_help = r#"Kiro
   SSO 登录需要 daemon 支持 SSO。单账号用 --email 和 --password-stdin，批量用 --batch，CSV 每行包含 email,password。SSO 入口默认读取 [sso].start_url。
-  --auth device-flow 在任意设备的浏览器中授权，无需提交密码。默认使用 [sso].start_url，可用 --start-url 覆盖。可选 --email 严格校验登录邮箱。
+  --auth device-flow 使用 --batch 或 --email 与 --password-stdin 时，默认由 daemon 的无头 Chromium 登录。--device-headless false 让 CSV 逐行手动授权，密码不会发给 daemon。
+  未提供密码时，在任意设备的浏览器中授权。入口默认使用 [sso].start_url，可用 --start-url 覆盖。Kiro 未返回完整邮箱时，自动用 CSV 当前行或 --email 登记。返回的完整邮箱不符则拒绝保存。
   API key 导入需要 --email。使用 --token-stdin 读取 ksk_ 开头的 key，或用 --auth api-key 从 KIRO_API_KEY 读取。
 
 GitHub Copilot
@@ -139,6 +140,8 @@ GitHub Copilot
 示例：
   crosslane account add --provider kiro --auth sso --email user@example.com --password-stdin < /secure/kiro-password
   crosslane account add --provider kiro --auth sso --batch accounts.csv
+  crosslane account add --provider kiro --auth device-flow --batch accounts.csv
+  crosslane account add --provider kiro --auth device-flow --batch accounts.csv --device-headless false
   crosslane account add --provider kiro --auth device-flow
   crosslane account add --provider kiro --auth device-flow --start-url https://example.awsapps.com/start --region us-east-1
   crosslane account add --provider kiro --auth api-key --email user@example.com --token-stdin < /secure/kiro-key
@@ -174,6 +177,9 @@ GitHub Copilot
         /// Copilot：交互填写账号并隐藏输入密码，由远端无痕浏览器登录。
         #[arg(long, conflicts_with_all = ["password_stdin", "credentials_stdin", "batch"])]
         headless: bool,
+        /// Kiro Device Flow：提供 CSV 或标准输入密码时默认启用无头浏览器，设为 false 手动授权。
+        #[arg(long, value_name = "BOOL")]
+        device_headless: Option<bool>,
         /// 从 CSV 批量添加账号。使用 - 从标准输入读取，字段见下方。
         #[arg(long, value_name = "CSV", conflicts_with_all = ["username", "password_stdin", "sso_username", "credentials_stdin", "headless"])]
         batch: Option<String>,
@@ -1539,11 +1545,20 @@ pub async fn run(client: &mut AdminClient, command: AccountCommand, json: bool) 
         AccountCommand::Add {
             provider,
             username,
+            password_stdin,
+            batch,
+            device_headless,
             sso_start_url,
             region,
             ..
         } if provider == "kiro" => {
-            kiro_device::add(client, sso_start_url, region, username, json).await?;
+            let options = kiro_device::Options {
+                start_url: sso_start_url,
+                region,
+                headless: device_headless.unwrap_or(true) && (batch.is_some() || password_stdin),
+                json,
+            };
+            options.add(client, username, batch).await?;
         }
         AccountCommand::Add {
             provider,
@@ -1553,6 +1568,7 @@ pub async fn run(client: &mut AdminClient, command: AccountCommand, json: bool) 
             password_stdin,
             sso_username,
             headless,
+            device_headless: _,
             batch,
             sso_start_url,
             region: _,
@@ -1926,9 +1942,18 @@ fn normalize_add(command: AccountCommand) -> Result<AccountCommand> {
         AccountCommand::Add {
             ref provider,
             ref auth,
+            device_headless: Some(_),
+            ..
+        } if provider != "kiro" || auth.as_deref() != Some("device-flow") => Err(anyhow!(
+            "--device-headless 仅适用于 --provider kiro --auth device-flow"
+        )),
+        AccountCommand::Add {
+            ref provider,
+            ref auth,
             token_stdin,
             password_stdin,
             headless,
+            device_headless,
             credentials_stdin,
             capture_headers,
             ref sso_username,
@@ -1937,15 +1962,23 @@ fn normalize_add(command: AccountCommand) -> Result<AccountCommand> {
             ..
         } if provider == "kiro" && auth.as_deref() == Some("device-flow") => {
             if token_stdin
-                || password_stdin
                 || headless
                 || credentials_stdin
                 || capture_headers
                 || sso_username.is_some()
                 || label.is_some()
-                || batch.is_some()
             {
-                return Err(anyhow!("Kiro Device Flow 仅接受 --start-url、--region 和可选的 --email，请在浏览器中授权"));
+                return Err(anyhow!(
+                    "Kiro Device Flow 支持 --batch、--email、--password-stdin 和 --device-headless"
+                ));
+            }
+            if device_headless == Some(false) && password_stdin {
+                return Err(anyhow!("手动设备授权无需 --password-stdin，请移除该参数"));
+            }
+            if device_headless == Some(true) && batch.is_none() && !password_stdin {
+                return Err(anyhow!(
+                    "无头设备登录需要 --batch 或 --email 与 --password-stdin"
+                ));
             }
             Ok(command)
         }
@@ -1957,6 +1990,7 @@ fn normalize_add(command: AccountCommand) -> Result<AccountCommand> {
             password_stdin,
             sso_username,
             headless,
+            device_headless: _,
             batch,
             sso_start_url,
             region,
@@ -2502,8 +2536,14 @@ mod tests {
         for extra in [
             &["--token-stdin"][..],
             &["--headless"],
-            &["--email", "user@example.com", "--password-stdin"],
-            &["--batch", "accounts.csv"],
+            &["--device-headless", "true"],
+            &[
+                "--email",
+                "user@example.com",
+                "--password-stdin",
+                "--device-headless",
+                "false",
+            ],
             &["--credentials-stdin"],
         ] {
             let mut args = vec![
@@ -2517,6 +2557,26 @@ mod tests {
             ];
             args.extend_from_slice(extra);
             assert!(parse(&args).is_err(), "{args:?}");
+        }
+        for (provider, auth) in [
+            ("kiro", "sso"),
+            ("kiro", "api-key"),
+            ("copilot", "device-flow"),
+        ] {
+            assert!(parse(&[
+                "crosslane",
+                "account",
+                "add",
+                "--provider",
+                provider,
+                "--auth",
+                auth,
+                "--batch",
+                "accounts.csv",
+                "--device-headless",
+                "false",
+            ])
+            .is_err());
         }
         assert!(parse(&[
             "crosslane",
