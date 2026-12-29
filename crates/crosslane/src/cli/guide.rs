@@ -160,6 +160,7 @@ configure 完整替换凭证及区域/范围，隐藏输入 AK/SK/SessionToken�
   crosslane admin kiro subscription profiles
   crosslane admin kiro subscription scope
   crosslane admin kiro subscription users
+  crosslane admin kiro subscription summary
   crosslane admin kiro subscription list
   crosslane admin kiro subscription add user@example.com --plan power --dry-run
   crosslane admin kiro subscription add user@example.com --plan power
@@ -169,8 +170,8 @@ configure 完整替换凭证及区域/范围，隐藏输入 AK/SK/SessionToken�
   crosslane admin kiro subscription downgrade user@example.com --plan pro --dry-run
   crosslane admin kiro subscription cancel user@example.com --dry-run
   crosslane admin kiro subscription cancel USER_ID --mode immediate
-用户接受 Identity Center 的精确 userName、UserId 或用户 ARN；不需要 URL 编码。add/upgrade/downgrade 的 --plan 必填，支持 pro/pro-plus/pro-max/power。scope 参数 --region/--profile-arn/--application-arn/--identity-center-region/--legacy 放在 scope/users/list/show 或写命令后，省略时使用 daemon 凭证配置与自动发现。profiles 只接受 --region/--legacy。subscriptions 是 subscription 的别名；create/activate 是 add 的别名，delete/remove/rm 是 cancel 的别名。
-upgrade/downgrade 要求唯一的直接订阅，并校验目标套餐高于/低于当前套餐；升级预期即时生效，降级预期下月生效。cancel 默认 --mode end-of-period（也接受 end_of_period），周期结束取消；immediate 预期立即停用，但计费仍可能至当月底。--legacy 取消必须明确使用 --mode immediate。取消保留 Identity Center 用户和组继承订阅。users 列出全部身份库用户及其直接订阅，应用 GROUP 订阅另列，不逐一展开用户组成员关系；个人继承情况用 show 查询。
+用户接受 Identity Center 的精确 userName、UserId 或用户 ARN；不需要 URL 编码。add/upgrade/downgrade 的 --plan 必填，支持 pro/pro-plus/pro-max/power。scope 参数 --region/--profile-arn/--application-arn/--identity-center-region/--legacy 放在 scope/users/summary/list/show 或写命令后，省略时使用 daemon 凭证配置与自动发现。profiles 只接受 --region/--legacy。subscriptions 是 subscription 的别名；create/activate 是 add 的别名，delete/remove/rm 是 cancel 的别名。
+upgrade/downgrade 要求唯一的直接订阅，并校验目标套餐高于/低于当前套餐；升级预期即时生效，降级预期下月生效。cancel 默认 --mode end-of-period（也接受 end_of_period），周期结束取消；immediate 预期立即停用，但计费仍可能至当月底。--legacy 取消必须明确使用 --mode immediate。取消保留 Identity Center 用户和组继承订阅。users 列出全部身份库用户及其直接订阅，应用 GROUP 订阅另列，不逐一展开用户组成员关系；个人继承情况用 show 查询。summary 只返回账号数和本月预估费用的套餐汇总及总计。
 这些命令使用 daemon 保存的 AK/SK，通过 Unix socket 执行，无需 Admin token 或 HTTP 监听；Docker 部署需访问挂载的管理 socket。CLI 与 REST 共享操作锁、并发限制与审计。两端需同时升级，旧 daemon 会返回升级提示。
 add/upgrade/downgrade/cancel 默认实际提交；加 --dry-run 只读预览，不能验证 AWS 写权限。开通不导入本地账号、不执行浏览器 SSO；允许 AWS 自动分配 Kiro 应用，Crosslane 不额外重复调用。AWS 已受理不代表订阅或计费已生效。命令不会自动重试；超时、中断或结果不明时先 show 查询，再决定是否重试。
 接口说明：docs/admin-rest.zh-CN.md、docs/kiro-enterprise-admin.zh-CN.md。"#,

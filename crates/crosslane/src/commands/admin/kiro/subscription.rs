@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::{
     client::AdminClient,
-    output::{print_json, render_table},
+    output::{format_timestamp, print_json, render_table},
 };
 
 #[derive(Debug, Args)]
@@ -98,11 +98,19 @@ pub enum SubscriptionCommand {
         #[command(flatten)]
         scope: ScopeArgs,
     },
-    /// 列出身份库全部用户、直接订阅和应用的 GROUP 订阅。
+    /// 列出身份库用户的订阅、激活时间和本月预估费用。
     #[command(
         after_help = "用户列表不逐一展开组继承关系；查询某人的组继承订阅请用 subscription show <USER>。\n\n示例：\n  crosslane admin kiro subscription users\n  crosslane admin kiro subscription users --application-arn APPLICATION_ARN"
     )]
     Users {
+        #[command(flatten)]
+        scope: ScopeArgs,
+    },
+    /// 按套餐汇总身份库账号数和本月预估费用，不返回用户明细。
+    #[command(
+        after_help = "示例：\n  crosslane admin kiro subscription summary\n  crosslane --json admin kiro subscription summary --region us-east-1"
+    )]
+    Summary {
         #[command(flatten)]
         scope: ScopeArgs,
     },
@@ -114,7 +122,7 @@ pub enum SubscriptionCommand {
         #[command(flatten)]
         scope: ScopeArgs,
     },
-    /// 查询用户的直接订阅与组继承订阅。
+    /// 查询用户的订阅激活时间、本月预估费用、直接订阅与组继承订阅。
     #[command(
         after_help = "示例：\n  crosslane admin kiro subscription show user@example.com\n  crosslane --json admin kiro subscription show USER_ID --profile-arn PROFILE_ARN"
     )]
@@ -180,6 +188,59 @@ fn text(value: &Value) -> &str {
     value.as_str().unwrap_or("-")
 }
 
+fn activation_time(user: &Value) -> String {
+    format_timestamp(user["activated_at"].as_i64().unwrap_or_default())
+}
+
+fn format_usd(value: &Value) -> String {
+    value
+        .as_f64()
+        .map(|amount| format!("{amount:.2}"))
+        .unwrap_or_else(|| "-".into())
+}
+
+fn print_user_summary(summary: &Value) -> Result<()> {
+    let mut rows = array(&summary["by_plan"], "summary.by_plan")?
+        .iter()
+        .map(|row| {
+            vec![
+                text(&row["plan"]).into(),
+                row["account_count"].to_string(),
+                row["unestimated_accounts"].to_string(),
+                format_usd(&row["estimated_monthly_cost_usd"]),
+            ]
+        })
+        .collect::<Vec<_>>();
+    if let Some(count) = summary["unclassified_accounts"].as_u64().filter(|n| *n > 0) {
+        rows.push(vec![
+            "未归类".into(),
+            count.to_string(),
+            count.to_string(),
+            "-".into(),
+        ]);
+    }
+    rows.push(vec![
+        "合计".into(),
+        summary["total_accounts"].to_string(),
+        summary["unestimated_accounts"].to_string(),
+        format_usd(&summary["total_estimated_monthly_cost_usd"]),
+    ]);
+    println!(
+        "{}",
+        render_table(
+            &["套餐", "账号数", "未估算账号数", "本月预估费用(USD)"],
+            &rows
+        )
+    );
+    if summary["unestimated_accounts"]
+        .as_u64()
+        .is_some_and(|n| n > 0)
+    {
+        println!("费用合计仅包含可估算的账号。");
+    }
+    Ok(())
+}
+
 fn plan(claim: &Value, pending: bool) -> &str {
     let (name, raw) = if pending {
         ("pending_plan", "pending_subscription_type")
@@ -243,6 +304,9 @@ fn query_hint(user: &str, scope: &ScopeArgs, socket: &Path) -> String {
 }
 
 fn print_result(command: &SubscriptionCommand, result: &Value, socket: &Path) -> Result<()> {
+    if let Some(code) = result["activation_lookup_error"].as_str() {
+        eprintln!("未能查询 Kiro 订阅激活时间（{code}），无法估算本月费用，其他账号信息仍可用。");
+    }
     match command {
         SubscriptionCommand::Plans => {
             let rows = array(result, "plans")?
@@ -321,13 +385,23 @@ fn print_result(command: &SubscriptionCommand, result: &Value, socket: &Path) ->
                         text(&user["display_name"]).into(),
                         plans(false),
                         plans(true),
+                        activation_time(user),
+                        format_usd(&user["estimated_monthly_cost_usd"]),
                     ])
                 })
                 .collect::<Result<Vec<_>>>()?;
             println!(
                 "{}",
                 render_table(
-                    &["用户名", "UserId", "显示名", "直接订阅", "待生效套餐"],
+                    &[
+                        "用户名",
+                        "UserId",
+                        "显示名",
+                        "直接订阅",
+                        "待生效套餐",
+                        "订阅激活时间(UTC)",
+                        "本月预估费用(USD)"
+                    ],
                     &rows
                 )
             );
@@ -341,6 +415,7 @@ fn print_result(command: &SubscriptionCommand, result: &Value, socket: &Path) ->
                 render_table(&["类型", "主体 ID", "当前套餐", "待生效套餐"], &groups)
             );
         }
+        SubscriptionCommand::Summary { .. } => print_user_summary(&result["summary"])?,
         SubscriptionCommand::List { .. } => {
             let rows = array(&result["subscriptions"], "subscriptions")?
                 .iter()
@@ -354,9 +429,11 @@ fn print_result(command: &SubscriptionCommand, result: &Value, socket: &Path) ->
         SubscriptionCommand::Show { .. } => {
             let user = &result["user"];
             println!(
-                "用户：{}\nUserId：{}",
+                "用户：{}\nUserId：{}\n订阅激活时间(UTC)：{}\n本月预估费用(USD)：{}",
                 text(&user["user_name"]),
-                text(&user["user_id"])
+                text(&user["user_id"]),
+                activation_time(user),
+                format_usd(&user["estimated_monthly_cost_usd"])
             );
             let mut rows = array(&user["direct_subscriptions"], "direct_subscriptions")?
                 .iter()
@@ -437,6 +514,10 @@ pub(super) async fn run(
         ),
         SubscriptionCommand::Users { scope } => (
             method::ADMIN_KIRO_SUBSCRIPTION_USERS,
+            json!({"scope":scope_value(scope)}),
+        ),
+        SubscriptionCommand::Summary { scope } => (
+            method::ADMIN_KIRO_SUBSCRIPTION_SUMMARY,
             json!({"scope":scope_value(scope)}),
         ),
         SubscriptionCommand::List { scope } => (

@@ -191,15 +191,22 @@ async fn subscription_queries_display_direct_group_and_pending_plans() {
             "fixture@example.com",
         ],
         Ok(
-            json!({"user":{"user_name":"fixture@example.com","user_id":USER,
-            "direct_subscriptions":[claims[0]]},"group_subscriptions":[claims[1]]}),
+            json!({"user":{"user_name":"fixture@example.com","user_id":USER,"activated_at":1767225600,
+            "estimated_monthly_cost_usd":200.0,"direct_subscriptions":[claims[0]]},"group_subscriptions":[claims[1]]}),
         ),
     )
     .await;
     assert_eq!(request.method, method::ADMIN_KIRO_SUBSCRIPTION_SHOW);
     assert_eq!(request.params["user"], "fixture@example.com");
     let text = successful(&output);
-    for expected in ["fixture@example.com", "直接订阅", "组继承", "pro-plus"] {
+    for expected in [
+        "fixture@example.com",
+        "直接订阅",
+        "组继承",
+        "pro-plus",
+        "2026-01-01T00:00:00Z",
+        "本月预估费用(USD)：200.00",
+    ] {
         assert!(text.contains(expected), "{text}");
     }
     let (request, output) = cli(
@@ -403,8 +410,8 @@ async fn discovery_and_user_queries_preserve_native_results_and_group_boundaries
         scope
     );
 
-    let users = json!({"scope":scope,"users":[{"user_id":USER,"user_name":"fixture@example.com","display_name":"Fixture User",
-        "direct_subscriptions":[{"plan":"power","pending_plan":"pro"}]}],
+    let users = json!({"scope":scope,"users":[{"user_id":USER,"user_name":"fixture@example.com","display_name":"Fixture User","activated_at":1767225600,
+        "estimated_monthly_cost_usd":200.0,"direct_subscriptions":[{"plan":"power","pending_plan":"pro"}]}],
         "group_subscriptions":[{"principal_id":"group-fixture","plan":"pro-plus"}]});
     let (request, output) = cli(
         &[
@@ -424,6 +431,9 @@ async fn discovery_and_user_queries_preserve_native_results_and_group_boundaries
     for value in [
         "fixture@example.com",
         "Fixture User",
+        "2026-01-01T00:00:00Z",
+        "本月预估费用(USD)",
+        "200.00",
         "power",
         "group-fixture",
         "pro-plus",
@@ -431,6 +441,77 @@ async fn discovery_and_user_queries_preserve_native_results_and_group_boundaries
     ] {
         assert!(text.contains(value), "{text}");
     }
+}
+
+#[tokio::test]
+async fn user_summary_shows_plan_counts_partial_costs_and_unclassified_users() {
+    let result = json!({
+        "summary":{
+            "total_accounts":3,"unclassified_accounts":1,"unestimated_accounts":2,
+            "total_estimated_monthly_cost_usd":12.3,
+            "by_plan":[
+                {"plan":"pro","account_count":1,"unestimated_accounts":0,"estimated_monthly_cost_usd":12.3},
+                {"plan":"pro-plus","account_count":1,"unestimated_accounts":1,"estimated_monthly_cost_usd":null},
+                {"plan":"pro-max","account_count":0,"unestimated_accounts":0,"estimated_monthly_cost_usd":0.0},
+                {"plan":"power","account_count":0,"unestimated_accounts":0,"estimated_monthly_cost_usd":0.0}
+            ]
+        }
+    });
+    let args = [
+        "admin",
+        "kiro",
+        "subscription",
+        "summary",
+        "--region",
+        "us-east-1",
+        "--application-arn",
+        "app-one",
+    ];
+    let (request, output) = cli(&args, Ok(result.clone())).await;
+    assert_eq!(request.method, method::ADMIN_KIRO_SUBSCRIPTION_SUMMARY);
+    assert_eq!(
+        request.params["scope"],
+        json!({"region":"us-east-1","application_arn":"app-one","legacy":false})
+    );
+    let text = successful(&output);
+    assert!(!text.contains("UserId") && !text.contains("GROUP"));
+    for expected in [
+        "pro 1 0 12.30",
+        "pro-plus 1 1 -",
+        "power 0 0 0.00",
+        "未归类 1 1 -",
+        "合计 3 2 12.30",
+    ] {
+        assert!(
+            text.lines()
+                .any(|line| line.split_whitespace().eq(expected.split_whitespace())),
+            "{text}"
+        );
+    }
+    assert!(text.contains("仅包含可估算的账号"));
+    let (_, output) = cli(&[&args[..], &["--json"]].concat(), Ok(result.clone())).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&successful(&output)).unwrap(),
+        result
+    );
+}
+
+#[tokio::test]
+async fn subscription_activation_failure_warns_without_hiding_users() {
+    let result = json!({"users":[{"user_id":USER,"user_name":"fixture@example.com",
+        "activated_at":null,"estimated_monthly_cost_usd":null,"direct_subscriptions":[]}],"group_subscriptions":[],
+        "activation_lookup_error":"aws_access_denied"});
+    let args = ["admin", "kiro", "subscription", "users"];
+    let (_, output) = cli(&args, Ok(result.clone())).await;
+    let text = successful(&output);
+    assert!(text.contains("fixture@example.com"));
+    assert!(!text.contains("0.00"), "{text}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("aws_access_denied"));
+    let (_, output) = cli(&[&args[..], &["--json"]].concat(), Ok(result.clone())).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&successful(&output)).unwrap(),
+        result
+    );
 }
 
 #[tokio::test]

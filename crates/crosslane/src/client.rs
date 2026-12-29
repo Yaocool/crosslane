@@ -125,6 +125,7 @@ fn response_timeout(method_name: &str) -> Duration {
         | method::ADMIN_KIRO_SUBSCRIPTION_PROFILES
         | method::ADMIN_KIRO_SUBSCRIPTION_SCOPE
         | method::ADMIN_KIRO_SUBSCRIPTION_USERS
+        | method::ADMIN_KIRO_SUBSCRIPTION_SUMMARY
         | method::ADMIN_KIRO_SUBSCRIPTION_LIST
         | method::ADMIN_KIRO_SUBSCRIPTION_SHOW
         | method::ADMIN_KIRO_SUBSCRIPTION_ADD
@@ -176,6 +177,7 @@ mod tests {
             method::ADMIN_KIRO_SUBSCRIPTION_PROFILES,
             method::ADMIN_KIRO_SUBSCRIPTION_SCOPE,
             method::ADMIN_KIRO_SUBSCRIPTION_USERS,
+            method::ADMIN_KIRO_SUBSCRIPTION_SUMMARY,
             method::ADMIN_KIRO_SUBSCRIPTION_LIST,
             method::ADMIN_KIRO_SUBSCRIPTION_SHOW,
             method::ADMIN_KIRO_SUBSCRIPTION_ADD,
