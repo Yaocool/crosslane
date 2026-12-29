@@ -130,8 +130,13 @@ After upgrading both `crosslane` and `crosslaned`, run
 `crosslane config migrate --dry-run` to preview missing field names without
 writing files. Run `crosslane config migrate` to validate the proposed changes.
 If changes are needed, the daemon backs up the file, fills missing settings and
-updates its snapshot without restarting services. Existing values and comments are preserved. If
-scheduling is absent, its settings appear only in a commented example.
+updates its snapshot without restarting services. Existing values and comments are preserved.
+If scheduling is absent, its settings appear only in a commented example.
+
+New configurations include a disabled [capacity failover template](crates/crosslane-core/src/config/capacity_failover.toml)
+for `stateless_text` and `claude_code` requests. Migration adds the commented
+template when no capacity rule or template exists. For existing `capacity_shortage`
+rules it fills missing defaults without expanding the approved request classes.
 Migration never enables GPT failover. See the
 [scheduling guide](docs/kiro-scheduling.md) for capacity planning and permissions.
 

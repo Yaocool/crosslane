@@ -113,7 +113,11 @@ Kiro 轮换需主动启用。[默认示例](docs/examples/kiro-scheduling-defaul
 
 升级 `crosslane` 和 `crosslaned` 后，先用 `crosslane config migrate --dry-run` 预览缺少的字段名，预览不写盘。
 执行 `crosslane config migrate` 时，校验通过且有变更才会备份原文件、补齐缺项并更新配置快照，保留已有值和注释。
-未配置调度时，调度部分只添加注释示例，迁移不会开启 GPT 分流。容量估算和授权范围见
+未配置调度时，调度部分只添加注释示例。
+
+新配置自带默认关闭的[容量分流模板](crates/crosslane-core/src/config/capacity_failover.toml)，涵盖 `stateless_text` 和 `claude_code` 两类请求。
+如果没有容量分流规则或模板，迁移会追加这份注释模板。已有 `capacity_shortage` 规则只补缺项，保留原有请求类型和授权范围。
+迁移不会开启 GPT 分流。容量估算和授权范围见
 [Kiro 调度指南](docs/kiro-scheduling.md)。
 
 ## 日常命令

@@ -28,7 +28,10 @@ crosslane --json config validate docs/examples/kiro-scheduling.toml
 
 升级不会自动改写已有配置。迁移命令需要同时升级 `crosslane` 和运行中的 `crosslaned`。命令操作 daemon 正在使用的配置文件，路径须指向普通文件，不能是符号链接。先执行 `crosslane config migrate --dry-run` 查看待补齐的字段路径。预览不显示配置值，不写盘、不备份、不重载。
 
-以 v2.5.6 原版模板为例，当前版本只补齐 `tasks.account_refresh_concurrency = 4` 和 `notify.model_check_interval_ms = 300000`，另附一份注释形式的调度示例。自定义过的配置以本机预览为准。
+新安装的 `config.toml` 包含默认关闭的[容量分流模板](../crates/crosslane-core/src/config/capacity_failover.toml)。升级时，`config migrate` 分别检查调度和容量分流。
+
+- 没有容量分流规则或模板时，追加完整的注释模板。即使 v2.6.0 配置已有调度示例，也会补上这部分。JSON 预览用 `capacity_reference_added = true` 标识，注释不计入 `added` 字段列表。
+- 已有 `capacity_shortage` 规则时，按原有效值补齐规则、已有质量设置及对应目标预算中的缺项。整块质量设置或目标预算缺失时，只在注释模板中提供示例。保留显式开关、触发条件和请求类型。原来省略 `request_classes` 的规则仍只允许 `stateless_text`，不会自动授权 Claude Code。其他分流规则保持原样。
 
 确认后执行 `crosslane config migrate`。daemon 按当前有效配置补齐缺项，保留已有值和注释。未配置调度时，调度部分只添加注释示例，不启用调度。迁移不会开启 GPT 分流，也不会替换已有的服务、Key 或分流授权。随安装位置变化的 `admin.socket` 若已省略，迁移后仍由运行环境决定。已有简写及其隐含值会保留，之后请直接修改对应字段，避免用简写和完整写法重复定义同一项。
 
@@ -404,6 +407,10 @@ max_requests_per_second = 12
 ### 5.1 按当前服务的容量缺口分流
 
 `capacity_shortage` 是独立的可选触发条件，需要 `scheduling_schema >= 3`。它适用于账号额度不足、正在轮休、其它服务占满共享账号或当前在途超出可用名额的情况。仅配置 `claude_group_empty` 不会在额度耗尽时接管。应急轮换与此触发条件可以分别启用。
+
+首次配置可用 `crosslane config edit` 编辑完整文件，搜索“Claude 容量分流”。模板包含共享目标预算、分流规则、质量标准、部分分流参数和目标映射。规则与映射的 `enabled` 均为 `false`，`when = "never"`、`quality.accepted = false`、`partial.mode = "off"`。模板列出 `stateless_text` 和 `claude_code` 两类请求，未验收的类型请移除。
+
+首次执行 `pool scheduling observe` 时，CLI 会沿用完整容量模板中的调度表名。已有调度配置时，以实际使用的 `pool.scheduling` 或 `pool.untagged` 为准。复用已有的映射和预算。如果已有 `model_mapping = []`，请先移除空数组再使用 `[[model_mapping]]`。非空内联数组应在原处合并，避免重复定义。按实际服务、Key ID 和模型填写，核验目标和质量后按上节步骤分阶段启用。
 
 在**已有且获批**的具体 Claude → GPT 规则的 `partial` 表内合并这些字段。若已有其它触发条件，按需保留它们。使用顶层 `failover = "overflow"` 或 `"adaptive"` 简写时省略下面的 `mode`。
 
