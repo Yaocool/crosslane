@@ -13,6 +13,125 @@ use tokio::process::Command;
 const KIRO_SSO_START_URL: &str = "https://configured.awsapps.com/start";
 
 #[tokio::test]
+async fn claude_code_module_checks_daemon_support() {
+    for args in [
+        &["config", "show", "claude-code", "--effective"][..],
+        &["config", "edit", "claude-code"][..],
+        &["config", "reset", "claude_code", "--yes"][..],
+    ] {
+        let (output, requests) = run(args, vec![json!({"claude_code_auto_mode":false})]).await;
+        assert!(!output.status.success());
+        assert_eq!(requests[0].method, method::V2_CAPABILITIES);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("claude-code-auto-mode"));
+    }
+}
+
+#[tokio::test]
+async fn full_editor_cannot_publish_unsupported_auto_mode_settings() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("config.toml");
+    let original = "[features]\nenable_request_redaction = true\n";
+    fs::write(&file, original).unwrap();
+    let editor = workspace.path().join("edit.sh");
+    fs::write(
+        &editor,
+        "printf '%s\\n' '[claude_code.auto_mode]' 'enabled = true' >> \"$1\"\n",
+    )
+    .unwrap();
+    let script = format!("/bin/sh '{}'", editor.display());
+    let (output, requests) = run_configured_cli(
+        workspace.path(),
+        &["config", "edit"],
+        vec![
+            json!({
+                "config_file":file,"accounts_file":"","daily_file":"","stats_file":"","admin_socket":""
+            }),
+            json!({}),
+        ],
+        true,
+        None,
+        Some(&script),
+    )
+    .await;
+    assert!(!output.status.success());
+    assert_eq!(requests[1].method, method::V2_CAPABILITIES);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("claude-code-auto-mode"));
+    assert_eq!(fs::read_to_string(file).unwrap(), original);
+}
+
+#[tokio::test]
+async fn claude_code_auto_mode_edits_only_review_settings_and_checks_capability() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("config.toml");
+    let raw = r#"# keep the production map
+[[model_mapping]]
+name = "all"
+type = "replace"
+source_models = ["claude*"]
+target_models = ["gpt-5.6-terra"]
+"#;
+    fs::write(&file, raw).unwrap();
+    let settings = json!({"enabled":true,"classifier_model":"review-model","timeout_secs":15,"max_concurrency":3});
+    let path = json!({"config_file":file,"accounts_file":"","daily_file":"","stats_file":"","admin_socket":""});
+    let (output, requests) = run(
+        &[
+            "claude-code",
+            "auto-mode",
+            "set",
+            "--classifier-model",
+            "review-model",
+            "--timeout-secs",
+            "15",
+            "--max-concurrency",
+            "3",
+        ],
+        vec![
+            json!({"claude_code_auto_mode":true}),
+            path.clone(),
+            json!({"applied":true,"needs_restart":[]}),
+            json!({"path":file,"raw":"","effective_json":{"claude_code":{"auto_mode":settings}}}),
+        ],
+    )
+    .await;
+    assert_success(&output);
+    assert_eq!(
+        requests
+            .iter()
+            .map(|req| req.method.as_str())
+            .collect::<Vec<_>>(),
+        [
+            method::V2_CAPABILITIES,
+            method::CONFIG_PATH,
+            method::CONFIG_RELOAD,
+            method::CONFIG_SHOW
+        ]
+    );
+    let shown: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let updated = fs::read_to_string(&file).unwrap();
+    assert!(updated.contains("# keep the production map"));
+    let config: crosslane_core::config::Config = toml::from_str(&updated).unwrap();
+    assert_eq!(
+        shown,
+        serde_json::to_value(&config.claude_code.auto_mode).unwrap()
+    );
+    assert_eq!(shown["classifier_model"], "review-model");
+    assert_eq!(config.model_mapping[0].source_models, ["claude*"]);
+    assert_eq!(config.model_mapping[0].target_models, ["gpt-5.6-terra"]);
+    for replies in [
+        vec![json!({})],
+        vec![json!({"claude_code_auto_mode":true}), path],
+    ] {
+        let (output, _) = run(
+            &["claude-code", "auto-mode", "set", "--timeout-secs", "0"],
+            replies,
+        )
+        .await;
+        assert!(!output.status.success());
+        assert_eq!(fs::read_to_string(&file).unwrap(), updated);
+    }
+}
+
+#[tokio::test]
 async fn kiro_device_login_needs_no_password_and_keeps_codes_out_of_json() {
     let (output, requests) = run(
         &[

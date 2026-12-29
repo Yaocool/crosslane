@@ -73,6 +73,14 @@ struct TimeRangeArgs {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Claude Code 客户端专属功能。
+    #[command(
+        after_help = "示例：\n  crosslane claude-code auto-mode show\n  crosslane claude-code auto-mode help --all"
+    )]
+    ClaudeCode {
+        #[command(subcommand)]
+        command: crate::commands::runtime::claude_code::Command,
+    },
     /// 管理 Admin REST 令牌、Kiro 官方管理凭证与企业订阅；通过 Unix socket 执行。
     #[command(
         after_help = "通过 crosslane config edit admin 开启 [status_http] 监听。保存并重载成功后，使用 --enable-rest 创建令牌并开启 Admin REST。Kiro 企业订阅 CLI 通过 Unix socket 执行，可独立使用。\n\n示例：\n  crosslane admin token create --name ops --enable-rest\n  crosslane admin token list\n  crosslane admin token rotate ops\n  crosslane admin token revoke ops\n  crosslane admin kiro configure\n  crosslane admin kiro show\n  crosslane admin kiro subscription profiles\n  crosslane admin kiro subscription add user@example.com --plan power --dry-run\n  crosslane admin kiro subscription show user@example.com\n\n操作说明：crosslane guide admin"
@@ -1105,6 +1113,9 @@ async fn main() -> Result<()> {
     let mut client = AdminClient::connect(socket);
 
     match command {
+        Command::ClaudeCode { command } => {
+            crate::commands::runtime::claude_code::run(&mut client, command, cli.json).await?;
+        }
         Command::Status {
             watch,
             range,

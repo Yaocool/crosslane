@@ -260,6 +260,7 @@ fn validate_scope(cli: &Cli, require_provider: bool) -> Result<(), String> {
     let kiro_only = matches!(
         &cli.command,
         Some(Command::Diagnose { .. })
+            | Some(Command::ClaudeCode { .. })
             | Some(Command::Account {
                 command: Some(
                     AccountCommand::Overage { .. }

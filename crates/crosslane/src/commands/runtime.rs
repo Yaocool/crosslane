@@ -23,6 +23,7 @@ use crate::client::AdminClient;
 use crate::output::{format_timestamp, print_json, print_json_line, render_table};
 use crate::ModelMapCommand;
 
+pub(crate) mod claude_code;
 pub(crate) mod scheduling;
 
 #[derive(Debug, Subcommand)]
@@ -2492,6 +2493,16 @@ const CONFIG_MODULES: &[ConfigModule] = &[
         is_array: false,
     },
     ConfigModule {
+        name: "claude-code",
+        key: "claude_code",
+        category: "来源参数",
+        scope: "kiro",
+        description: "Claude Code Auto Mode 服务端工具审核",
+        preferred_command: "claude-code auto-mode",
+        aliases: &[],
+        is_array: false,
+    },
+    ConfigModule {
         name: "features",
         key: "features",
         category: "来源参数",
@@ -2696,6 +2707,9 @@ pub async fn show_config(
     json: bool,
 ) -> Result<()> {
     let module = module.map(resolve_config_module).transpose()?;
+    if effective && module.is_some_and(|module| module.key == "claude_code") {
+        claude_code::ensure_supported(client).await?;
+    }
     let mut show: ConfigShowResult = client
         .call(method::CONFIG_SHOW, serde_json::json!({}))
         .await?;
@@ -2795,7 +2809,7 @@ fn render_config_module_editor(
 ) -> Result<String> {
     let mut body = render_config_module_document(raw, module)?;
     let editor_keys = module.editor_keys();
-    if editor_keys.len() > 1 || module.key == "sso" {
+    if editor_keys.len() > 1 || matches!(module.key, "sso" | "claude_code") {
         let source = raw.parse::<DocumentMut>().context("配置文件 TOML 无效")?;
         let defaults = crosslane_store::bootstrap::render_default_config(admin_socket)
             .parse::<DocumentMut>()
@@ -3087,6 +3101,17 @@ async fn edit_full_config(client: &mut AdminClient, json: bool, force: bool) -> 
     scheduling::ensure_supported(client, &config, &edited).await?;
     let changed = edited.as_bytes() != original;
     if changed {
+        // An older daemon may silently ignore new settings. Still let users
+        // edit unrelated modules or remove an unsupported table.
+        let after = toml::from_str::<toml::Value>(&edited)?;
+        if let Some(settings) = after.get("claude_code") {
+            let before = std::str::from_utf8(&original)
+                .ok()
+                .and_then(|raw| raw.parse::<toml::Value>().ok());
+            if before.as_ref().and_then(|v| v.get("claude_code")) != Some(settings) {
+                claude_code::ensure_supported(client).await?;
+            }
+        }
         crosslane_store::atomic::write_bytes_atomically(&path, edited.as_bytes(), Some(0o600))
             .await?;
     }
@@ -3111,6 +3136,9 @@ async fn edit_config_module(
     json: bool,
     force: bool,
 ) -> Result<()> {
+    if module.key == "claude_code" {
+        claude_code::ensure_supported(client).await?;
+    }
     let paths: ConfigPathResult = client
         .call(method::CONFIG_PATH, serde_json::json!({}))
         .await?;
@@ -3316,6 +3344,9 @@ pub async fn reset_config(
 ) -> Result<Option<ConfigResetResult>> {
     let module = module.map(resolve_config_module).transpose()?;
     if let Some(module) = module {
+        if module.key == "claude_code" {
+            claude_code::ensure_supported(client).await?;
+        }
         if !module.resettable() {
             return Err(anyhow!(
                 "配置模块 {} 属于基础服务资源，不能通过 config reset 清空；请使用 `{}` 显式管理，或执行完整 `crosslane uninstall`",
