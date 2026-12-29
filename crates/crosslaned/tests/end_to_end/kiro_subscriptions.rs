@@ -72,6 +72,7 @@ async fn kiro_subscriptions_work_without_rest_and_use_hot_loaded_private_credent
         (method::ADMIN_KIRO_SUBSCRIPTION_PROFILES, json!({})),
         (method::ADMIN_KIRO_SUBSCRIPTION_SCOPE, json!({})),
         (method::ADMIN_KIRO_SUBSCRIPTION_USERS, json!({})),
+        (method::ADMIN_KIRO_SUBSCRIPTION_SUMMARY, json!({})),
         (method::ADMIN_KIRO_SUBSCRIPTION_LIST, json!({})),
         (
             method::ADMIN_KIRO_SUBSCRIPTION_SHOW,
@@ -114,6 +115,10 @@ async fn kiro_subscriptions_work_without_rest_and_use_hot_loaded_private_credent
         ),
         (
             method::ADMIN_KIRO_SUBSCRIPTION_USERS,
+            json!({"scope":{"region":"invalid"}}),
+        ),
+        (
+            method::ADMIN_KIRO_SUBSCRIPTION_SUMMARY,
             json!({"scope":{"region":"invalid"}}),
         ),
         (

@@ -214,6 +214,7 @@ pub mod method {
     pub const ADMIN_KIRO_SUBSCRIPTION_PROFILES: &str = "admin.kiro.subscription.profiles";
     pub const ADMIN_KIRO_SUBSCRIPTION_SCOPE: &str = "admin.kiro.subscription.scope";
     pub const ADMIN_KIRO_SUBSCRIPTION_USERS: &str = "admin.kiro.subscription.users";
+    pub const ADMIN_KIRO_SUBSCRIPTION_SUMMARY: &str = "admin.kiro.subscription.summary";
     pub const ADMIN_KIRO_SUBSCRIPTION_LIST: &str = "admin.kiro.subscription.list";
     pub const ADMIN_KIRO_SUBSCRIPTION_SHOW: &str = "admin.kiro.subscription.show";
     pub const ADMIN_KIRO_SUBSCRIPTION_ADD: &str = "admin.kiro.subscription.add";
@@ -237,6 +238,7 @@ pub mod method {
         ADMIN_KIRO_SUBSCRIPTION_PROFILES,
         ADMIN_KIRO_SUBSCRIPTION_SCOPE,
         ADMIN_KIRO_SUBSCRIPTION_USERS,
+        ADMIN_KIRO_SUBSCRIPTION_SUMMARY,
         ADMIN_KIRO_SUBSCRIPTION_LIST,
         ADMIN_KIRO_SUBSCRIPTION_SHOW,
         ADMIN_KIRO_SUBSCRIPTION_ADD,

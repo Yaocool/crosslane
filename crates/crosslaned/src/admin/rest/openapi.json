@@ -2500,7 +2500,7 @@
         ],
         "summary": "List Identity Center users and their direct Kiro subscriptions",
         "operationId": "kiro_enterprise_list_users",
-        "description": "Separate from Crosslane local accounts. Includes all users in the discovered identity store. Application group claims are returned separately; individual user reads expand group membership. Pagination fails explicitly rather than returning partial data (100 pages / 10000 entries per collection). Aggregate upstream response data is limited to 16 MiB; partial results are not returned.",
+        "description": "Lists all users in the discovered AWS identity store, including users without a subscription. Use /accounts?provider=kiro for local Crosslane accounts. Group claims are separate. Group-only activation requires a matching applicationArn in the user subscription record. Individual reads also verify membership. Directory and claim pagination failures fail the request (100 pages, 10000 entries and 16 MiB per collection). If the optional ListUserSubscriptions lookup fails, the response includes activation_lookup_error and all users have null activated_at and estimated_monthly_cost_usd. For counts and estimated costs by plan, use /kiro/enterprise/users/summary.",
         "responses": {
           "200": {
             "description": "Success or validated dry-run preview",
@@ -2516,6 +2516,124 @@
                       "$ref": "#/components/schemas/KiroUserList"
                     }
                   }
+                }
+              }
+            },
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "description": "Read-only Admin token cannot write, or AWS credentials lack permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "$ref": "#/components/schemas/KiroEnterpriseError"
+                    }
+                  ]
+                }
+              }
+            },
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            }
+          },
+          "default": {
+            "description": "Invalid request, ambiguous selection, AWS failure or unavailable daemon credentials. No raw AWS error body is exposed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "$ref": "#/components/schemas/KiroEnterpriseError"
+                    }
+                  ]
+                }
+              }
+            },
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/KiroRegion"
+          },
+          {
+            "$ref": "#/components/parameters/KiroLegacy"
+          },
+          {
+            "$ref": "#/components/parameters/KiroProfileArn"
+          },
+          {
+            "$ref": "#/components/parameters/KiroApplicationArn"
+          },
+          {
+            "$ref": "#/components/parameters/KiroIdentityCenterRegion"
+          }
+        ]
+      }
+    },
+    "/kiro/enterprise/users/summary": {
+      "get": {
+        "tags": [
+          "KiroEnterprise"
+        ],
+        "summary": "Summarize Kiro account counts and estimated monthly costs by plan",
+        "operationId": "kiro_enterprise_user_summary",
+        "description": "Returns only data.summary for the selected AWS identity store, including totals and per-plan estimates. Uses the same scope selectors and cost rules as /kiro/enterprise/users, including full-month pricing for verified upgrades recorded by this daemon. When the optional activation lookup fails, account counts remain available. Check unestimated_accounts for incomplete costs. The details endpoint provides activation_lookup_error.",
+        "responses": {
+          "200": {
+            "description": "Account counts and estimated monthly costs without user or scope details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "summary"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "summary": {
+                          "$ref": "#/components/schemas/KiroUserSummary"
+                        }
+                      }
+                    }
+                  },
+                  "additionalProperties": false
                 }
               }
             },
@@ -2727,7 +2845,7 @@
         ],
         "summary": "Get a user's direct and group-inherited subscriptions",
         "operationId": "kiro_enterprise_get_user_subscription",
-        "description": "",
+        "description": "Includes the user's Kiro activation time and estimated subscription cost for the current UTC month when available. A failed ListUserSubscriptions lookup sets activation_lookup_error and leaves the subscription details available.",
         "responses": {
           "200": {
             "description": "Success or validated dry-run preview",
@@ -4855,6 +4973,8 @@
           "user_name",
           "display_name",
           "emails",
+          "activated_at",
+          "estimated_monthly_cost_usd",
           "direct_subscriptions"
         ],
         "properties": {
@@ -4880,6 +5000,23 @@
               "type": "string"
             }
           },
+          "activated_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Activation time of the highest confirmed active Kiro tier in the selected profile, in whole Unix seconds. Null if that tier has no valid date, only future timestamps, or conflicting dates. Check activation_lookup_error on the enclosing result."
+          },
+          "estimated_monthly_cost_usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "examples": [50.0, null],
+            "description": "Estimated subscription fee in USD for the current UTC month, rounded to cents. New seats are prorated by seconds from activation or the start of this month, whichever is later, until 00:00 UTC on the first of next month. A direct upgrade recorded by this daemon this month costs the full target price when AWS confirms that tier is active and activation is no later than upgrade acceptance. Other upgrades may be underestimated if AWS reset the activation date. Excludes overages, taxes and discounts. Null when the active plan or activation time cannot be determined."
+          },
           "direct_subscriptions": {
             "type": "array",
             "items": {
@@ -4887,6 +5024,77 @@
             }
           }
         }
+      },
+      "KiroUserSummary": {
+        "type": "object",
+        "description": "Each directory user counts once. The sum of the plan counts plus unclassified_accounts equals total_accounts. Costs sum the available per-user estimates in cents for the current UTC month.",
+        "required": [
+          "total_accounts",
+          "total_estimated_monthly_cost_usd",
+          "unclassified_accounts",
+          "unestimated_accounts",
+          "by_plan"
+        ],
+        "properties": {
+          "total_accounts": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "All directory users, including users without a subscription."
+          },
+          "total_estimated_monthly_cost_usd": {
+            "$ref": "#/components/schemas/KiroEstimatedCostSum"
+          },
+          "unclassified_accounts": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Users with no identifiable current plan, included in unestimated_accounts."
+          },
+          "unestimated_accounts": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Users with a null estimate, excluded from the cost sum."
+          },
+          "by_plan": {
+            "type": "array",
+            "description": "One row per supported plan in tier order, including plans with zero users. Each user counts once at the highest confirmed active tier in this profile. Only that tier's activation date can supply the estimate. When no active record matches, a unique current direct claim can identify the plan. Pending changes are excluded.",
+            "items": {
+              "type": "object",
+              "required": [
+                "plan",
+                "account_count",
+                "estimated_monthly_cost_usd",
+                "unestimated_accounts"
+              ],
+              "properties": {
+                "plan": {
+                  "$ref": "#/components/schemas/KiroEnterprisePlan"
+                },
+                "account_count": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "estimated_monthly_cost_usd": {
+                  "$ref": "#/components/schemas/KiroEstimatedCostSum"
+                },
+                "unestimated_accounts": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Accounts on this plan with a null estimate."
+                }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "KiroEstimatedCostSum": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "minimum": 0,
+        "description": "Sum of known monthly USD estimates. Zero for an empty set, null when there are accounts but none have an estimate. Check unestimated_accounts for partial sums."
       },
       "KiroUserList": {
         "type": "object",
@@ -4905,6 +5113,10 @@
               "$ref": "#/components/schemas/KiroEnterpriseUser"
             }
           },
+          "activation_lookup_error": {
+            "type": "string",
+            "description": "Sanitized error code present only when the optional ListUserSubscriptions lookup fails."
+          },
           "group_subscriptions": {
             "type": "array",
             "items": {
@@ -4912,7 +5124,8 @@
             },
             "description": "All application group claims. Memberships are expanded only by the individual user subscription endpoint."
           }
-        }
+        },
+        "additionalProperties": false
       },
       "KiroUserSubscription": {
         "type": "object",
@@ -4927,6 +5140,10 @@
           },
           "user": {
             "$ref": "#/components/schemas/KiroEnterpriseUser"
+          },
+          "activation_lookup_error": {
+            "type": "string",
+            "description": "Sanitized error code present only when the optional ListUserSubscriptions lookup fails."
           },
           "group_subscriptions": {
             "type": "array",

@@ -60,6 +60,7 @@ pub async fn dispatch(state: &Arc<AppState>, request: Request) -> Response {
         | method::ADMIN_KIRO_SUBSCRIPTION_PROFILES
         | method::ADMIN_KIRO_SUBSCRIPTION_SCOPE
         | method::ADMIN_KIRO_SUBSCRIPTION_USERS
+        | method::ADMIN_KIRO_SUBSCRIPTION_SUMMARY
         | method::ADMIN_KIRO_SUBSCRIPTION_LIST
         | method::ADMIN_KIRO_SUBSCRIPTION_SHOW
         | method::ADMIN_KIRO_SUBSCRIPTION_ADD

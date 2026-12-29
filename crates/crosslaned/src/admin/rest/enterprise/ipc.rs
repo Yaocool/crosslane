@@ -59,6 +59,7 @@ enum Operation {
     Profiles(Scoped),
     Scope(Scoped),
     Users(Scoped),
+    Summary(Scoped),
     List(Scoped),
     Show(User),
     Mutation {
@@ -108,6 +109,7 @@ fn operation(name: &str, params: Value) -> Result<Operation> {
         }
         method::ADMIN_KIRO_SUBSCRIPTION_SCOPE => parse(params).map(Operation::Scope),
         method::ADMIN_KIRO_SUBSCRIPTION_USERS => parse(params).map(Operation::Users),
+        method::ADMIN_KIRO_SUBSCRIPTION_SUMMARY => parse(params).map(Operation::Summary),
         method::ADMIN_KIRO_SUBSCRIPTION_LIST => parse(params).map(Operation::List),
         method::ADMIN_KIRO_SUBSCRIPTION_SHOW => parse(params).map(Operation::Show),
         method::ADMIN_KIRO_SUBSCRIPTION_ADD => {
@@ -200,6 +202,7 @@ async fn execute(app: &Arc<AppState>, name: &str, params: Value, request_id: &st
         Operation::Profiles(input)
         | Operation::Scope(input)
         | Operation::Users(input)
+        | Operation::Summary(input)
         | Operation::List(input) => &input.scope,
         Operation::Show(input) => &input.scope,
         Operation::Mutation { scope, .. } => scope,
@@ -227,6 +230,13 @@ async fn execute(app: &Arc<AppState>, name: &str, params: Value, request_id: &st
         Operation::Users(_) => value(
             client
                 .users(&selector)
+                .await
+                .map_err(RestError::from)
+                .map_err(rpc_error)?,
+        ),
+        Operation::Summary(_) => value(
+            client
+                .user_summary(&selector)
                 .await
                 .map_err(RestError::from)
                 .map_err(rpc_error)?,

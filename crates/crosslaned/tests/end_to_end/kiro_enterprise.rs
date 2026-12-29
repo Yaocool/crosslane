@@ -6,6 +6,14 @@ use serde_json::{json, Value};
 async fn kiro_enterprise_routes_keep_admin_auth_roles_and_aws_credentials_separate() {
     let fixture = AdminFixture::start(false).await;
     let prefix = "/kiro/enterprise";
+    for (path, token, status) in [
+        ("/users/summary", None, 401),
+        ("/users/summary?dry_run=true", Some(READ_TOKEN), 400),
+        ("/users/summary?region=us-east-1&profile_arn=test&application_arn=app&identity_center_region=us-west-2&legacy=false", Some(READ_TOKEN), 503),
+    ] {
+        let response = fixture.request(Method::GET, &format!("{prefix}{path}"), token).send().await.unwrap();
+        assert_eq!(response.status(), status, "{path}");
+    }
     assert_eq!(
         fixture
             .request(Method::GET, &format!("{prefix}/plans"), None)
@@ -45,6 +53,8 @@ async fn kiro_enterprise_routes_keep_admin_auth_roles_and_aws_credentials_separa
         "/profiles",
         "/scope",
         "/users",
+        "/users/summary",
+        "/users/summary/subscription",
         "/subscriptions",
         "/users/fixture/subscription",
     ] {

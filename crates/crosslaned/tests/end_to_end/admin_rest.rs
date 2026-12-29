@@ -276,7 +276,25 @@ async fn admin_rest_authentication_is_independent_rotatable_and_audited_without_
     assert_eq!(schema["openapi"], "3.1.0");
     assert!(schema.get("data").is_none());
     assert_eq!(schema["security"][0], json!({"AdminBearer":[]}));
-    assert_eq!(schema["paths"].as_object().unwrap().len(), 33);
+    assert_eq!(schema["paths"].as_object().unwrap().len(), 34);
+    let summary = &schema["paths"]["/kiro/enterprise/users/summary"]["get"];
+    assert_eq!(
+        summary["parameters"],
+        schema["paths"]["/kiro/enterprise/users"]["get"]["parameters"]
+    );
+    let summary_data =
+        &summary["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["data"];
+    assert_eq!(summary_data["required"], json!(["summary"]));
+    assert_eq!(summary_data["additionalProperties"], false);
+    assert_eq!(
+        summary_data["properties"],
+        json!({"summary":{"$ref":"#/components/schemas/KiroUserSummary"}})
+    );
+    assert!(
+        schema["components"]["schemas"]["KiroUserList"]["properties"]
+            .get("summary")
+            .is_none()
+    );
     let removal = &schema["paths"]["/accounts/{provider}/{account}"]["delete"];
     assert!(removal["parameters"]
         .as_array()

@@ -30,6 +30,7 @@ pub(super) fn router() -> Router<RestState> {
         .route("/profiles", get(profiles))
         .route("/scope", get(scope))
         .route("/users", get(users))
+        .route("/users/summary", get(user_summary))
         .route("/subscriptions", get(subscriptions))
         .route(
             "/users/:user/subscription",
@@ -65,7 +66,6 @@ impl Control {
         dry_run: bool,
         audit: RequestAudit,
     ) -> Result<MutationResult> {
-        let client = client.with_mutation_coordinator(self.mutations.clone());
         let operation = mutation.operation();
         run_detached(
             self.slots.clone(),
@@ -219,7 +219,14 @@ async fn context(
     let (settings, _) = crate::admin::handlers::kiro_credentials::effective(&state.app.paths)
         .await
         .map_err(|_| configuration_error())?;
-    context_from_settings(input, &settings.ok_or_else(configuration_error)?)
+    let (client, selector) =
+        context_from_settings(input, &settings.ok_or_else(configuration_error)?)?;
+    Ok((
+        client
+            .with_mutation_coordinator(state.enterprise.mutations.clone())
+            .with_upgrade_file(state.app.paths.data_dir.join("kiro-upgrades.json")),
+        selector,
+    ))
 }
 
 #[cfg(test)]
@@ -295,6 +302,12 @@ async fn users(State(state): State<RestState>, request: Request) -> Result {
     let input = ScopeQuery::for_non_delete(&request)?;
     let (client, selector) = context(&state, &input).await?;
     Ok(ok(client.users(&selector).await?))
+}
+
+async fn user_summary(State(state): State<RestState>, request: Request) -> Result {
+    let input = ScopeQuery::for_non_delete(&request)?;
+    let (client, selector) = context(&state, &input).await?;
+    Ok(ok(client.user_summary(&selector).await?))
 }
 
 async fn subscriptions(State(state): State<RestState>, request: Request) -> Result {
