@@ -1481,6 +1481,77 @@ pub fn resolve_user_agent_check_policy(
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClaudeCodeConfig {
+    pub auto_mode: AutoModeConfig,
+}
+
+/// Server-side tool review for Claude Code on the Kiro Messages route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoModeConfig {
+    pub enabled: bool,
+    pub provider: String,
+    pub classifier_model: String,
+    pub timeout_secs: u64,
+    pub max_concurrency: usize,
+    pub fail_closed: bool,
+}
+
+impl Default for AutoModeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            provider: "kiro".into(),
+            classifier_model: "gpt-5.6-terra".into(),
+            timeout_secs: 10,
+            max_concurrency: 10,
+            fail_closed: true,
+        }
+    }
+}
+
+impl AutoModeConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.provider != "kiro" {
+            return invalid_config("claude_code.auto_mode.provider", "only kiro is supported");
+        }
+        let model = &self.classifier_model;
+        if model.is_empty()
+            || model.len() > 256
+            || model.eq_ignore_ascii_case("auto")
+            || !model
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || b"-._:".contains(&ch))
+        {
+            return invalid_config(
+                "claude_code.auto_mode.classifier_model",
+                "expected a concrete Kiro model ID without a provider prefix",
+            );
+        }
+        if !(1..=120).contains(&self.timeout_secs) {
+            return invalid_config(
+                "claude_code.auto_mode.timeout_secs",
+                "must be between 1 and 120",
+            );
+        }
+        if !(1..=1024).contains(&self.max_concurrency) {
+            return invalid_config(
+                "claude_code.auto_mode.max_concurrency",
+                "must be between 1 and 1024",
+            );
+        }
+        if !self.fail_closed {
+            return invalid_config(
+                "claude_code.auto_mode.fail_closed",
+                "must be true, missing verdicts cannot authorize tools",
+            );
+        }
+        Ok(())
+    }
+}
+
 /// 顶层配置。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -1495,6 +1566,7 @@ pub struct Config {
     pub pool: PoolConfig,
     /// 功能开关。
     pub features: FeaturesConfig,
+    pub claude_code: ClaudeCodeConfig,
     /// 模型发现。
     pub models: ModelsConfig,
     /// 周期任务。
@@ -1621,6 +1693,7 @@ impl Config {
 
     /// 校验配置。
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.claude_code.auto_mode.validate()?;
         if self.server.port < 1024 {
             return Err(ConfigError::InvalidPort(self.server.port));
         }
@@ -2884,6 +2957,16 @@ quota_error_threshold = 50
 # ----------------------------------------------------------------------------
 # Kiro 协议转换与工具功能
 # ----------------------------------------------------------------------------
+[claude_code.auto_mode]
+# 仅审核 Claude Code 在 Kiro Messages 中请求的客户端工具调用。审核模型独立于 model-map。
+enabled = true
+provider = "kiro"
+classifier_model = "gpt-5.6-terra"
+timeout_secs = 10
+max_concurrency = 10
+# 审核失败时绝不自动放行。
+fail_closed = true
+
 [features]
 # 普通工具调用结束后由代理自动续轮的最大次数；0 表示不自动续轮，硬上限 30。
 auto_continue_rounds = 0

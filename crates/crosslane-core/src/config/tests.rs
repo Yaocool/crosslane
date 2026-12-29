@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn claude_code_review_defaults_and_bounds_are_independent_of_mapping() {
+    let config: Config = toml::from_str("").unwrap();
+    let settings = &config.claude_code.auto_mode;
+    assert!(settings.enabled && settings.fail_closed);
+    assert_eq!(settings.classifier_model, "gpt-5.6-terra");
+    assert_eq!(settings.timeout_secs, 10);
+    assert_eq!(settings.max_concurrency, 10);
+    assert!(config.model_mapping.is_empty());
+    for field in [
+        "timeout_secs = 0",
+        "timeout_secs = 121",
+        "max_concurrency = 0",
+        "max_concurrency = 1025",
+        "fail_closed = false",
+        "provider = 'copilot'",
+        "classifier_model = ''",
+        "classifier_model = 'auto'",
+        "classifier_model = 'kiro/gpt-5.6-terra'",
+        "classifier_model = 'claude*'",
+    ] {
+        let config: Config = toml::from_str(&format!("[claude_code.auto_mode]\n{field}")).unwrap();
+        assert!(config.validate().is_err(), "{field}");
+    }
+}
+
+#[test]
 fn defaults_match_the_spec() {
     let config = Config::default();
     assert_eq!(config.server.host, "0.0.0.0");
