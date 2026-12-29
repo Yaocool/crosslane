@@ -2,10 +2,13 @@
 //! Credentials and discovery state live for one operation only. Identity Center
 //! is never written directly here. Kiro's Assignment RPCs can perform their own
 //! application-assignment writes inside AWS; we do not duplicate those calls.
+mod activation;
 mod coordinator;
+mod cost;
 mod identity;
 mod transport;
 mod types;
+mod upgrades;
 
 pub use coordinator::MutationCoordinator;
 pub use types::*;
@@ -15,6 +18,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use activation::{ActivationLookup, GroupClaims};
 use transport::{AwsTransport, Service};
 
 const MAX_PAGES: usize = 100;
@@ -24,6 +28,7 @@ const MAX_COLLECTION_BYTES: usize = 16 * 1024 * 1024;
 pub struct EnterpriseClient {
     transport: AwsTransport,
     mutations: Arc<MutationCoordinator>,
+    upgrade_file: Option<std::path::PathBuf>,
 }
 
 impl EnterpriseClient {
@@ -35,11 +40,18 @@ impl EnterpriseClient {
         Ok(Self {
             transport: AwsTransport::new(credentials, region, legacy)?,
             mutations: Arc::new(MutationCoordinator::default()),
+            upgrade_file: None,
         })
     }
 
     pub fn with_mutation_coordinator(mut self, mutations: Arc<MutationCoordinator>) -> Self {
         self.mutations = mutations;
+        self
+    }
+
+    /// Share current-month upgrade evidence across daemon restarts.
+    pub fn with_upgrade_file(mut self, path: std::path::PathBuf) -> Self {
+        self.upgrade_file = Some(path);
         self
     }
 
@@ -284,6 +296,28 @@ impl EnterpriseClient {
     }
 
     pub async fn users(&self, selector: &ScopeSelector) -> Result<UserList, EnterpriseError> {
+        let (mut list, activations) = self.user_directory(selector).await?;
+        for user in &mut list.users {
+            activations.apply(user);
+        }
+        Ok(list)
+    }
+
+    pub async fn user_summary(
+        &self,
+        selector: &ScopeSelector,
+    ) -> Result<UserSummaryResult, EnterpriseError> {
+        let (list, activations) = self.user_directory(selector).await?;
+        let accounts = list.users.iter().map(|user| activations.estimate(user));
+        Ok(UserSummaryResult {
+            summary: UserSummary::from_accounts(accounts),
+        })
+    }
+
+    async fn user_directory(
+        &self,
+        selector: &ScopeSelector,
+    ) -> Result<(UserList, ActivationLookup), EnterpriseError> {
         let scope = self.scope(selector).await?;
         let claims = self.claims(&scope).await?;
         let raw = self
@@ -316,14 +350,24 @@ impl EnterpriseClient {
             user.direct_subscriptions = direct.remove(user.user_id.as_str()).unwrap_or_default();
             users.push(user);
         }
-        Ok(UserList {
+        let group_subscriptions = claims
+            .into_iter()
+            .filter(|claim| claim.principal_type == "GROUP")
+            .collect::<Vec<_>>();
+        let activations = self
+            .load_activations(
+                &scope,
+                &users,
+                GroupClaims::Application(&group_subscriptions),
+            )
+            .await;
+        let list = UserList {
             scope,
             users,
-            group_subscriptions: claims
-                .into_iter()
-                .filter(|claim| claim.principal_type == "GROUP")
-                .collect(),
-        })
+            activation_lookup_error: activations.error,
+            group_subscriptions,
+        };
+        Ok((list, activations))
     }
 
     pub async fn user_subscription(
@@ -334,7 +378,7 @@ impl EnterpriseClient {
         validate_user_selector(user)?;
         let scope = self.scope(selector).await?;
         let claims = self.claims(&scope).await?;
-        let user = self.resolve_user(&scope, user, &claims).await?;
+        let mut user = self.resolve_user(&scope, user, &claims).await?;
         let memberships = self.pages(Service::IdentityStore, &scope.identity_center_region, "ListGroupMembershipsForMember",
             json!({"IdentityStoreId":scope.identity_store_id,"MemberId":{"UserId":user.user_id},"MaxResults":100}), "GroupMemberships", "NextToken").await?;
         let mut groups = HashSet::new();
@@ -361,10 +405,19 @@ impl EnterpriseClient {
         let group_subscriptions = claims
             .into_iter()
             .filter(|claim| claim.principal_type == "GROUP" && groups.contains(&claim.principal_id))
-            .collect();
+            .collect::<Vec<_>>();
+        let activations = self
+            .load_activations(
+                &scope,
+                std::slice::from_ref(&user),
+                GroupClaims::Inherited(&group_subscriptions),
+            )
+            .await;
+        activations.apply(&mut user);
         Ok(UserSubscription {
             scope,
             user,
+            activation_lookup_error: activations.error,
             group_subscriptions,
         })
     }
@@ -452,15 +505,18 @@ impl EnterpriseClient {
         let request_id = if dry_run {
             None
         } else {
-            self.transport
+            let response = self
+                .transport
                 .call(
                     Service::Assignments,
                     &scope.kiro_region,
                     mutation.operation(),
                     body,
                 )
-                .await?
-                .request_id
+                .await?;
+            // Keep the canonical user guard until the accepted change is recorded.
+            self.record_plan_change(&scope, &user, mutation).await;
+            response.request_id
         };
         Ok(MutationResult {
             status: if dry_run { "preview" } else { "api_accepted" },

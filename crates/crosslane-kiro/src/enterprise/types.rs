@@ -45,7 +45,7 @@ impl AwsCredentials {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Plan {
     Pro,
@@ -236,6 +236,10 @@ pub struct EnterpriseUser {
     pub user_name: Option<String>,
     pub display_name: Option<String>,
     pub emails: Vec<String>,
+    /// Kiro subscription activation in Unix seconds, independent of directory creation.
+    pub activated_at: Option<i64>,
+    /// Prorated subscription estimate for the current UTC month, in USD.
+    pub estimated_monthly_cost_usd: Option<f64>,
     pub direct_subscriptions: Vec<SubscriptionClaim>,
 }
 
@@ -270,6 +274,8 @@ impl EnterpriseUser {
                         .map(str::to_owned)
                 })
                 .collect(),
+            activated_at: None,
+            estimated_monthly_cost_usd: None,
             direct_subscriptions: claims
                 .iter()
                 .filter(|claim| claim.principal_type == "USER" && claim.principal_id == user_id)
@@ -281,9 +287,33 @@ impl EnterpriseUser {
 }
 
 #[derive(Debug, Serialize)]
+pub struct PlanSummary {
+    pub plan: Plan,
+    pub account_count: usize,
+    pub estimated_monthly_cost_usd: Option<f64>,
+    pub unestimated_accounts: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UserSummary {
+    pub total_accounts: usize,
+    pub total_estimated_monthly_cost_usd: Option<f64>,
+    pub unclassified_accounts: usize,
+    pub unestimated_accounts: usize,
+    pub by_plan: Vec<PlanSummary>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UserSummaryResult {
+    pub summary: UserSummary,
+}
+
+#[derive(Debug, Serialize)]
 pub struct UserList {
     pub scope: EnterpriseScope,
     pub users: Vec<EnterpriseUser>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activation_lookup_error: Option<&'static str>,
     /// Listing users does not expand each user's group memberships.
     pub group_subscriptions: Vec<SubscriptionClaim>,
 }
@@ -292,6 +322,8 @@ pub struct UserList {
 pub struct UserSubscription {
     pub scope: EnterpriseScope,
     pub user: EnterpriseUser,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activation_lookup_error: Option<&'static str>,
     pub group_subscriptions: Vec<SubscriptionClaim>,
 }
 

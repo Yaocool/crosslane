@@ -613,6 +613,7 @@ dependencies = [
  "crc32fast",
  "crosslane-core",
  "crosslane-provider",
+ "crosslane-store",
  "crosslane-translate",
  "dashmap",
  "futures",

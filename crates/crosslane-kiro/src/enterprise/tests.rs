@@ -3,6 +3,8 @@ use wiremock::matchers::{body_json, body_string, header, method};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use zeroize::Zeroizing;
 
+mod activation;
+mod cost;
 mod identifiers;
 mod review;
 
@@ -87,6 +89,7 @@ async fn fixture(claims: Vec<Value>) -> (MockServer, EnterpriseClient) {
     )
     .await;
     let client = EnterpriseClient {
+        upgrade_file: None,
         mutations: std::sync::Arc::new(MutationCoordinator::default()),
         transport: AwsTransport::new(credentials(), "us-east-1".into(), false)
             .unwrap()

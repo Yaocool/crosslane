@@ -11,6 +11,7 @@ crs = ["crosslane-translate/crs"]
 [dependencies]
 crosslane-core.workspace = true
 crosslane-provider.workspace = true
+crosslane-store.workspace = true
 crosslane-translate.workspace = true
 base64.workspace = true
 bytes.workspace = true

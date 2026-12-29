@@ -17,6 +17,7 @@ struct UserKey {
 #[derive(Default)]
 pub struct MutationCoordinator {
     users: Mutex<HashMap<UserKey, Weak<AsyncMutex<()>>>>,
+    pub(super) upgrades: AsyncMutex<super::upgrades::UpgradeRecords>,
 }
 
 impl MutationCoordinator {

@@ -169,6 +169,7 @@ async fn review_overlapping_plan_updates_for_the_same_user_do_not_race() {
     .await;
     let client = Arc::new(client);
     let second_client = EnterpriseClient {
+        upgrade_file: None,
         transport: AwsTransport::new(credentials(), "us-east-1".into(), false)
             .unwrap()
             .with_test_endpoint(server.uri()),
