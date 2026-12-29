@@ -23,9 +23,10 @@ callers need access to the management socket or must run inside the container.
 | `plans` | Static plan list; does not contact AWS or validate permissions |
 | `profiles` | Verify AWS identity and list profiles in the selected region |
 | `scope` | Discover and validate the profile, Identity Center instance, application and identity store |
-| `users` | All identity-store users with direct subscriptions; application GROUP claims listed separately |
+| `users` | Directory users, activation times and monthly estimates, with application GROUP claims listed separately |
+| `summary` | Account counts and estimated monthly costs by plan and in total, without user details |
 | `list` | All application USER/GROUP claims, including pending plans |
-| `show <USER>` | Direct and currently inherited group subscriptions |
+| `show <USER>` | Activation time, estimated monthly cost, direct subscriptions and currently inherited group subscriptions |
 | `add <USER> --plan <PLAN>` | Activate a direct subscription; reject an existing one |
 | `upgrade <USER> --plan <PLAN>` | Upgrade a unique direct subscription to a higher plan |
 | `downgrade <USER> --plan <PLAN>` | Downgrade a unique direct subscription to a lower plan |
@@ -33,6 +34,7 @@ callers need access to the management socket or must run inside the container.
 
 ```bash
 crosslane admin kiro subscription users
+crosslane --json admin kiro subscription summary
 crosslane --json admin kiro subscription list
 crosslane admin kiro subscription show user@example.com
 
@@ -182,9 +184,10 @@ Paths below are relative to `/admin/v1/kiro/enterprise`.
 | GET | `/plans` | Supported plan names and their AWS subscription types |
 | GET | `/profiles` | Verify the AWS caller and discover profiles in that account/region |
 | GET | `/scope` | Resolve/validate Profile, Identity Center instance, application and identity store |
-| GET | `/users` | Usernames, display names, emails, and direct claims for all directory users; group claims separately |
+| GET | `/users` | Directory profiles, activation times, monthly estimates and direct claims, plus separate group claims |
+| GET | `/users/summary` | Only `data.summary`, with account counts and estimated costs by plan and in total |
 | GET | `/subscriptions` | All USER/GROUP claims for the application, including pending plans |
-| GET | `/users/{user}/subscription` | Direct claims and claims inherited through current group memberships |
+| GET | `/users/{user}/subscription` | Subscription activation time, estimated monthly cost, direct claims and claims inherited through current group memberships |
 | POST | `/users/{user}/subscription` | Activate a direct USER subscription; existing direct claims return 409 |
 | POST | `/users/{user}/subscription/upgrade` | Strict upgrade |
 | POST | `/users/{user}/subscription/downgrade` | Strict downgrade |
@@ -223,8 +226,94 @@ Application group claims appear separately in `group_subscriptions`, without
 expanding members. An empty `direct_subscriptions` array does not exclude inherited
 access. Use `/users/{user}/subscription` (CLI `show`) for one user's direct and
 currently inherited claims. Missing directory names remain null; missing emails
-produce an empty array. Queries cover the selected account/region/application,
-not all AWS accounts or regions.
+produce an empty array.
+
+Read `data.summary.total_accounts` from `/users/summary` for the number of users in the
+selected AWS identity store, including those without a subscription. Plans come from
+claims for the selected region and application.
+For Kiro accounts added to the current Crosslane instance, use
+`GET /admin/v1/accounts?provider=kiro` and read the pre-pagination `data.total`.
+
+`data.users[].activated_at` and `data.user.activated_at` give the current Kiro
+subscription's activation time in whole Unix seconds. CLI `users` and `show`
+display UTC. Crosslane matches active Kiro entries in `ListUserSubscriptions`
+by user ID, current plan and grant source, excluding records that explicitly
+belong to another profile. Only the selected tier's `activationDate` is used.
+Pending subscriptions and missing, future or conflicting dates for that tier yield `null`.
+Directory creation, last activity and assignment dates never supply this value.
+
+If AWS omits `aggregatedSubscriptionType`, only direct claims can match.
+For group-only access, the list reports an activation time only when the user's
+subscription record explicitly identifies the selected `applicationArn`. If AWS
+omits it, the list returns `null`. Use `/users/{user}/subscription` to verify
+group membership and look up the user's activation time.
+
+The optional lookup requires `user-subscriptions:ListUserSubscriptions`. If AWS
+denies this call or any page fails, `data.activation_lookup_error` contains a
+code such as `aws_access_denied`. Each user's activation time and cost are then `null`, and the
+user and claim data remain available. Successful lookups omit the error field.
+Failures in profile discovery, directory reads or application claims still fail
+the request.
+
+### Estimated subscription fee for the current month
+
+`data.users[].estimated_monthly_cost_usd` and `data.user.estimated_monthly_cost_usd`
+give a per-user USD estimate for the current UTC month. Crosslane counts the
+matched active plan once per user. If the plan or activation time is uncertain,
+the value is `null`.
+
+For a new subscription, the estimate starts at activation or 00:00 UTC on the first of this month,
+whichever is later. It ends at 00:00 UTC on the first of next month. Multiply
+the monthly price by the seconds in that interval, divide by the total seconds
+in the month and round to the nearest cent. Earlier activations cost a full month.
+
+Crosslane uses [standard Kiro prices](https://kiro.dev/pricing/) of $20 for
+`pro`, $40 for `pro-plus`, $100 for `pro-max` and $200 for `power`. The estimate
+excludes overages, taxes and discounts.
+
+Under [Kiro enterprise billing](https://kiro.dev/docs/enterprise/billing/), a mid-month
+upgrade refunds the lower tier and charges the full monthly price of the new tier.
+At the midpoint of the month, a new Pro Max subscription costs an estimated $50.
+An upgrade from Pro to Pro Max costs an estimated $100. Pending downgrades do not
+change this month's estimate. The upgrade adjustment preserves AWS's `activated_at`.
+
+The daemon records AWS-accepted direct upgrades in `kiro-upgrades.json` in its data
+directory. It stores only a combined hash of the scope and user ID, the target plan
+and acceptance time. Previews and failed requests do not create upgrade records.
+Both endpoints apply the full monthly price only when a record for this UTC month
+matches the active direct subscription and activation is no later than acceptance.
+A new assignment clears the corresponding record. Upgrades made through the AWS
+console, another installation or an older version may lack a record. In that case
+the estimate uses the activation timestamp and may be low if AWS reset it.
+
+### Account and cost totals by plan
+
+`GET /users/summary` and `GET /users` accept the same scope parameters and each query
+AWS independently. A successful summary response contains only `data.summary`.
+It excludes users, emails, group claims and scope details. The user list omits
+`summary`. The corresponding CLI commands are `subscription summary` and `subscription users`.
+
+| Field | Meaning |
+| --- | --- |
+| `total_accounts` | Directory users, counting each UserId once |
+| `total_estimated_monthly_cost_usd` | Sum of per-user estimates rounded to cents for the current month |
+| `by_plan[]` | Each `plan` with its `account_count`, `estimated_monthly_cost_usd` and `unestimated_accounts` |
+| `unclassified_accounts` | Users with no subscription or no identifiable current plan, equal to the total less the sum of all plan counts |
+| `unestimated_accounts` | Users with a null estimate, including unclassified users |
+
+When multiple active plans match in the same profile, Crosslane follows
+[Kiro enterprise billing](https://kiro.dev/docs/enterprise/billing/) and counts the
+highest tier once. An explicitly active higher direct grant takes precedence even
+if AWS currently returns only the lower group's activation record.
+If that tier has no reliable activation date, its account count
+still includes the user and the cost is `null`. When no active record matches,
+a unique current direct plan still counts. Pending changes and group principals
+do not add accounts. Each subtotal and the overall
+total sum known estimates only. Empty sets cost zero. A nonempty set with no
+known costs returns `null`. If `unestimated_accounts` is positive, call `/users` with
+the same scope to inspect user details and any `data.activation_lookup_error`.
+
+### Request and response examples
 
 ```bash
 BASE=http://127.0.0.1:7651/admin/v1/kiro/enterprise
@@ -232,6 +321,8 @@ BASE=http://127.0.0.1:7651/admin/v1/kiro/enterprise
 curl -sS -H "Authorization: Bearer $CROSSLANE_ADMIN_TOKEN" "$BASE/profiles"
 curl -sS -H "Authorization: Bearer $CROSSLANE_ADMIN_TOKEN" "$BASE/scope"
 curl -sS -H "Authorization: Bearer $CROSSLANE_ADMIN_TOKEN" "$BASE/users?region=us-east-1"
+# Show only the summary
+curl -fsS -H "Authorization: Bearer $CROSSLANE_ADMIN_TOKEN" "$BASE/users/summary?region=us-east-1"
 curl -sS -H "Authorization: Bearer $CROSSLANE_ADMIN_TOKEN" "$BASE/subscriptions?region=us-east-1"
 ```
 
@@ -244,7 +335,8 @@ Authorization: Bearer <CROSSLANE_ADMIN_TOKEN>
 Accept: application/json
 ```
 
-Example response with fictional data:
+This fictional example is for April 2026. The user activated `pro-max` at
+00:00 UTC on April 16, with 15 days remaining. The estimate is $100 × 15 / 30 = $50.
 
 ```http
 HTTP/1.1 200 OK
@@ -268,6 +360,8 @@ Cache-Control: no-store
         "user_id": "11111111-1111-4111-8111-111111111111",
         "user_name": "user@example.com",
         "display_name": "Example User",
+        "activated_at": 1776297600,
+        "estimated_monthly_cost_usd": 50.0,
         "emails": [
           "user@example.com"
         ],
@@ -275,8 +369,8 @@ Cache-Control: no-store
           {
             "principal_type": "USER",
             "principal_id": "11111111-1111-4111-8111-111111111111",
-            "subscription_type": "KIRO_ENTERPRISE_PRO",
-            "plan": "pro",
+            "subscription_type": "KIRO_ENTERPRISE_PRO_MAX",
+            "plan": "pro-max",
             "pending_subscription_type": null,
             "pending_plan": null,
             "status": "ACTIVE"
@@ -285,6 +379,31 @@ Cache-Control: no-store
       }
     ],
     "group_subscriptions": []
+  }
+}
+```
+
+For the same example, `GET /admin/v1/kiro/enterprise/users/summary?region=us-east-1` returns the following response.
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{
+  "data": {
+    "summary": {
+      "total_accounts": 1,
+      "total_estimated_monthly_cost_usd": 50.0,
+      "unclassified_accounts": 0,
+      "unestimated_accounts": 0,
+      "by_plan": [
+        {"plan": "pro", "account_count": 0, "estimated_monthly_cost_usd": 0.0, "unestimated_accounts": 0},
+        {"plan": "pro-plus", "account_count": 0, "estimated_monthly_cost_usd": 0.0, "unestimated_accounts": 0},
+        {"plan": "pro-max", "account_count": 1, "estimated_monthly_cost_usd": 50.0, "unestimated_accounts": 0},
+        {"plan": "power", "account_count": 0, "estimated_monthly_cost_usd": 0.0, "unestimated_accounts": 0}
+      ]
+    }
   }
 }
 ```
@@ -405,9 +524,11 @@ q:CreateAssignment
   -> sso:CreateApplicationAssignment
 ```
 
-The Kiro console additionally uses actions such as `sso-directory:SearchUsers`,
-`sso-directory:DescribeUsers`, `sso:ListApplicationAssignments` and
-`user-subscriptions:ListUserSubscriptions` for its UI. Seeing those in console history does not
+User activation time queries also call `user-subscriptions:ListUserSubscriptions`.
+See the [AWS Kiro subscription report sample](https://github.com/aws-samples/sample-kiro-subscription-report/blob/main/kiro_subscription_report.py)
+for the upstream response fields. Subscription changes do not require that call. The Kiro console additionally uses actions
+such as `sso-directory:SearchUsers`, `sso-directory:DescribeUsers` and
+`sso:ListApplicationAssignments` for its UI. Seeing those in console history does not
 make them dependencies of Crosslane's activation request. Profile create/update/delete permissions
 are likewise not needed merely to activate a subscription in an existing profile.
 

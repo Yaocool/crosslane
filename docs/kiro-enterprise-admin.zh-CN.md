@@ -22,9 +22,10 @@ CLI 与 daemon 均需升级；Docker 调用端需能访问管理 socket，或在
 | `plans` | 静态套餐清单，不访问 AWS，也不验证权限 |
 | `profiles` | 验证 AWS 身份并列出当前区域的 Kiro Profile |
 | `scope` | 发现并验证 Profile、Identity Center 实例、应用与身份库 |
-| `users` | 身份库全部用户及直接订阅，应用 GROUP 订阅另列 |
+| `users` | 身份库用户、订阅激活时间和本月预估费用，应用 GROUP 订阅另列 |
+| `summary` | 只显示各套餐和全部账号的数量及本月预估费用 |
 | `list` | 当前应用全部 USER/GROUP 订阅及待生效套餐 |
-| `show <USER>` | 用户的直接订阅和当前组成员关系继承的订阅 |
+| `show <USER>` | 用户的订阅激活时间、本月预估费用、直接订阅和组继承订阅 |
 | `add <USER> --plan <PLAN>` | 开通直接订阅；已有直接订阅时拒绝重复开通 |
 | `upgrade <USER> --plan <PLAN>` | 升级唯一的直接订阅，目标套餐必须更高 |
 | `downgrade <USER> --plan <PLAN>` | 降级唯一的直接订阅，目标套餐必须更低 |
@@ -32,6 +33,7 @@ CLI 与 daemon 均需升级；Docker 调用端需能访问管理 socket，或在
 
 ```bash
 crosslane admin kiro subscription users
+crosslane --json admin kiro subscription summary
 crosslane --json admin kiro subscription list
 crosslane admin kiro subscription show user@example.com
 
@@ -176,9 +178,10 @@ AWS 凭据缺失、不完整或环境变量编码无效时，远程查询/写入
 | GET | `/plans` | `pro`、`pro-plus`、`pro-max`、`power` 与 AWS 套餐名 |
 | GET | `/profiles` | 验证 AWS 调用身份并列出该账号、该区域的 Kiro Profile |
 | GET | `/scope` | 自动发现并验证 Profile、Identity Center 实例、应用和身份库 |
-| GET | `/users` | 用户名、显示名、邮箱及直接订阅；包含身份库全部用户，组订阅另列 |
+| GET | `/users` | 全部目录用户的身份信息、订阅激活时间、本月预估费用和直接订阅，另列组订阅 |
+| GET | `/users/summary` | 只返回 `data.summary`，包含按套餐统计的账号数、费用及总计 |
 | GET | `/subscriptions` | 当前应用全部 USER/GROUP 订阅，包括当前套餐与待生效套餐 |
-| GET | `/users/{user}/subscription` | 指定用户的直接订阅和当前组成员关系继承的订阅 |
+| GET | `/users/{user}/subscription` | 指定用户的订阅激活时间、本月预估费用、直接订阅和组继承订阅 |
 | POST | `/users/{user}/subscription` | 开通直接 USER 订阅；已有直接订阅返回 409 |
 | POST | `/users/{user}/subscription/upgrade` | 严格升档 |
 | POST | `/users/{user}/subscription/downgrade` | 严格降档 |
@@ -212,8 +215,76 @@ Profile 的区域及所属 AWS 账号必须与当前请求和 STS 调用身份�
 `/users` 返回**身份库全部用户**，包含没有直接订阅的用户。应用组订阅单独放在
 `group_subscriptions`，不逐个展开成员；`direct_subscriptions` 为空也可能有组继承权益。
 查询某人的直接及当前组继承订阅使用 `/users/{user}/subscription`（CLI 为 `show`）。
-目录中缺失的用户名或显示名返回 null，缺失邮箱返回空数组。查询范围是选定的 AWS 账号、
-区域与应用，不是所有 AWS 账号或区域。
+目录中缺失的用户名或显示名返回 null，缺失邮箱返回空数组。
+
+所选 AWS 身份库的总人数见 `/users/summary` 的 `data.summary.total_accounts`，包含未订阅用户。
+套餐取自所选区域和应用的授权。
+统计当前 Crosslane 实例添加的 Kiro 账号时，调用 `GET /admin/v1/accounts?provider=kiro`
+并读取分页前的 `data.total`。
+
+`data.users[].activated_at` 和单用户查询的 `data.user.activated_at` 表示当前 Kiro
+订阅的激活时间，单位为 Unix 秒。CLI 的 `users` 和 `show` 以 UTC 显示。
+Crosslane 按用户 ID、当前套餐和授权来源匹配 `ListUserSubscriptions` 中状态为
+`ACTIVE` 的 Kiro 订阅，忽略明确属于其他 Profile 的记录。仅使用所选套餐的
+`activationDate`。待激活、缺少有效日期、日期在未来或同档日期冲突时返回 `null`。
+目录创建时间、最近活动时间和管理员分配套餐的时间都不会用来填充该字段。
+
+如果 AWS 省略授权来源 `aggregatedSubscriptionType`，只匹配该用户的直接订阅。
+对仅通过组获得订阅的用户，列表要求 AWS 记录中的 `applicationArn` 与所选应用一致。
+若缺少该字段，列表返回 `null`，可用 `/users/{user}/subscription` 核实组成员关系并查询时间。
+
+这项补充查询需要 `user-subscriptions:ListUserSubscriptions`。若权限不足或任一页失败，
+响应中的 `data.activation_lookup_error` 会给出错误码（如 `aws_access_denied`），
+每个账号的激活时间和预估费用均为 `null`，原有用户和订阅信息仍然可用。成功时省略该错误字段。
+Profile 发现、用户目录和应用订阅查询失败仍会导致整个请求失败。
+
+### 本月预估订阅费
+
+`data.users[].estimated_monthly_cost_usd` 和 `data.user.estimated_monthly_cost_usd`
+返回每位用户当月的预估订阅费，单位为美元。Crosslane 用当前生效套餐计算一次，
+激活时间或套餐无法确定时返回 `null`。
+
+首次开通按 UTC 自然月计算，从激活时间和本月 1 日 00:00 中较晚的时间起算，到下月 1 日 00:00 截止。
+预估费用等于套餐月价乘以这段时间的秒数，再除以本月总秒数，最后四舍五入到美分。
+月初前已激活的账号按整月估算。
+
+当前采用 [Kiro 标准月价](https://kiro.dev/pricing/)，`pro`、`pro-plus`、`pro-max`、`power`
+分别为 20、40、100、200 美元。估算仅包含订阅费，不计超额用量、税费和折扣。
+
+按 [Kiro 企业计费规则](https://kiro.dev/docs/enterprise/billing/)，月中升级会退回原档费用并按新档收取整月费用。
+例如，月中首次激活 Pro Max 预估 50 美元，从 Pro 升到 Pro Max 预估 100 美元。
+待生效的降级不改变本月费用。升级不会改写接口返回的 `activated_at`。
+
+Crosslane 将 AWS 已接受的直接订阅升级记入 daemon 数据目录下的 `kiro-upgrades.json`，
+仅保存范围和用户 ID 的组合哈希、目标套餐及接受时间。预演和失败请求不会写入升级记录。
+明细和汇总只在本月记录与 AWS 已生效的直接订阅匹配，且激活时间不晚于升级接受时间时按整月估算。
+重新开通会清除对应记录。通过 AWS 控制台、其他独立实例或旧版本完成的升级可能缺少记录，
+此时仍按激活时间折算。若 AWS 重置了激活时间，估算可能偏低。
+
+### 按套餐汇总账号和费用
+
+`GET /users/summary` 和 `GET /users` 接受相同的范围参数，各自查询 AWS。
+汇总接口的成功响应只包含 `data.summary`，不返回用户、邮箱、组订阅或 `scope`。
+明细接口不包含 `summary`。CLI 分别使用 `subscription summary` 和 `subscription users`。
+
+| 字段 | 含义 |
+| --- | --- |
+| `total_accounts` | 目录账号总数，每个 UserId 只计一次 |
+| `total_estimated_monthly_cost_usd` | 逐个账号按美分取整后相加的本月预估费用，单位为美元 |
+| `by_plan[]` | 按 `plan` 列出账号数 `account_count`、本月预估费用 `estimated_monthly_cost_usd` 和未估算账号数 `unestimated_accounts` |
+| `unclassified_accounts` | 无订阅或无法确定当前套餐的账号数，等于总数减去各套餐人数之和 |
+| `unestimated_accounts` | 费用为 `null` 的账号数，含未归类账号 |
+
+同一 Profile 下有多个已确认生效的套餐时，按 [Kiro 企业计费规则](https://kiro.dev/docs/enterprise/billing/)
+只计最高档一次。若较高档直接授权已明确生效，但 AWS 暂时只返回低档组订阅的激活记录，
+仍按高档统计人数。最高档缺少有效激活时间时，费用为 `null`，不会套用低档日期。
+未匹配到生效记录时，若当前直接授权能确定唯一套餐，仍计入该套餐人数。
+待生效套餐不参与统计，组本身不计入账号数。
+各套餐及总计只累加已知费用。有账号但全部费用未知时金额为 `null`，没有账号时金额为 0。
+若 `unestimated_accounts` 大于 0，合计未覆盖全部账号。可用相同参数查询 `/users`，
+检查账号明细及可能出现的 `data.activation_lookup_error`。
+
+### 请求和响应示例
 
 ```bash
 BASE=http://127.0.0.1:7651/admin/v1/kiro/enterprise
@@ -221,6 +292,8 @@ BASE=http://127.0.0.1:7651/admin/v1/kiro/enterprise
 curl -sS -H "Authorization: Bearer $CROSSLANE_ADMIN_TOKEN" "$BASE/profiles"
 curl -sS -H "Authorization: Bearer $CROSSLANE_ADMIN_TOKEN" "$BASE/scope"
 curl -sS -H "Authorization: Bearer $CROSSLANE_ADMIN_TOKEN" "$BASE/users?region=us-east-1"
+# 只显示汇总
+curl -fsS -H "Authorization: Bearer $CROSSLANE_ADMIN_TOKEN" "$BASE/users/summary?region=us-east-1"
 curl -sS -H "Authorization: Bearer $CROSSLANE_ADMIN_TOKEN" "$BASE/subscriptions?region=us-east-1"
 ```
 
@@ -233,7 +306,8 @@ Authorization: Bearer <CROSSLANE_ADMIN_TOKEN>
 Accept: application/json
 ```
 
-以下响应使用虚构示例数据：
+以下示例查询 2026 年 4 月的虚构账号。该账号在 4 月 16 日 00:00 UTC 激活 `pro-max`，
+当月剩余 15 天，预估费用为 100 × 15 / 30 = 50 美元。
 
 ```http
 HTTP/1.1 200 OK
@@ -257,6 +331,8 @@ Cache-Control: no-store
         "user_id": "11111111-1111-4111-8111-111111111111",
         "user_name": "user@example.com",
         "display_name": "Example User",
+        "activated_at": 1776297600,
+        "estimated_monthly_cost_usd": 50.0,
         "emails": [
           "user@example.com"
         ],
@@ -264,8 +340,8 @@ Cache-Control: no-store
           {
             "principal_type": "USER",
             "principal_id": "11111111-1111-4111-8111-111111111111",
-            "subscription_type": "KIRO_ENTERPRISE_PRO",
-            "plan": "pro",
+            "subscription_type": "KIRO_ENTERPRISE_PRO_MAX",
+            "plan": "pro-max",
             "pending_subscription_type": null,
             "pending_plan": null,
             "status": "ACTIVE"
@@ -274,6 +350,31 @@ Cache-Control: no-store
       }
     ],
     "group_subscriptions": []
+  }
+}
+```
+
+同一示例下，`GET /admin/v1/kiro/enterprise/users/summary?region=us-east-1` 返回以下内容。
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+Cache-Control: no-store
+
+{
+  "data": {
+    "summary": {
+      "total_accounts": 1,
+      "total_estimated_monthly_cost_usd": 50.0,
+      "unclassified_accounts": 0,
+      "unestimated_accounts": 0,
+      "by_plan": [
+        {"plan": "pro", "account_count": 0, "estimated_monthly_cost_usd": 0.0, "unestimated_accounts": 0},
+        {"plan": "pro-plus", "account_count": 0, "estimated_monthly_cost_usd": 0.0, "unestimated_accounts": 0},
+        {"plan": "pro-max", "account_count": 1, "estimated_monthly_cost_usd": 50.0, "unestimated_accounts": 0},
+        {"plan": "power", "account_count": 0, "estimated_monthly_cost_usd": 0.0, "unestimated_accounts": 0}
+      ]
+    }
   }
 }
 ```
@@ -385,8 +486,10 @@ q:CreateAssignment
   -> sso:CreateApplicationAssignment
 ```
 
+查询用户订阅激活时间还会用到 `user-subscriptions:ListUserSubscriptions`，开通及变更套餐无需该调用。
+上游字段可参考 [AWS 的 Kiro 订阅报表示例](https://github.com/aws-samples/sample-kiro-subscription-report/blob/main/kiro_subscription_report.py)。
 控制台还会使用 `sso-directory:SearchUsers`、`sso-directory:DescribeUsers`、
-`sso:ListApplicationAssignments`、`user-subscriptions:ListUserSubscriptions` 等界面查询权限；
+`sso:ListApplicationAssignments` 等界面查询权限；
 不能仅因它们出现在控制台历史中，就认定 Crosslane 开通接口也需要。已有 Profile 下开通订阅
 同样不依赖 Profile 的创建、修改或删除权限。
 
