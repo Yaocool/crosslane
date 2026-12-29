@@ -133,7 +133,9 @@ async fn unscoped_group_activation_requires_verified_membership() {
     );
     assert_eq!(list.activation_lookup_error, None);
     let report = client.user_summary(&selector).await.unwrap();
-    assert_eq!(report.summary.unclassified_accounts, 1);
+    assert_eq!(report.summary.total_accounts, 0);
+    assert_eq!(report.summary.unestimated_accounts, 0);
+    assert_eq!(report.summary.total_estimated_monthly_cost_usd, Some(0.0));
     assert!(server.received_requests().await.unwrap().iter().all(|r| r
         .headers
         .get("x-amz-target")
@@ -180,7 +182,7 @@ async fn unrelated_plans_do_not_mask_a_matching_activation() {
 }
 
 #[tokio::test]
-async fn directory_count_includes_users_without_a_claim_in_this_application() {
+async fn users_without_a_claim_in_this_application_appear_only_in_the_directory() {
     let (server, client) = fixture(vec![direct("KIRO_ENTERPRISE_PRO_PLUS")]).await;
     let mut second = user();
     second["UserId"] = json!("22222222-2222-4222-8222-222222222222");
@@ -217,10 +219,9 @@ async fn directory_count_includes_users_without_a_claim_in_this_application() {
     assert_eq!(
         json!(report.summary),
         json!({
-            "total_accounts": 2,
+            "total_accounts": 1,
             "total_estimated_monthly_cost_usd": 40.0,
-            "unclassified_accounts": 1,
-            "unestimated_accounts": 1,
+            "unestimated_accounts": 0,
             "by_plan": [
                 {"plan":"pro","account_count":0,"estimated_monthly_cost_usd":0.0,"unestimated_accounts":0},
                 {"plan":"pro-plus","account_count":1,"estimated_monthly_cost_usd":40.0,"unestimated_accounts":0},
@@ -232,7 +233,7 @@ async fn directory_count_includes_users_without_a_claim_in_this_application() {
 }
 
 #[tokio::test]
-async fn summary_counts_directory_users_once_across_pages_and_only_sums_known_costs() {
+async fn summary_counts_billable_users_once_across_pages_and_only_sums_known_costs() {
     let group_user = "22222222-2222-4222-8222-222222222222";
     let undated_user = "33333333-3333-4333-8333-333333333333";
     let ambiguous_user = "44444444-4444-4444-8444-444444444444";
@@ -240,8 +241,8 @@ async fn summary_counts_directory_users_once_across_pages_and_only_sums_known_co
         direct("KIRO_ENTERPRISE_PRO_PLUS"),
         direct("KIRO_ENTERPRISE_PRO_PLUS"),
         claim(json!({"group":"team"}), "KIRO_ENTERPRISE_POWER"),
-        claim(json!({"user":ambiguous_user}), "KIRO_ENTERPRISE_PRO_MAX"),
-        claim(json!({"user":ambiguous_user}), "KIRO_ENTERPRISE_PRO"),
+        json!({"principal":{"user":ambiguous_user},"type":{"amazonQ":"KIRO_ENTERPRISE_PRO_MAX"}}),
+        json!({"principal":{"user":ambiguous_user},"type":{"amazonQ":"KIRO_ENTERPRISE_PRO"}}),
     ])
     .await;
     let directory_user = |id: &str| json!({"UserId":id, "IdentityStoreId":"d-1111222233"});
@@ -283,9 +284,8 @@ async fn summary_counts_directory_users_once_across_pages_and_only_sums_known_co
         .await
         .unwrap()
         .summary;
-    assert_eq!(summary.total_accounts, 4);
-    assert_eq!(summary.unclassified_accounts, 1);
-    assert_eq!(summary.unestimated_accounts, 2);
+    assert_eq!(summary.total_accounts, 3);
+    assert_eq!(summary.unestimated_accounts, 1);
     assert_eq!(summary.total_estimated_monthly_cost_usd, Some(240.0));
     assert_eq!(summary.by_plan[1].account_count, 1);
     assert_eq!(summary.by_plan[3].account_count, 2);
@@ -296,9 +296,16 @@ async fn summary_counts_directory_users_once_across_pages_and_only_sums_known_co
             .by_plan
             .iter()
             .map(|p| p.account_count)
-            .sum::<usize>()
-            + summary.unclassified_accounts,
+            .sum::<usize>(),
         summary.total_accounts
+    );
+    assert_eq!(
+        summary
+            .by_plan
+            .iter()
+            .map(|p| p.unestimated_accounts)
+            .sum::<usize>(),
+        summary.unestimated_accounts
     );
 }
 

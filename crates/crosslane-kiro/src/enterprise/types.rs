@@ -296,9 +296,9 @@ pub struct PlanSummary {
 
 #[derive(Debug, Serialize)]
 pub struct UserSummary {
+    /// Each user with an identifiable billable plan counts once, even if the cost is unknown.
     pub total_accounts: usize,
     pub total_estimated_monthly_cost_usd: Option<f64>,
-    pub unclassified_accounts: usize,
     pub unestimated_accounts: usize,
     pub by_plan: Vec<PlanSummary>,
 }

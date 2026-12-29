@@ -2606,9 +2606,9 @@
         "tags": [
           "KiroEnterprise"
         ],
-        "summary": "Summarize Kiro account counts and estimated monthly costs by plan",
+        "summary": "Summarize billable Kiro accounts and estimated monthly costs by plan",
         "operationId": "kiro_enterprise_user_summary",
-        "description": "Returns only data.summary for the selected AWS identity store, including totals and per-plan estimates. Uses the same scope selectors and cost rules as /kiro/enterprise/users, including full-month pricing for verified upgrades recorded by this daemon. If any ListUserSubscriptions page fails, the request fails without partial totals. Access denied returns 403 and invalid pagination returns 502. Check unestimated_accounts for incomplete costs.",
+        "description": "Returns only data.summary for accounts with an identifiable billable plan. Uses the same scope selectors and cost rules as /kiro/enterprise/users, including full-month pricing for verified upgrades recorded by this daemon. If any ListUserSubscriptions page fails, the request fails without partial totals. Access denied returns 403 and invalid pagination returns 502. Check unestimated_accounts for billable users with unknown costs.",
         "responses": {
           "200": {
             "description": "Account counts and estimated monthly costs without user or scope details",
@@ -5027,11 +5027,10 @@
       },
       "KiroUserSummary": {
         "type": "object",
-        "description": "Each directory user counts once. The sum of the plan counts plus unclassified_accounts equals total_accounts. Costs sum the available per-user estimates in cents for the current UTC month.",
+        "description": "Each billable user counts once. The sum of the plan counts equals total_accounts. Costs sum the available per-user estimates in cents for the current UTC month.",
         "required": [
           "total_accounts",
           "total_estimated_monthly_cost_usd",
-          "unclassified_accounts",
           "unestimated_accounts",
           "by_plan"
         ],
@@ -5039,20 +5038,15 @@
           "total_accounts": {
             "type": "integer",
             "minimum": 0,
-            "description": "All directory users, including users without a subscription."
+            "description": "Users counted in by_plan, including those with unknown costs. Excludes users without an identifiable billable plan, including users with only PENDING subscriptions."
           },
           "total_estimated_monthly_cost_usd": {
             "$ref": "#/components/schemas/KiroEstimatedCostSum"
           },
-          "unclassified_accounts": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "Users with no identifiable current plan, included in unestimated_accounts."
-          },
           "unestimated_accounts": {
             "type": "integer",
             "minimum": 0,
-            "description": "Users with a null estimate, excluded from the cost sum."
+            "description": "Billable users with a null estimate, included in total_accounts and excluded from the cost sum."
           },
           "by_plan": {
             "type": "array",

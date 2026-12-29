@@ -319,7 +319,10 @@ impl EnterpriseClient {
                 GroupClaims::Application(&list.group_subscriptions),
             )
             .await?;
-        let accounts = list.users.iter().map(|user| activations.estimate(user));
+        let accounts = list
+            .users
+            .iter()
+            .filter_map(|user| activations.estimate(user));
         Ok(UserSummaryResult {
             summary: UserSummary::from_accounts(accounts),
         })

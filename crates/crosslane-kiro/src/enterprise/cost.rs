@@ -71,16 +71,12 @@ impl Totals {
 }
 
 impl UserSummary {
-    pub(super) fn from_accounts(accounts: impl Iterator<Item = Option<AccountEstimate>>) -> Self {
+    pub(super) fn from_accounts(accounts: impl Iterator<Item = AccountEstimate>) -> Self {
         let mut total = Totals::default();
         let mut plans = [Totals::default(); Plan::ALL.len()];
-        let mut unclassified_accounts = 0;
         for account in accounts {
-            total.add(account.as_ref().and_then(|a| a.cents));
-            match account {
-                Some(a) => plans[a.plan.rank()].add(a.cents),
-                None => unclassified_accounts += 1,
-            }
+            total.add(account.cents);
+            plans[account.plan.rank()].add(account.cents);
         }
         let by_plan = Plan::ALL
             .into_iter()
@@ -95,7 +91,6 @@ impl UserSummary {
         Self {
             total_accounts: total.accounts,
             total_estimated_monthly_cost_usd: total.amount(),
-            unclassified_accounts,
             unestimated_accounts: total.unestimated,
             by_plan,
         }

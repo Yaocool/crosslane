@@ -71,12 +71,10 @@ fn proration_counts_the_last_day_and_rounds_half_cents_up() {
 
 #[test]
 fn summary_sums_rounded_cents_and_distinguishes_zero_from_unknown_cost() {
-    let account = |plan, cents| {
-        Some(AccountEstimate {
-            plan,
-            activated_at: None,
-            cents,
-        })
+    let account = |plan, cents| AccountEstimate {
+        plan,
+        activated_at: None,
+        cents,
     };
     let summary = UserSummary::from_accounts(
         [
@@ -86,14 +84,12 @@ fn summary_sums_rounded_cents_and_distinguishes_zero_from_unknown_cost() {
             account(Plan::ProPlus, None),
             account(Plan::ProMax, Some(5_000)),
             account(Plan::Power, Some(0)),
-            None,
         ]
         .into_iter(),
     );
-    assert_eq!(summary.total_accounts, 7);
+    assert_eq!(summary.total_accounts, 6);
     assert_eq!(summary.total_estimated_monthly_cost_usd, Some(50.30));
-    assert_eq!(summary.unclassified_accounts, 1);
-    assert_eq!(summary.unestimated_accounts, 3);
+    assert_eq!(summary.unestimated_accounts, 2);
     assert_eq!(summary.by_plan[0].account_count, 3);
     assert_eq!(summary.by_plan[0].unestimated_accounts, 1);
     assert_eq!(summary.by_plan[0].estimated_monthly_cost_usd, Some(0.30));
@@ -103,9 +99,10 @@ fn summary_sums_rounded_cents_and_distinguishes_zero_from_unknown_cost() {
 }
 
 #[test]
-fn empty_directory_has_zero_totals_for_all_plans() {
+fn no_billable_accounts_means_zero_totals_for_all_plans() {
     let summary = UserSummary::from_accounts(std::iter::empty());
     assert_eq!(summary.total_accounts, 0);
+    assert_eq!(summary.unestimated_accounts, 0);
     assert_eq!(summary.total_estimated_monthly_cost_usd, Some(0.0));
     assert_eq!(summary.by_plan.len(), Plan::ALL.len());
     for row in summary.by_plan {
