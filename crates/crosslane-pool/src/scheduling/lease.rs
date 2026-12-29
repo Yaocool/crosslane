@@ -75,6 +75,7 @@ pub(crate) struct Binding {
     stream_intent: Mutex<Option<u64>>,
     retry: AtomicBool,
     reason: Option<&'static str>,
+    transfer_size: Option<failover::TransferSize>,
 }
 
 impl Binding {
@@ -93,6 +94,7 @@ impl Binding {
             current: Mutex::new(Some(id)),
             stream_intent: Mutex::new(None),
             reason,
+            transfer_size: None,
             retry,
         }
     }
@@ -767,6 +769,18 @@ impl AccountLease {
     }
     pub fn transfer_reason(&self) -> Option<&'static str> {
         self.binding.as_ref().and_then(|b| b.reason)
+    }
+
+    /// Keep the measured size across a connection wait, including when the
+    /// physical reservation is temporarily released and rearmed.
+    pub fn set_transfer_size(&mut self, size: failover::TransferSize) {
+        if let Some(binding) = self.binding.as_mut().filter(|b| b.reason.is_some()) {
+            binding.transfer_size = Some(size);
+        }
+    }
+
+    pub fn transfer_size(&self) -> Option<failover::TransferSize> {
+        self.binding.as_ref()?.transfer_size
     }
 
     /// A previous success cannot resolve an alert on a newer denial,

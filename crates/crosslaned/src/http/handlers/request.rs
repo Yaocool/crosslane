@@ -997,7 +997,7 @@ async fn handle_claude_route_inner(
     )
     .await
     .map_err(|error| {
-        kiro_route::preflight_error(error, ErrorFormat::Claude, &policy, &route, &account_ids)
+        kiro_route::route_error(error, ErrorFormat::Claude, &policy, &route, &account_ids)
     })?;
     let preflight_finished = Instant::now();
     // Account-scoped credit rules can replace the initial mapping. Preserve
@@ -1040,7 +1040,6 @@ async fn handle_claude_route_inner(
         state.prepare_model_request(&mut selected.payload);
     }
     payload = selected.payload.clone();
-    let mut prepared = Some(selected);
     let thinking_allowed = state
         .prepare_model_request(&mut payload)
         .policy_allows_thinking();
@@ -1088,11 +1087,7 @@ async fn handle_claude_route_inner(
     let compaction_decision = super::compaction::with_observed_context_pressure(
         &state,
         &payload,
-        &prepared
-            .as_ref()
-            .expect("prepared account")
-            .lease
-            .account_id(),
+        &selected.lease.account_id(),
         &resolved_model,
         input_tokens,
         config.context.auto_compact_on_overflow || client_compaction,
@@ -1100,23 +1095,22 @@ async fn handle_claude_route_inner(
     );
     if transferred
         && (compaction_decision.is_some()
-            || !kiro_route::transfer_fits(
+            || !kiro_route::prepare_transfer(
                 &state,
-                &resolved_model,
-                input_tokens,
+                &mut selected.lease,
+                &metrics,
                 Some(request.max_tokens),
             ))
     {
-        return Err(kiro_route::before_send(
-            upstream_error(
-                ExecuteError::Pool(crosslane_pool::PoolError::RouteChanged),
-                ErrorFormat::Claude,
-            ),
+        return Err(kiro_route::route_error(
+            ExecuteError::Pool(crosslane_pool::PoolError::RouteChanged),
+            ErrorFormat::Claude,
             &policy,
             &route,
             &account_ids,
         ));
     }
+    let mut prepared = Some(selected);
     if let Some(decision) = compaction_decision {
         policy.target = None;
         policy.group = initial_group.or(policy.group);
@@ -1221,16 +1215,27 @@ async fn handle_claude_route_inner(
         loaded_tool_count(&payload),
         tool_search.is_some(),
         ErrorFormat::Claude,
-    )?;
-    enforce_context(
-        &state,
-        input_tokens,
-        compacted,
-        &resolved_model,
-        ErrorFormat::Claude,
-        &payload,
     )
-    .await?;
+    .map_err(|error| {
+        if transferred {
+            kiro_route::before_send(error, &policy, &route, &account_ids)
+        } else {
+            error
+        }
+    })?;
+    // A transfer already passed the target window check above and cannot
+    // enter compaction. It will be checked again at transport admission.
+    if !transferred {
+        enforce_context(
+            &state,
+            input_tokens,
+            compacted,
+            &resolved_model,
+            ErrorFormat::Claude,
+            &payload,
+        )
+        .await?;
+    }
     let base_estimate = estimated_credits(input_tokens, request.max_tokens, &config.pool);
     let mut estimate = kiro_route::transfer_estimate(&config, &policy, transferred, base_estimate);
     let reservation = reserve_credits(&state, key_id.as_deref(), estimate, ErrorFormat::Claude)
@@ -1300,18 +1305,13 @@ async fn handle_claude_route_inner(
     let (execution, reservation) = match first_execution {
         Ok(execution) => (execution, reservation),
         Err(error) if transferred => {
-            // Compaction and switched-model retries after submission would
-            // replay the request. Only a definitely unsent attempt may return.
-            let unsent = matches!(
+            return Err(kiro_route::route_error(
                 error,
-                ExecuteError::Pool(crosslane_pool::PoolError::RouteChanged)
-            );
-            let error = upstream_error(error, ErrorFormat::Claude);
-            return Err(if unsent {
-                kiro_route::before_send(error, &policy, &route, &account_ids)
-            } else {
-                error
-            });
+                ErrorFormat::Claude,
+                &policy,
+                &route,
+                &account_ids,
+            ));
         }
         Err(error) if config.context.auto_compact_on_overflow || client_compaction => {
             let retry_plan = match &error {
@@ -2270,7 +2270,7 @@ async fn handle_openai_route_inner(
         )
         .await
         .map_err(|error| {
-            kiro_route::preflight_error(error, ErrorFormat::OpenAi, &policy, &route, &account_ids)
+            kiro_route::route_error(error, ErrorFormat::OpenAi, &policy, &route, &account_ids)
         })?;
         if selected.lease.transferred() {
             options.model_id.clone_from(&selected.kiro_model);
@@ -2339,18 +2339,11 @@ async fn handle_openai_route_inner(
             }
         }
         if selected.lease.transferred()
-            && !kiro_route::transfer_fits(
-                &state,
-                &selected.kiro_model,
-                metrics.input_tokens,
-                max_tokens,
-            )
+            && !kiro_route::prepare_transfer(&state, &mut selected.lease, &metrics, max_tokens)
         {
-            return Err(kiro_route::before_send(
-                upstream_error(
-                    ExecuteError::Pool(crosslane_pool::PoolError::RouteChanged),
-                    ErrorFormat::OpenAi,
-                ),
+            return Err(kiro_route::route_error(
+                ExecuteError::Pool(crosslane_pool::PoolError::RouteChanged),
+                ErrorFormat::OpenAi,
                 &policy,
                 &route,
                 &account_ids,
@@ -2384,7 +2377,14 @@ async fn handle_openai_route_inner(
         diagnostics.loaded_tool_count,
         false,
         ErrorFormat::OpenAi,
-    )?;
+    )
+    .map_err(|error| {
+        if transferred {
+            kiro_route::before_send(error, &policy, &route, &account_ids)
+        } else {
+            error
+        }
+    })?;
     // The dispatcher validates against the account's actual model. Checking
     // the provisional mapping here can reject input that its final target fits.
     let base_estimate = estimated_credits(
@@ -2470,16 +2470,10 @@ async fn handle_openai_route_inner(
     )
     .await
     .map_err(|error| {
-        let unsent = transferred
-            && matches!(
-                error,
-                ExecuteError::Pool(crosslane_pool::PoolError::RouteChanged)
-            );
-        let error = upstream_error(error, ErrorFormat::OpenAi);
-        if unsent {
-            kiro_route::before_send(error, &policy, &route, &account_ids)
+        if transferred {
+            kiro_route::route_error(error, ErrorFormat::OpenAi, &policy, &route, &account_ids)
         } else {
-            error
+            upstream_error(error, ErrorFormat::OpenAi)
         }
     })?;
     // OpenAI caching is implicit unless the client supplied cache_control.

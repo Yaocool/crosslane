@@ -12,7 +12,7 @@ use crosslane_core::config::{
 };
 use crosslane_core::provider::ProviderProtocol;
 use crosslane_kiro::ModelInfo;
-use crosslane_pool::{PoolError, RouteRequest};
+use crosslane_pool::{failover::TransferSize, AccountLease, PoolError, RouteRequest};
 use crosslane_translate::model::{
     first_mapping, map_model_with_groups, mapping_scope_matches, resolve_model_alias,
     ModelMappingContext, ModelRoute,
@@ -729,11 +729,18 @@ impl AppState {
         Ok((plan.mapping, plan.request))
     }
 
-    /// Prices can change during a connection wait. Re-read the exact pair
-    /// at the transport's send boundary without starting any network I/O.
-    pub(crate) fn transfer_price_valid(&self, lease: &crosslane_pool::AccountLease) -> bool {
+    /// Prices and model limits can change during a connection wait. Recheck
+    /// the selected target without tokenizing the conversation a second time.
+    pub(crate) fn transfer_still_valid(&self, lease: &AccountLease) -> bool {
         if !lease.transferred() {
             return true;
+        }
+        // Every transferred generation must carry its own preflight measurements.
+        let Some(size) = lease.transfer_size() else {
+            return false;
+        };
+        if !transfer_fits(self, lease.model(), size) {
+            return false;
         }
         let route = lease.route();
         let config = self.config.current();
@@ -933,14 +940,19 @@ pub(super) fn before_send(
     error
 }
 
-pub(super) fn preflight_error(
+/// Only a local rejection before the first POST may return to the source.
+/// An upstream context error may have consumed work and cannot be replayed.
+pub(super) fn route_error(
     error: ExecuteError,
     format: ErrorFormat,
     policy: &RouteRequest,
     mapping: &ModelRoute,
     accounts: &Arc<HashSet<String>>,
 ) -> ApiError {
-    let unsent = matches!(error, ExecuteError::Pool(PoolError::RouteChanged));
+    let unsent = matches!(
+        error,
+        ExecuteError::Pool(PoolError::RouteChanged) | ExecuteError::ContextLimit(_)
+    );
     let error = upstream_error(error, format);
     if unsent {
         before_send(error, policy, mapping, accounts)
@@ -954,7 +966,7 @@ pub(super) fn preflight_error(
 /// retain the actual meter error instead of retrying a known unusable route.
 pub(super) fn reservation_error(
     error: ApiError,
-    lease: Option<&crosslane_pool::AccountLease>,
+    lease: Option<&AccountLease>,
     premium: bool,
     policy: &RouteRequest,
     mapping: &ModelRoute,
@@ -972,15 +984,42 @@ pub(super) fn reservation_error(
     }
 }
 
-pub(super) fn transfer_fits(
-    state: &Arc<AppState>,
-    target: &str,
-    input: u64,
-    output: Option<u32>,
+/// Store exactly the measurements checked after translation. A connection
+/// wait can release and rearm the reservation before the request is sent.
+pub(super) fn prepare_transfer(
+    state: &AppState,
+    lease: &mut AccountLease,
+    metrics: &super::PayloadMetrics,
+    max_output_tokens: Option<u32>,
 ) -> bool {
-    super::check_context_limit(state, input, false, target).is_ok()
-        && super::model_token_limit(state, target, false)
-            .is_none_or(|limit| output.is_none_or(|tokens| tokens <= limit))
+    let size = TransferSize {
+        input_tokens: metrics.input_tokens,
+        max_output_tokens,
+        payload_bytes: metrics.bytes,
+    };
+    if !transfer_fits(state, lease.model(), size) {
+        return false;
+    }
+    lease.set_transfer_size(size);
+    true
+}
+
+pub(super) fn transfer_fits(state: &AppState, target: &str, size: TransferSize) -> bool {
+    let context = &state.config.current().context;
+    if size.payload_bytes > context.max_upstream_payload_bytes {
+        return false;
+    }
+    // Read both limits from one catalog snapshot even during a model refresh.
+    let limits = state
+        .resolved_model_info(target)
+        .and_then(|model| model.token_limits);
+    let input = limits.as_ref().and_then(|limits| limits.max_input_tokens);
+    let output = limits.and_then(|limits| limits.max_output_tokens);
+    size.input_tokens <= super::safe_input_limit(context, false, input)
+        && size
+            .max_output_tokens
+            .zip(output)
+            .is_none_or(|(tokens, limit)| tokens <= limit)
 }
 
 /// Existing reservations are a token-to-credit heuristic. Never discount

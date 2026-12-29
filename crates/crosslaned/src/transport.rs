@@ -172,7 +172,7 @@ impl GenerationAdmission for Dispatch<'_> {
             }
             // The HTTP request was built using this exact credential. Never
             // validate a freshly refreshed identity then send the old token.
-            if !self.state.transfer_price_valid(self.lease) || self.lease.route().root.expired() {
+            if !self.state.transfer_still_valid(self.lease) || self.lease.route().root.expired() {
                 return Err(KiroError::unsent_route_change());
             }
             self.lease

@@ -2493,7 +2493,7 @@ fn enforce_payload_budget_limits(
 }
 
 pub(super) fn check_context_limit(
-    state: &Arc<AppState>,
+    state: &AppState,
     input_tokens: u64,
     compact: bool,
     model: &str,
@@ -2510,15 +2510,25 @@ pub(super) fn check_context_limit(
     }
 }
 
-fn context_maximum(state: &Arc<AppState>, compact: bool, model: &str) -> u64 {
-    let context = &state.config.current().context;
+fn context_maximum(state: &AppState, compact: bool, model: &str) -> u64 {
+    safe_input_limit(
+        &state.config.current().context,
+        compact,
+        model_token_limit(state, model, true),
+    )
+}
+
+fn safe_input_limit(
+    context: &crosslane_core::config::ContextConfig,
+    compact: bool,
+    model_maximum: Option<u32>,
+) -> u64 {
     let ratio = if compact {
         context.compact_safe_input_ratio
     } else {
         context.safe_input_ratio
     };
-    let model_maximum = model_token_limit(state, model, true).unwrap_or(context.max_input_tokens);
-    (f64::from(model_maximum) * ratio) as u64
+    (f64::from(model_maximum.unwrap_or(context.max_input_tokens)) * ratio) as u64
 }
 
 /// Apply the same Responses history policy whenever an attempt resolves a new
@@ -2566,7 +2576,7 @@ fn compact_target_from_maximum(maximum: u64) -> u64 {
         .max(1)
 }
 
-fn model_token_limit(state: &Arc<AppState>, model: &str, input: bool) -> Option<u32> {
+fn model_token_limit(state: &AppState, model: &str, input: bool) -> Option<u32> {
     state
         .resolved_model_info(model)
         .and_then(|model| model.token_limits)

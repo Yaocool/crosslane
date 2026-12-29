@@ -48,6 +48,16 @@ impl Attempt {
     }
 }
 
+/// Target-specific measurements for the final send check. No request content
+/// is retained, and a new lease cannot inherit a previous model's estimates.
+#[derive(Clone, Copy, Debug)]
+pub struct TransferSize {
+    pub input_tokens: u64,
+    /// Omitted output limits stay unset. A credit estimate is not a request.
+    pub max_output_tokens: Option<u32>,
+    pub payload_bytes: usize,
+}
+
 /// One joint source/target snapshot. All sizes are actual usable slots or
 /// demand counts in the same authorization intersection.
 #[derive(Clone, Debug, Default)]
