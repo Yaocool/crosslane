@@ -1003,7 +1003,7 @@ impl Live {
                 }
                 pending += 1;
                 let r = &other.route;
-                if r.class.is_empty()
+                if !rule.partial.allows_request_class(&r.class)
                     || r.target.as_ref().is_none_or(|t| !equivalent(t, target))
                     || !r.root.can_transfer()
                     || r.retry
@@ -1026,7 +1026,7 @@ impl Live {
                     .target
                     .as_deref()
                     .is_some_and(|m| equivalent(m, target))
-                && !req.route.class.is_empty()
+                && rule.partial.allows_request_class(&req.route.class)
                 && !req.route.auxiliary
                 && !req.route.retry
                 && req

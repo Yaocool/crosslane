@@ -828,13 +828,60 @@ fn prepare_quality(c: &mut Failover, cfg: &UntaggedConfig, q: &TransferInput) {
         ..q.clone()
     };
     c.evaluate(cfg, START, &warm);
-    for i in 0..3 {
-        add(c, cfg, i, START, SOURCE, "a");
-        add(c, cfg, i + 3, START, TARGET, "x");
+    for i in 0..6 {
+        let (model, identity) = if i < 3 { (SOURCE, "a") } else { (TARGET, "x") };
+        let attempt = Attempt {
+            root: i,
+            model: model.into(),
+            identity: identity.into(),
+            arrived_ms: START,
+            ..q.attempt.clone()
+        };
+        c.track(cfg, START, i, attempt);
     }
     for i in 0..3 {
         complete(c, cfg, i, START + 100);
         complete(c, cfg, i + 3, START + 100);
+    }
+}
+
+#[test]
+fn claude_code_cannot_build_proactive_relief_on_a_mixed_rule() {
+    let mut cfg = settings();
+    let partial = &mut cfg.claude.failover[0].partial;
+    partial.mode = PartialMode::Adaptive;
+    partial.min_quality_samples = 3;
+    partial.triggers.push(PartialTrigger::CapacityShortage);
+    partial.request_classes.push("claude_code".into());
+    for (class, expected_extra) in [("messages:short", 2), ("claude_code:short", 0)] {
+        let mut c = Failover::default();
+        let mut q = input();
+        q.attempt.class = class.into();
+        q.capacity = 58;
+        q.free = 8;
+        q.sustained_load = true;
+        prepare_quality(&mut c, &cfg, &q);
+        c.evaluate(&cfg, START + 200, &q);
+        let decision = c.evaluate(&cfg, START + 15_200, &q);
+        assert_eq!(decision.extra, expected_extra, "{decision:?}");
+        if expected_extra > 0 {
+            // A different, overflow-only class without comparable samples
+            // cannot erase relief already earned by validated text requests.
+            q.attempt.class = "claude_code:long".into();
+            let code = c.evaluate(&cfg, START + 15_201, &q);
+            assert!(!code.allowed);
+            assert_eq!(code.extra, expected_extra, "{code:?}");
+            q.background = true;
+            q.eligible = false;
+            q.attempt.class.clear();
+            let refresh = c.evaluate(&cfg, START + 15_202, &q);
+            assert_eq!(refresh.extra, expected_extra, "{refresh:?}");
+            q.background = false;
+            q.eligible = true;
+            q.attempt.class = class.into();
+            let text = c.evaluate(&cfg, START + 15_203, &q);
+            assert!(text.allowed, "{text:?}");
+        }
     }
 }
 
@@ -2546,6 +2593,51 @@ fn widening_the_quality_window_cannot_resurrect_expired_acceptance() {
 }
 
 #[test]
+fn claude_code_is_scoped_to_real_shortage_even_under_a_mixed_rule() {
+    let mut cfg = settings();
+    let mut q = input();
+    q.attempt.class = "claude_code:medium".into();
+    q.capacity_shortage = true;
+    cfg.claude.failover[0]
+        .partial
+        .triggers
+        .push(PartialTrigger::CapacityShortage);
+    let allowed = |cfg: &UntaggedConfig, q: &TransferInput| {
+        Failover::default().evaluate(cfg, START, q).allowed
+    };
+    assert!(!allowed(&cfg, &q));
+    cfg.claude.failover[0]
+        .partial
+        .request_classes
+        .push("claude_code".into());
+    assert!(allowed(&cfg, &q));
+    q.capacity_shortage = false;
+    assert!(!allowed(&cfg, &q)); // member_loss alone
+    assert!(allowed(&cfg, &input()));
+    let mut absent = full();
+    absent.attempt.class.clone_from(&q.attempt.class);
+    assert!(!allowed(&cfg, &absent));
+    assert!(allowed(&cfg, &full()));
+    q.capacity_shortage = true;
+    q.burst_ready = true;
+    assert!(!allowed(&cfg, &q));
+    q.burst_ready = false;
+    for revoke in [true, false] {
+        let mut policy = cfg.clone();
+        let mut ctrl = Failover::default();
+        assert!(ctrl.reserve(&policy, START, &q, 1, "x").allowed);
+        let mut later = q.clone();
+        if revoke {
+            policy.claude.failover[0].partial.request_classes.pop();
+        } else {
+            later.free = 1;
+        }
+        assert!(!ctrl.commit(&policy, START + 1, &later, 1));
+        assert_eq!(ctrl.outstanding(TARGET), 0);
+    }
+}
+
+#[test]
 fn shortage_requires_confirmed_nonempty_positive_evidence() {
     let mut cfg = settings();
     cfg.claude.failover[0].partial.triggers = vec![PartialTrigger::CapacityShortage];
@@ -2564,11 +2656,12 @@ fn shortage_requires_confirmed_nonempty_positive_evidence() {
 
 #[test]
 fn capacity_shortage_after_full_recovery_requires_both_permissions_and_real_source_success() {
-    for (before, after, success) in [
-        (true, true, true),
-        (true, true, false),
-        (true, false, true),
-        (false, true, true),
+    for (before, after, success, code_before) in [
+        (true, true, true, false),
+        (true, true, true, true),
+        (true, true, false, false),
+        (true, false, true, false),
+        (false, true, true, false),
     ] {
         let mut cfg = settings();
         let f = &mut cfg.claude.failover[0];
@@ -2577,6 +2670,9 @@ fn capacity_shortage_after_full_recovery_requires_both_permissions_and_real_sour
         f.partial.max_inflight = 4;
         if before {
             f.partial.triggers = vec![PartialTrigger::CapacityShortage];
+        }
+        if code_before {
+            f.partial.request_classes.push("claude_code".into());
         }
         let mut ctrl = Failover::default();
         let mut q = input();
@@ -2614,6 +2710,14 @@ fn capacity_shortage_after_full_recovery_requires_both_permissions_and_real_sour
         if d.allowed {
             assert_eq!(d.path, Some(TransferPath::Resume));
             assert_eq!(d.remaining, 3);
+            // A live edit cannot add a new class to a previous incident.
+            q.attempt.class = "claude_code:medium".into();
+            let partial = &mut cfg.claude.failover[0].partial;
+            partial.request_classes = vec!["stateless_text".into(), "claude_code".into()];
+            let code = ctrl.evaluate(&cfg, end + 2, &q);
+            assert_eq!(code.allowed, code_before, "{code:?}");
+            cfg.claude.failover[0].partial.request_classes.pop();
+            assert!(!ctrl.evaluate(&cfg, end + 3, &q).allowed);
         }
     }
 }

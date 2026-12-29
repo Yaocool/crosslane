@@ -36,10 +36,16 @@ pub struct Attempt {
     pub model: String,
     pub identity: String,
     pub streaming: bool,
-    /// Comparable, stateless generation. Empty for unknown / non-comparable
+    /// Comparable generation class and size. Empty for unknown / non-comparable
     /// work. Includes the protocol and context length band, never a prompt.
     pub class: String,
     pub retry: bool,
+}
+
+impl Attempt {
+    fn requires_shortage(&self) -> bool {
+        self.class.starts_with("claude_code:")
+    }
 }
 
 /// One joint source/target snapshot. All sizes are actual usable slots or
@@ -545,10 +551,14 @@ impl Failover {
         let mut has_scope_target = false;
         if let Some(source) = auth.models.get_mut(&a.model) {
             has_scope_target = source.observe_targets(input, Some(state), now) > 0;
+            // A shortage-only turn has its own quality checks below. Its
+            // samples say nothing about proactive relief for other traffic.
+            let preserve_relief = !input.background && a.requires_shortage();
             let elective = state.healthy()
-                && !quality.source_faster
-                && (quality.optional || (!input.eligible && !input.background))
-                && rule.approved_quality().is_some();
+                && rule.approved_quality().is_some()
+                && (preserve_relief
+                    || (!quality.source_faster
+                        && (quality.optional || (!input.eligible && !input.background))));
             source.decide(cfg, rule, input, now, elective, &mut d);
         }
         d.rule_remaining = if matches!(d.path, Some(TransferPath::Partial | TransferPath::Resume)) {
@@ -594,7 +604,7 @@ impl Failover {
             Some(reason)
         } else if input.background {
             Some(approval)
-        } else if !input.eligible || a.class.is_empty() {
+        } else if !input.eligible || !rule.partial.allows_request_class(&a.class) {
             Some("request_not_transferable")
         } else if !quality.allowed {
             Some("quality_unverified")
@@ -604,6 +614,16 @@ impl Failover {
             } else {
                 d.reason
             })
+        } else if a.requires_shortage()
+            && !(matches!(d.path, Some(TransferPath::Partial | TransferPath::Resume))
+                && input.shortage_allowed(rule)
+                && d.gap > d.transferred
+                && input.free == 0
+                && !input.burst_ready)
+        {
+            // A mixed rule may allow full takeover or proactive relief for
+            // text. Client tool conversations only fill an actual shortage.
+            Some("request_not_transferable")
         } else if quality.source_faster {
             d.next_start_ms = wait.filter(|t| *t > 0).map(|t| now.saturating_add(t));
             Some("primary_faster")

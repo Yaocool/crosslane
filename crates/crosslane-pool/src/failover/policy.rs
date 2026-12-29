@@ -281,6 +281,8 @@ impl Authority {
         p.safe_on_hold &= old.safe_on_hold;
         p.allow_zero_on_duty &= old.allow_zero_on_duty;
         p.triggers.retain(|trigger| old.triggers.contains(trigger));
+        p.request_classes
+            .retain(|class| old.request_classes.contains(class));
         p.min_quality_samples = p.min_quality_samples.max(old.min_quality_samples);
         p.quality_window_seconds = p.quality_window_seconds.min(old.quality_window_seconds);
         p.max_extra_cost_ratio = p.max_extra_cost_ratio.min(old.max_extra_cost_ratio);
@@ -676,7 +678,13 @@ impl Source {
         self.reason = d.reason.to_owned();
         self.remaining = d.remaining;
         self.last_decision_ms = Some(now);
-        if input.eligible && !input.attempt.class.is_empty() {
+        // Background checks need the quality class that earned the relief,
+        // including while pressure is still accumulating.
+        let tracking_relief = self.extra > 0 || self.pressure_since_ms.is_some();
+        if input.eligible
+            && !input.attempt.class.is_empty()
+            && !(tracking_relief && input.attempt.requires_shortage())
+        {
             self.last_class = Some((input.attempt.class.clone(), input.attempt.streaming));
         }
     }
@@ -832,7 +840,9 @@ impl Source {
             && !input.shared_failure;
         if !adaptive || !quality || input.demand == 0 {
             self.clear_extra();
-        } else if input.eligible && cap > used {
+        } else if input.eligible && !input.attempt.requires_shortage() && cap > used {
+            // Relief is shared by this source. Overflow-only traffic must
+            // not earn proactive transfers for other classes on a mixed rule.
             let high = input.sustained_load
                 && input.temporary == 0
                 && need.saturating_sub(used)
