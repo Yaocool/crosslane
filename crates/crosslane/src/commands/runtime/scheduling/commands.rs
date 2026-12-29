@@ -115,13 +115,20 @@ pub(crate) struct Membership {
     tag: Vec<String>,
 }
 
-fn set_mode(root: &mut toml::Table, mode: &str, scope: Option<&Membership>) -> Result<()> {
+fn set_mode(
+    root: &mut toml::Table,
+    raw: &str,
+    mode: &str,
+    scope: Option<&Membership>,
+) -> Result<()> {
     let pool = super::super::ensure_table(root, "pool")?;
     // Preserve the spelling, tuning, approvals and comments of an existing file.
     let name = if pool.contains_key("untagged") {
         "untagged"
-    } else {
+    } else if pool.contains_key("scheduling") {
         "scheduling"
+    } else {
+        crosslane_store::config_migration::capacity_reference_name(raw).unwrap_or("scheduling")
     };
     if !pool.contains_key(name) && scope.is_none() {
         bail!("尚未配置调度，请先运行 crosslane pool scheduling observe");
@@ -179,7 +186,10 @@ pub(crate) async fn run(
                 Action::Hold => ("hold", None),
                 Action::Status => unreachable!(),
             };
-            super::super::mutate_config(client, |root| set_mode(root, mode, scope)).await?;
+            super::super::mutate_config_with(client, false, |root, raw| {
+                set_mode(root, raw, mode, scope)
+            })
+            .await?;
             if json {
                 print_json(&json!({"applied":true,"mode":mode}))?;
             } else {

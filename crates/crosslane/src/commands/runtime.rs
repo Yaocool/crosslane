@@ -1295,7 +1295,7 @@ pub async fn run_service(
             let account_tag = normalize_service_tags(&account_tag)?;
             let result_selector = rename.clone().unwrap_or_else(|| service.clone());
             let mut result_id = String::new();
-            mutate_config_with(client, force, |config| {
+            mutate_config_with(client, force, |config, _| {
                 // Resolve names only after the config file lock has been
                 // acquired and the latest TOML snapshot has been read. This
                 // prevents a concurrent rename/delete from leaving this edit
@@ -2257,14 +2257,14 @@ async fn mutate_config(
     client: &mut AdminClient,
     mutate: impl FnOnce(&mut toml::map::Map<String, toml::Value>) -> Result<()>,
 ) -> Result<()> {
-    mutate_config_with(client, false, mutate).await
+    mutate_config_with(client, false, |table, _| mutate(table)).await
 }
 
 /// `force` skips the daemon's "service would have no available account" check.
 async fn mutate_config_with(
     client: &mut AdminClient,
     force: bool,
-    mutate: impl FnOnce(&mut toml::map::Map<String, toml::Value>) -> Result<()>,
+    mutate: impl FnOnce(&mut toml::Table, &str) -> Result<()>,
 ) -> Result<()> {
     let paths: ConfigPathResult = client
         .call(method::CONFIG_PATH, serde_json::json!({}))
@@ -2281,7 +2281,7 @@ async fn mutate_config_with(
     let table = root
         .as_table_mut()
         .ok_or_else(|| anyhow!("config root must be a TOML table"))?;
-    mutate(table)?;
+    mutate(table, &raw)?;
     let output =
         crosslane_store::config_update::render_update_preserving_comments(&raw, &before, &root)
             .context("更新配置失败")?;

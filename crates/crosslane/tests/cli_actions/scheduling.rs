@@ -102,6 +102,36 @@ async fn scheduling_actions_preserve_the_existing_dialect_and_check_the_daemon_b
 }
 
 #[tokio::test]
+async fn first_observe_uses_the_capacity_template_spelling_without_activating_it() {
+    use crosslane_core::config::{CAPACITY_FAILOVER_TEMPLATE, DEFAULT_CONFIG_TOML};
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("config.toml");
+    for (raw, name) in [
+        (DEFAULT_CONFIG_TOML.to_owned(), "untagged"),
+        (
+            CAPACITY_FAILOVER_TEMPLATE.replace("pool.untagged.", "pool.scheduling."),
+            "scheduling",
+        ),
+        (
+            format!("[pool.scheduling]\nmode = 'hold'\n{CAPACITY_FAILOVER_TEMPLATE}"),
+            "scheduling",
+        ),
+    ] {
+        fs::write(&file, raw).unwrap();
+        let mut replies = reload_results(&file);
+        replies[1] = json!({"scheduling_schema":2});
+        let (output, _) = run(&["pool", "scheduling", "observe"], replies).await;
+        assert_success(&output);
+        let saved = fs::read_to_string(&file).unwrap();
+        let doc: toml::Value = toml::from_str(&saved).unwrap();
+        assert_eq!(doc["pool"][name]["mode"].as_str(), Some("observe"));
+        let config: Config = toml::from_str(&saved).unwrap();
+        assert!(config.pool.untagged.unwrap().claude.failover.is_empty());
+        assert!(config.model_mapping.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn scheduling_list_filters_scoped_rows_and_rejects_an_unscoped_response() {
     let mut response = json!({"scheduling_schema":2, "schedule":{
         "mode":"enforce", "scoped":true,"accounts":[
