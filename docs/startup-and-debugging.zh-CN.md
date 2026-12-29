@@ -153,6 +153,42 @@ Kiro 批量添加使用独立的 `email,password` 两列 CSV；支持带引号�
 
 Kiro 上游端点与协议说明见[客户端兼容](client-compatibility.zh-CN.md#kiro-端点与上游拒绝)。
 
+#### 设备码登录
+
+已有 `email,password` 两列 CSV 时，可直接用于 Device Flow。默认由 daemon 的
+无头 Chromium 逐行登录。每行独立申请设备码和令牌，使用新的 Chromium 进程、
+临时用户目录和无痕会话。需要支持 SSO 的 daemon 和 Chrome 或 Chromium
+（full 镜像已包含）。请妥善保管 CSV。
+
+```bash
+crosslane account add --provider kiro --auth device-flow --batch accounts.csv
+crosslane --json account add --provider kiro --auth device-flow --batch - < accounts.csv
+crosslane account add --provider kiro --auth device-flow --batch accounts.csv --device-headless false
+crosslane account add --provider kiro --auth device-flow --email user@example.com --password-stdin < /secure/kiro-sso-password
+```
+
+`--device-headless false` 按 CSV 邮箱逐个显示授权链接，密码列不会发给 daemon。
+单账号手动登录请省略 `--password-stdin`。使用 Microsoft Entra 登录时，无头浏览器
+在「保持登录状态？」页面选择「是」。登录结束后关闭浏览器并清理临时目录，下一行
+不会继承 Cookie 或浏览器存储。如果密码页显示的邮箱与本次登录账号不符，浏览器
+会在填写密码前停止。AWS 显示设备码时，浏览器会核对本次任务的设备码再确认。
+仅当授权页显示应用为 `crosslane`、服务只有 Kiro 时，浏览器才会点击一次
+「Allow access」。AWS 显示「Request Approved」后，daemon 仍需取得令牌并
+验证 Kiro 用户 ID，才能保存账号。
+
+Kiro 只返回用户 ID 或显示名时，自动用 CSV 当前行的邮箱或 `--email` 作为本地
+登记邮箱，无需再次输入。这个邮箱由你提供，Kiro 未核实它与用户 ID 的对应关系。
+如果 Kiro 返回的完整邮箱不符、没有稳定的用户 ID，或用户 ID、访问令牌、刷新令牌
+已被其他账号使用，Crosslane 会拒绝保存该账号。
+
+自动登录时，浏览器打开授权页后最多等待
+`[sso].login_timeout_secs` 秒，设备码到期也会结束登录。需要 MFA、验证码或选择
+Profile 时，请单独用 `--auth device-flow --email user@example.com` 手动登录。
+
+单行失败后继续下一行，按 Ctrl+C 会取消当前登录并停止后续账号。
+`--json` 输出一份汇总，包含 `accounts`、`errors`、
+`complete`、`cancelled` 和 `skipped`。有失败或取消时命令以非零状态退出。
+
 #### 跨设备登录
 
 在服务器上运行以下任一命令，保持终端打开。在电脑或手机浏览器中打开命令显示的链接，
@@ -168,9 +204,10 @@ crosslane account add --provider kiro --auth device-flow --start-url https://exa
 所在的 AWS 区域，默认 `us-east-1`。个人 AWS Builder ID 可使用
 `--start-url https://view.awsapps.com/start`。设备码有效期由 AWS 决定。
 
-有多个企业 Profile 时，按提示选择。若 Kiro 只返回显示名，请核对用户 ID 后补填
-本地登记邮箱。加上 `--email user@example.com` 可要求严格校验，Kiro 返回的完整
-邮箱缺失或不匹配时不会保存账号。登录提示写到 stderr，`--json` 在 stdout 输出
+有多个企业 Profile 时，按提示选择。如果 Kiro 未返回完整邮箱且命令未提供
+`--email`，请核对用户 ID 后补填本地登记邮箱。可在命令中加上
+`--email user@example.com` 免去这一步，手动授权时请确认浏览器登录的账号与该邮箱一致。
+登录提示写到 stderr，`--json` 在 stdout 输出
 最终账号摘要。等待期间按 Ctrl+C 可取消。组织禁用设备授权时仍可使用上面的 SSO 命令。
 
 #### 套餐变更与批量刷新

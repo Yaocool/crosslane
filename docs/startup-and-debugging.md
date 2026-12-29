@@ -173,6 +173,50 @@ passwords; `add-sso --headful` remains available for manual browser verification
 
 For Kiro endpoint and protocol details, see [client compatibility](client-compatibility.md#kiro-endpoints-and-upstream-refusals).
 
+#### Device code login
+
+Reuse the two-column `email,password` CSV with Device Flow. By default the daemon
+signs in one account at a time. Each row gets a fresh device code, token
+exchange, Chromium process, temporary profile and incognito session.
+Use a daemon with SSO support and Chrome or Chromium installed (included in the
+full image). Keep the CSV in a protected location.
+
+```bash
+crosslane account add --provider kiro --auth device-flow --batch accounts.csv
+crosslane --json account add --provider kiro --auth device-flow --batch - < accounts.csv
+crosslane account add --provider kiro --auth device-flow --batch accounts.csv --device-headless false
+crosslane account add --provider kiro --auth device-flow --email user@example.com --password-stdin < /secure/kiro-sso-password
+```
+
+With `--device-headless false`, the CLI shows a link for each CSV email and
+keeps the password column local. For manual single-account login, omit
+`--password-stdin`. With Microsoft Entra, the headless browser selects **Yes**
+at the “Stay signed in?” prompt. The daemon closes Chromium and removes the
+temporary profile after sign-in so cookies and storage stay isolated between
+rows. If the password page shows a different email,
+the browser stops before entering the password. When AWS displays a device
+code, the browser checks it against the current login before confirming.
+The browser clicks **Allow access** once, only when the consent page names
+`crosslane` as the app and lists Kiro as the only service. After AWS shows
+**Request Approved**, the daemon still needs a token and a stable Kiro user ID
+before it can save the account.
+
+When Kiro supplies only a user ID or display name, Crosslane registers the
+current CSV email or `--email` as a local label without prompting again.
+Kiro has not verified that this address belongs to that ID. Crosslane rejects
+a conflicting full email, a missing user ID, or a user ID, access token or
+refresh token already linked to another account.
+
+After the browser opens the authorization page, automatic
+login waits up to `[sso].login_timeout_secs` seconds or until the device code
+expires. If an account requires MFA, a CAPTCHA or a profile choice, sign in
+separately with `--auth device-flow --email user@example.com`.
+
+The batch continues after individual failures. Ctrl+C cancels the current
+login and stops the batch. With `--json`, stdout contains one summary with `accounts`, `errors`,
+`complete`, `cancelled` and `skipped`. Failures and cancellation produce a
+nonzero exit status.
+
 #### Sign in from another device
 
 Run either command on the server and keep the terminal open. Open the displayed
@@ -190,10 +234,10 @@ Use the AWS region of your Identity Center instance (default `us-east-1`).
 For a personal AWS Builder ID, use `--start-url https://view.awsapps.com/start`.
 AWS sets the device code lifetime.
 
-Choose a profile if several are available. If Kiro returns only a display name,
-check the user ID before entering a local account email. To require an exact
-email match, add `--email user@example.com`. A missing or different upstream
-address then prevents the account from being saved. Prompts go to stderr and
+Choose a profile if several are available. If neither Kiro nor the command
+provides an email, check the user ID before entering a local account email.
+To skip this prompt, add `--email user@example.com` and check that the browser
+is signed in to the intended account. Prompts go to stderr and
 `--json` prints the final account summary to stdout. Press Ctrl+C to cancel
 while waiting. If your organization disables device login, use the SSO flow above.
 
