@@ -352,7 +352,249 @@ async fn equivalent_direct_and_group_activations_do_not_conflict() {
 }
 
 #[tokio::test]
-async fn inactive_claims_do_not_match_active_instance_subscriptions() {
+async fn cancelled_counts_for_billing_and_pending_stays_in_the_directory_only() {
+    // ListApplicationClaims can omit both statuses. Only the per-user rows
+    // distinguish an unactivated grant from a cancelled subscription.
+    let pending_id = "22222222-2222-4222-8222-222222222222";
+    let (server, client) = fixture(vec![
+        json!({"principal":{"user":USER},"type":{"amazonQ":"KIRO_ENTERPRISE_POWER"}}),
+        json!({"principal":{"user":pending_id},"type":{"amazonQ":"KIRO_ENTERPRISE_PRO_MAX"}}),
+    ])
+    .await;
+    Mock::given(header("x-amz-target", "AWSIdentityStore.ListUsers"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Users":[user(),{"UserId":pending_id,"IdentityStoreId":"d-1111222233"}]
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let mut cancelled = active();
+    cancelled["type"]["amazonQ"] = json!("KIRO_ENTERPRISE_POWER");
+    cancelled["status"] = json!("CANCELLED");
+    cancelled["activationDate"] = json!(1_700_000_000);
+    let pending = json!({
+        "principal":{"user":pending_id},"type":{"amazonQ":"KIRO_ENTERPRISE_PRO_MAX"},
+        "aggregatedSubscriptionType":"INDIVIDUAL","status":"PENDING"
+    });
+    target(
+        &server,
+        TARGET,
+        json!({"subscriptions":[cancelled, pending]}),
+    )
+    .await;
+
+    let selector = ScopeSelector::default();
+    let list = client.users(&selector).await.unwrap();
+    let show = client.user_subscription(&selector, USER).await.unwrap();
+    let summary = client.user_summary(&selector).await.unwrap().summary;
+    assert_eq!(list.users.len(), 2);
+    for user in [&list.users[0], &show.user] {
+        assert_eq!(user.activated_at, Some(1_700_000_000));
+        assert_eq!(user.estimated_monthly_cost_usd, Some(200.0));
+    }
+    assert_eq!(
+        list.users[1].direct_subscriptions[0].plan,
+        Some(Plan::ProMax)
+    );
+    assert_eq!(list.users[1].activated_at, None);
+    assert_eq!(list.users[1].estimated_monthly_cost_usd, None);
+    assert_eq!(summary.total_accounts, 1);
+    assert_eq!(summary.unestimated_accounts, 0);
+    assert_eq!(summary.by_plan[2].account_count, 0);
+    assert_eq!(summary.by_plan[2].unestimated_accounts, 0);
+    assert_eq!(summary.by_plan[2].estimated_monthly_cost_usd, Some(0.0));
+    assert_eq!(summary.by_plan[3].account_count, 1);
+    assert_eq!(summary.by_plan[3].unestimated_accounts, 0);
+    assert_eq!(summary.by_plan[3].estimated_monthly_cost_usd, Some(200.0));
+    assert_eq!(summary.total_estimated_monthly_cost_usd, Some(200.0));
+}
+
+#[tokio::test]
+async fn null_optional_fields_do_not_hide_pending_or_cancelled_direct_rows() {
+    for (status, count, cost) in [("PENDING", 0, None), ("CANCELLED", 1, Some(40.0))] {
+        let mut grant = direct("KIRO_ENTERPRISE_PRO_PLUS");
+        grant["status"] = Value::Null;
+        let (server, client) = fixture(vec![grant]).await;
+        let mut row = active();
+        row["status"] = json!(status);
+        for key in [
+            "aggregatedSubscriptionType",
+            "applicationArn",
+            "profileArn",
+            "instanceArn",
+            "subscriptionRegion",
+        ] {
+            row[key] = Value::Null;
+        }
+        target(&server, TARGET, json!({"subscriptions":[row]})).await;
+        let selector = ScopeSelector::default();
+        let list = client.users(&selector).await.unwrap();
+        let summary = client.user_summary(&selector).await.unwrap().summary;
+        assert_eq!(list.users[0].estimated_monthly_cost_usd, cost);
+        assert_eq!(summary.total_accounts, count, "{status}");
+        assert_eq!(summary.unestimated_accounts, 0);
+        assert_eq!(
+            summary.total_estimated_monthly_cost_usd,
+            Some(cost.unwrap_or_default())
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_non_billable_direct_row_blocks_only_its_own_grant_fallback() {
+    let mut grant = direct("KIRO_ENTERPRISE_PRO_PLUS");
+    grant.as_object_mut().unwrap().remove("status");
+    let mut inactive = active();
+    inactive["status"] = json!("INACTIVE");
+    let selector = ScopeSelector::default();
+    for (rows, count, amount) in [
+        (vec![inactive.clone()], 0, 0.0),
+        (vec![inactive.clone(), active()], 1, 40.0),
+        (vec![active(), inactive], 1, 40.0),
+    ] {
+        let (server, client) = fixture(vec![grant.clone()]).await;
+        target(&server, TARGET, json!({"subscriptions":rows})).await;
+        let summary = client.user_summary(&selector).await.unwrap().summary;
+        assert_eq!(summary.total_accounts, count);
+        assert_eq!(summary.unestimated_accounts, 0);
+        assert_eq!(summary.total_estimated_monthly_cost_usd, Some(amount));
+    }
+}
+
+#[test]
+fn malformed_status_is_not_a_statusless_grant() {
+    let mut grant = direct("KIRO_ENTERPRISE_PRO_PLUS");
+    grant["status"] = json!({"invalid":SECRET});
+    let error = SubscriptionClaim::parse(&grant).unwrap_err();
+    assert_eq!(error.code, "upstream_protocol_error");
+    assert!(!json!(error).to_string().contains(SECRET));
+}
+
+#[tokio::test]
+async fn only_a_matching_subscription_with_malformed_status_fails_the_lookup() {
+    let selector = ScopeSelector::default();
+    let mut row = active();
+    row["aggregatedSubscriptionType"] = json!("GROUP");
+    row["applicationArn"] = json!(APPLICATION);
+    row["status"] = json!({"invalid":SECRET});
+    let mut other = row.clone();
+    other["principal"]["user"] = json!("22222222-2222-4222-8222-222222222222");
+    let mut unscoped = row.clone();
+    unscoped["applicationArn"] = Value::Null;
+    let (server, client) = fixture(vec![claim(
+        json!({"group":"team"}),
+        "KIRO_ENTERPRISE_PRO_PLUS",
+    )])
+    .await;
+    Mock::given(header("x-amz-target", TARGET))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"subscriptions":[other, unscoped]})),
+        )
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    target(&server, TARGET, json!({"subscriptions":[row]})).await;
+    let summary = client.user_summary(&selector).await.unwrap().summary;
+    assert_eq!(summary.total_accounts, 0);
+    let list = client.users(&selector).await.unwrap();
+    assert_eq!(
+        list.activation_lookup_error,
+        Some("upstream_protocol_error")
+    );
+    assert_eq!(list.users[0].estimated_monthly_cost_usd, None);
+    let error = client.user_summary(&selector).await.unwrap_err();
+    assert_eq!(error.http_status, 502);
+    assert_eq!(error.code, "upstream_protocol_error");
+    assert!(!json!(error).to_string().contains(SECRET));
+}
+
+#[tokio::test]
+async fn pending_direct_tier_does_not_override_a_billable_group_subscription() {
+    let (server, client) = fixture(vec![
+        direct("KIRO_ENTERPRISE_POWER"),
+        claim(json!({"group":"team"}), "KIRO_ENTERPRISE_PRO_PLUS"),
+    ])
+    .await;
+    let mut pending = active();
+    pending["type"]["amazonQ"] = json!("KIRO_ENTERPRISE_POWER");
+    pending["status"] = json!("PENDING");
+    let mut group = active();
+    group["aggregatedSubscriptionType"] = json!("GROUP");
+    group["applicationArn"] = json!(APPLICATION);
+    target(&server, TARGET, json!({"subscriptions":[pending, group]})).await;
+    let selector = ScopeSelector::default();
+    let summary = client.user_summary(&selector).await.unwrap().summary;
+    assert_eq!(summary.by_plan[3].account_count, 0);
+    assert_eq!(summary.by_plan[1].account_count, 1);
+    assert_eq!(summary.total_estimated_monthly_cost_usd, Some(40.0));
+}
+
+#[tokio::test]
+async fn unrelated_pending_rows_cannot_hide_a_cancelled_direct_claim_without_a_date() {
+    let mut cancelled = direct("KIRO_ENTERPRISE_PRO_PLUS");
+    cancelled["status"] = json!("CANCELLED");
+    let (server, client) = fixture(vec![
+        cancelled,
+        claim(json!({"group":"team"}), "KIRO_ENTERPRISE_PRO_PLUS"),
+    ])
+    .await;
+    let mut group = active();
+    group["status"] = json!("PENDING");
+    group["aggregatedSubscriptionType"] = json!("GROUP");
+    group["applicationArn"] = json!(APPLICATION);
+    let mut other_profile = active();
+    other_profile["status"] = json!("PENDING");
+    other_profile["profileArn"] = json!(format!("{PROFILE}-other"));
+    target(
+        &server,
+        TARGET,
+        json!({"subscriptions":[group, other_profile]}),
+    )
+    .await;
+    let summary = client
+        .user_summary(&ScopeSelector::default())
+        .await
+        .unwrap()
+        .summary;
+    assert_eq!(summary.by_plan[1].account_count, 1);
+    assert_eq!(summary.by_plan[1].unestimated_accounts, 1);
+    assert_eq!(summary.total_accounts, 1);
+    assert_eq!(summary.unestimated_accounts, 1);
+    assert_eq!(summary.total_estimated_monthly_cost_usd, None);
+}
+
+#[tokio::test]
+async fn cancelled_group_grant_uses_the_same_proration_and_counts_each_user_once() {
+    let mut grant = claim(json!({"group":"team"}), "KIRO_ENTERPRISE_PRO_PLUS");
+    grant["status"] = json!("CANCELLED");
+    let (server, client) = fixture(vec![grant]).await;
+    let now = time::OffsetDateTime::now_utc();
+    let mut row = active();
+    row["aggregatedSubscriptionType"] = json!("GROUP");
+    row["applicationArn"] = json!(APPLICATION);
+    row["status"] = json!("CANCELLED");
+    row["activationDate"] = json!(now.unix_timestamp());
+    target(&server, TARGET, json!({"subscriptions":[row, row]})).await;
+    let selector = ScopeSelector::default();
+    let list = client.users(&selector).await.unwrap();
+    let summary = client.user_summary(&selector).await.unwrap().summary;
+    let expected =
+        BillingMonth::for_utc_date(now.date()).estimate_cents(Plan::ProPlus, now.unix_timestamp());
+    assert_eq!(list.users[0].activated_at, Some(now.unix_timestamp()));
+    assert_eq!(
+        list.users[0].estimated_monthly_cost_usd,
+        Some(usd(expected))
+    );
+    assert_eq!(summary.by_plan[1].account_count, 1);
+    assert_eq!(
+        summary.total_estimated_monthly_cost_usd,
+        Some(usd(expected))
+    );
+}
+
+#[tokio::test]
+async fn pending_and_unknown_claim_statuses_do_not_match_active_instance_subscriptions() {
     let mut pending = direct("KIRO_ENTERPRISE_PRO_PLUS");
     pending["status"] = json!("PENDING");
     let mut canceled = claim(json!({"group":"team"}), "KIRO_ENTERPRISE_PRO_PLUS");
@@ -473,6 +715,63 @@ async fn an_active_higher_direct_grant_cannot_be_priced_from_a_lower_group_row()
     assert_eq!(summary.by_plan[1].account_count, 0);
     assert_eq!(summary.by_plan[2].account_count, 1);
     assert_eq!(summary.by_plan[2].unestimated_accounts, 1);
+    assert_eq!(summary.total_estimated_monthly_cost_usd, None);
+}
+
+#[tokio::test]
+async fn multiple_confirmed_direct_grants_keep_the_highest_tier_while_rows_catch_up() {
+    let high = direct("KIRO_ENTERPRISE_POWER");
+    let mut low = direct("KIRO_ENTERPRISE_PRO");
+    low["status"] = json!("CANCELLED");
+    let mut old = active();
+    old["type"]["amazonQ"] = json!("KIRO_ENTERPRISE_PRO");
+    old["status"] = json!("CANCELLED");
+    let mut group = active();
+    group["aggregatedSubscriptionType"] = json!("GROUP");
+    group["applicationArn"] = json!(APPLICATION);
+    for rows in [vec![old], vec![group], vec![]] {
+        let (server, client) = fixture(vec![
+            high.clone(),
+            low.clone(),
+            claim(json!({"group":"team"}), "KIRO_ENTERPRISE_PRO_PLUS"),
+        ])
+        .await;
+        target(&server, TARGET, json!({"subscriptions":rows})).await;
+        let selector = ScopeSelector::default();
+        let list = client.users(&selector).await.unwrap();
+        let summary = client.user_summary(&selector).await.unwrap().summary;
+        assert_eq!(summary.total_accounts, 1);
+        assert_eq!(summary.by_plan[3].account_count, 1);
+        assert_eq!(summary.by_plan[3].unestimated_accounts, 1);
+        assert_eq!(summary.total_estimated_monthly_cost_usd, None);
+        assert_eq!(list.users[0].activated_at, None);
+        assert_eq!(list.users[0].estimated_monthly_cost_usd, None);
+    }
+}
+
+#[tokio::test]
+async fn confirmed_claims_outrank_statusless_fallbacks_and_exclude_pending_tiers() {
+    let mut cancelled = direct("KIRO_ENTERPRISE_PRO_PLUS");
+    cancelled["status"] = json!("CANCELLED");
+    let (server, client) = fixture(vec![
+        json!({"principal":{"user":USER},"type":{"amazonQ":"KIRO_ENTERPRISE_POWER"}}),
+        direct("KIRO_ENTERPRISE_PRO_MAX"),
+        cancelled,
+        direct("KIRO_ENTERPRISE_PRO"),
+    ])
+    .await;
+    let mut pending = active();
+    pending["type"]["amazonQ"] = json!("KIRO_ENTERPRISE_PRO_MAX");
+    pending["status"] = json!("PENDING");
+    target(&server, TARGET, json!({"subscriptions":[pending]})).await;
+    let summary = client
+        .user_summary(&ScopeSelector::default())
+        .await
+        .unwrap()
+        .summary;
+    assert_eq!(summary.total_accounts, 1);
+    assert_eq!(summary.by_plan[1].account_count, 1);
+    assert_eq!(summary.unestimated_accounts, 1);
     assert_eq!(summary.total_estimated_monthly_cost_usd, None);
 }
 

@@ -5006,7 +5006,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Activation time of the highest confirmed active Kiro tier in the selected profile, in whole Unix seconds. Null if that tier has no valid date, only future timestamps, or conflicting dates. Check activation_lookup_error on the enclosing result."
+            "description": "Activation time of the highest Kiro tier counted in the selected profile, in whole Unix seconds. ACTIVE and CANCELLED subscriptions qualify. Null for users with only PENDING subscriptions or if the selected tier has no valid date, only future timestamps, or conflicting dates. Check activation_lookup_error on the enclosing result."
           },
           "estimated_monthly_cost_usd": {
             "type": [
@@ -5015,7 +5015,7 @@
             ],
             "minimum": 0,
             "examples": [50.0, null],
-            "description": "Estimated subscription fee in USD for the current UTC month, rounded to cents. New seats are prorated by seconds from activation or the start of this month, whichever is later, until 00:00 UTC on the first of next month. A direct upgrade recorded by this daemon this month costs the full target price when AWS confirms that tier is active and activation is no later than upgrade acceptance. Other upgrades may be underestimated if AWS reset the activation date. Excludes overages, taxes and discounts. Null when the active plan or activation time cannot be determined."
+            "description": "Estimated subscription fee in USD for the current UTC month, rounded to cents. ACTIVE and CANCELLED seats are prorated by seconds from activation or the start of this month, whichever is later, until 00:00 UTC on the first of next month. PENDING subscriptions are excluded. A direct upgrade recorded by this daemon this month costs the full target price when AWS confirms the matching tier and activation is no later than upgrade acceptance. Other upgrades may be underestimated if AWS reset the activation date. Excludes overages, taxes and discounts. Null when the plan or activation time cannot be determined."
           },
           "direct_subscriptions": {
             "type": "array",
@@ -5050,7 +5050,7 @@
           },
           "by_plan": {
             "type": "array",
-            "description": "One row per supported plan in tier order, including plans with zero users. Each user counts once at the highest confirmed active tier in this profile. Only that tier's activation date can supply the estimate. When no active record matches, a unique current direct claim can identify the plan. Pending changes are excluded.",
+            "description": "One row per supported plan in tier order, including plans with zero users. Each user counts once at the highest ACTIVE or CANCELLED tier across explicit direct grants and matching user subscriptions. Only that tier's activation date can supply the estimate. When no tier is confirmed, direct grants without a status can establish a single unambiguous plan. A matching direct subscription marked PENDING or another non-billable status excludes its grant.",
             "items": {
               "type": "object",
               "required": [

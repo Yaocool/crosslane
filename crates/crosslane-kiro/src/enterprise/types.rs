@@ -177,6 +177,16 @@ pub struct SubscriptionClaim {
     pub status: Option<String>,
 }
 
+// A missing status can enable the direct-grant fallback. Never treat malformed
+// status data as an omitted field.
+pub(super) fn subscription_status(value: &Value) -> Result<Option<&str>, EnterpriseError> {
+    match value.get("status") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(status)) if !status.trim().is_empty() => Ok(Some(status)),
+        _ => Err(EnterpriseError::protocol("invalid subscription status")),
+    }
+}
+
 impl SubscriptionClaim {
     pub(super) fn parse(value: &Value) -> Result<Self, EnterpriseError> {
         let user = value.pointer("/principal/user").and_then(Value::as_str);
@@ -222,10 +232,7 @@ impl SubscriptionClaim {
                 .and_then(Plan::from_aws),
             subscription_type,
             pending_subscription_type,
-            status: value
-                .get("status")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            status: subscription_status(value)?.map(str::to_owned),
         })
     }
 }
