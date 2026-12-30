@@ -537,12 +537,16 @@ export CROSSLANE_WRAPPER_HOST_DATA_DIR
 # to consume that stream. Container paths continue to work when no host file
 # with the supplied name exists.
 is_account_batch=0
+batch_provider=${CROSSLANE_PROVIDER:-}
 top_level_command=""
 account_command=""
 expect_socket_value=0
 expect_provider_value=0
 for argument in "$@"; do
   if [ "$expect_socket_value" -eq 1 ] || [ "$expect_provider_value" -eq 1 ]; then
+    if [ "$expect_provider_value" -eq 1 ]; then
+      batch_provider="$argument"
+    fi
     expect_socket_value=0
     expect_provider_value=0
     continue
@@ -552,13 +556,13 @@ for argument in "$@"; do
     --socket) expect_socket_value=1; continue ;;
     --socket=*) continue ;;
     --provider|-p) expect_provider_value=1; continue ;;
-    --provider=*|-p?*) continue ;;
+    --provider=*) batch_provider="${argument#*=}"; continue ;;
+    -p?*) batch_provider="${argument#-p}"; batch_provider="${batch_provider#=}"; continue ;;
   esac
   if [ -z "$top_level_command" ]; then
     top_level_command="$argument"
   elif [ -z "$account_command" ]; then
     account_command="$argument"
-    break
   fi
 done
 if [ "$top_level_command" = "account" ]; then
@@ -568,6 +572,7 @@ if [ "$top_level_command" = "account" ]; then
 fi
 
 host_batch_file=""
+password_stdin=0
 if [ "$is_account_batch" -eq 1 ] && [ "$help_requested" -eq 0 ]; then
   expect_batch_file=0
   for argument in "$@"; do
@@ -578,17 +583,162 @@ if [ "$is_account_batch" -eq 1 ] && [ "$help_requested" -eq 0 ]; then
     case "$argument" in
       --batch) expect_batch_file=1 ;;
       --batch=*) host_batch_file="${argument#*=}"; break ;;
+      --password-stdin) password_stdin=1 ;;
     esac
   done
 fi
 
+# Encode without buffering credentials on the host. The parent alone owns
+# the control pipe's writer. If it exits or Docker fails while stdin is still
+# open, stop the blocked reader without sending a partial frame.
+send_kiro_batch() {
+  # Redirect permanently in this background shell. dash saves extra copies
+  # of the descriptors if these redirections are attached to the function call.
+  exec >&5 5>&- 7>&-
+  if [ "$password_stdin" = 1 ]; then
+    # Match the CLI's read_line without waiting for EOF or storing secret
+    # bytes in shell variables. Track head directly so cancellation can
+    # unblock it even when the producer has only written part of a line.
+    line_dir=$(mktemp -d)
+    trap 'rm -f "$line_dir/line"; rmdir "$line_dir"' EXIT
+    mkfifo "$line_dir/line"
+    exec 3<> "$line_dir/line" 9> "$line_dir/line" 3< "$line_dir/line"
+    rm "$line_dir/line"
+    rmdir "$line_dir"
+    trap - EXIT
+    base64 <&3 3<&- 9>&- 8<&- 6<&- &
+    encoder=$!
+    head -n 1 <&8 8<&- 6<&- 3<&- >&9 9>&- &
+    reader=$!
+    exec 9>&- 3<&-
+  else
+    base64 <&8 8<&- 6<&- &
+    reader=$!
+  fi
+  exec 8<&-
+  (IFS= read -r _ || :; kill "$reader" 2>/dev/null || :) <&6 >/dev/null &
+  watcher=$!
+  encoded=0
+  wait "$reader" || encoded=$?
+  kill "$watcher" 2>/dev/null || :
+  wait "$watcher" 2>/dev/null || :
+  if [ "$password_stdin" = 1 ]; then
+    wait "$encoder" || encoded=$?
+  fi
+  [ "$encoded" -eq 0 ] || exit "$encoded"
+  printf '\000'
+  # Keep Docker stdin alive until the parent requests cancellation.
+  IFS= read -r _ <&6 || :
+}
+
+# docker exec -i forwards bytes, not signals. Keep the write end of this
+# invocation's stdin open until exit. A signal or loss of the host wrapper
+# closes it, so the in-container supervisor can interrupt its own CLI only.
+run_kiro_batch() {
+  stream_csv=$1
+  shift
+  pipe_dir=$(mktemp -d)
+  trap 'rm -f "$pipe_dir/in" "$pipe_dir/control"; rmdir "$pipe_dir"' EXIT
+  mkfifo "$pipe_dir/in"
+  exec 3<> "$pipe_dir/in" 4< "$pipe_dir/in" 5> "$pipe_dir/in" 3>&-
+  if [ "$stream_csv" = 1 ]; then
+    mkfifo "$pipe_dir/control"
+    exec 3<> "$pipe_dir/control" 6< "$pipe_dir/control" 7> "$pipe_dir/control" 3>&-
+    rm "$pipe_dir/control"
+  fi
+  rm "$pipe_dir/in"
+  rmdir "$pipe_dir"
+  trap - EXIT
+
+  # Base64 protects the frame delimiter even for malformed input. Neither
+  # the credentials nor their encoding go into arguments, the environment or a file.
+  set -- -e "CROSSLANE_WRAPPER_BATCH_STDIN=$stream_csv" \
+    -e CROSSLANE_WRAPPER_HOST_DATA_DIR "$container_id" /bin/bash -c '
+    if [[ ${CROSSLANE_WRAPPER_BATCH_STDIN:-} == 1 ]]; then
+      IFS= read -r -d "" payload || exit 130
+      exec 3< <(printf "%s" "$payload" | base64 -d)
+      unset payload
+    else
+      exec 3</dev/null
+    fi
+    # Job control prevents background commands from inheriting SIG_IGN for INT.
+    set -m
+    "$@" <&3 3<&- &
+    cli=$!
+    set +m
+    exec 3<&-
+    (IFS= read -r _; kill -INT "$cli" 2>/dev/null) <&0 &
+    watcher=$!
+    wait "$cli"
+    result=$?
+    kill "$watcher" 2>/dev/null || :
+    wait "$watcher" 2>/dev/null || :
+    exit "$result"
+  ' crosslane-batch /usr/local/bin/crosslane "$@"
+  sender_pid=""
+  batch_pid=""
+  trap '
+    trap "" INT TERM HUP
+    exec 5>&- 7>&-
+    if [ -n "$sender_pid" ]; then wait "$sender_pid" || :; fi
+    if [ -n "$batch_pid" ]; then wait "$batch_pid" || :; fi
+    exit 130
+  ' INT TERM HUP
+  # A terminal sends SIGINT to the whole foreground process group. Docker
+  # installs its own signal handlers, so ignoring INT in a subshell is not
+  # enough. Keep the transport alive to receive the cleanup acknowledgement.
+  set -- -i "$@"
+  if [ "${CROSSLANE_PROVIDER+x}" = x ]; then
+    set -- -e CROSSLANE_PROVIDER "$@"
+  fi
+  set -- docker exec "$@"
+  if command -v setsid >/dev/null 2>&1; then
+    set -- setsid "$@"
+  else
+    # macOS ships a job-control capable /bin/sh but no setsid command.
+    set -m
+  fi
+  "$@" <&4 4<&- 5>&- 6<&- 7>&- &
+  batch_pid=$!
+  set +m
+  exec 4<&-
+  if [ "$stream_csv" = 1 ]; then
+    exec 8<&0
+    send_kiro_batch &
+    sender_pid=$!
+    exec 5>&- 6<&- 8<&-
+  fi
+  result=0
+  wait "$batch_pid" || result=$?
+  if [ -n "$sender_pid" ]; then
+    exec 7>&-
+    wait "$sender_pid" || :
+  fi
+  exit "$result"
+}
+
+kiro_batch=0
+# With no host selection, the container may have its own Kiro default.
+if [ -n "$host_batch_file" ] && { [ "$account_command" = add-sso ] || [ "${batch_provider:-kiro}" = kiro ]; }; then
+  kiro_batch=1
+fi
 if [ -n "$host_batch_file" ] && [ "$host_batch_file" != "-" ] && [ -e "$host_batch_file" ]; then
   [ -f "$host_batch_file" ] || fail "host batch path is not a regular file: $host_batch_file"
   [ -r "$host_batch_file" ] || fail "host batch file is not readable: $host_batch_file"
+  if [ "$kiro_batch" = 1 ]; then
+    run_kiro_batch 1 "$@" < "$host_batch_file"
+  fi
   exec_cli exec -i \
     -e CROSSLANE_WRAPPER_BATCH_STDIN=1 \
     -e CROSSLANE_WRAPPER_HOST_DATA_DIR \
     "$container_id" /usr/local/bin/crosslane "$@" < "$host_batch_file"
+elif [ "$kiro_batch" = 1 ]; then
+  if [ "$host_batch_file" = "-" ]; then
+    run_kiro_batch 1 "$@"
+  fi
+  run_kiro_batch 0 "$@"
+elif [ "$password_stdin" = 1 ] && { [ "$account_command" = add-sso ] || [ "$batch_provider" = kiro ]; }; then
+  run_kiro_batch 1 "$@"
 fi
 
 if [ -t 0 ] && [ -t 1 ]; then

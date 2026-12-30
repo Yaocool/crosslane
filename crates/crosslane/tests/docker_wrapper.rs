@@ -4,7 +4,8 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 fn executable(path: &Path, contents: &str) {
     fs::write(path, contents).expect("write executable");
@@ -64,6 +65,19 @@ case "$1" in
   restart|start|stop)
     ;;
   exec)
+    while [ "$1" != test-container ]; do
+      case "$1" in
+        CROSSLANE_WRAPPER_BATCH_STDIN=1) export CROSSLANE_WRAPPER_BATCH_STDIN=1 ;;
+      esac
+      shift
+    done
+    shift
+    if [ "$1" = /bin/bash ]; then
+      exec /bin/bash -c "$3" "$4" /bin/sh -c '
+        cat > "$DOCKER_STDIN_LOG"
+        echo "running-container command"
+      '
+    fi
     cat > "$DOCKER_STDIN_LOG"
     printf '%s\n' 'running-container command'
     ;;
@@ -201,6 +215,304 @@ fn public_sso_batch_files_are_streamed_from_the_host() {
         "{calls}"
     );
     assert_eq!(stdin, "email,password\nalice@example.com,secret\n");
+    assert!(!calls.contains("alice@example.com,secret"));
+    assert!(calls.contains("crosslane-batch /usr/local/bin/crosslane"));
+}
+
+#[tokio::test]
+async fn kiro_batch_interrupt_is_scoped_to_its_own_exec_and_waits_for_cleanup() {
+    use std::io::{Read, Write};
+    use std::os::unix::process::CommandExt;
+    use tokio::signal::unix::{signal, SignalKind};
+    use tokio::time::{sleep, timeout};
+
+    // Re-run this test as a fake in-container CLI. The wrapper and both shell
+    // interpreters are real. Only Docker and the final login are substituted.
+    if let Some(path) = std::env::var_os("FAKE_BATCH_CLI") {
+        let mut interrupt = signal(SignalKind::interrupt()).unwrap();
+        let mut bytes = Vec::new();
+        std::io::stdin().read_to_end(&mut bytes).unwrap();
+        let staging = Path::new(&path).with_extension("tmp");
+        fs::write(&staging, bytes).unwrap();
+        fs::rename(staging, &path).unwrap();
+        timeout(Duration::from_secs(8), interrupt.recv())
+            .await
+            .expect("container CLI missed SIGINT")
+            .unwrap();
+        sleep(Duration::from_millis(80)).await;
+        fs::write(Path::new(&path).with_extension("done"), []).unwrap();
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let input = b"email,password\r\na@example.com,\"$, \"\"p\0w\"\r\n";
+    let csv = temp.path().join("private accounts.csv");
+    fs::write(&csv, input).unwrap();
+    executable(
+        &temp.path().join("docker"),
+        r#"#!/bin/sh
+set -eu
+if [ "$1" = inspect ]; then echo running; exit; fi
+ps -o pgid= -p "$$" > "$FAKE_BATCH_CLI.group"
+while [ "$1" != test-container ]; do
+  if [ "$1" = CROSSLANE_WRAPPER_BATCH_STDIN=1 ]; then export CROSSLANE_WRAPPER_BATCH_STDIN=1; fi
+  shift
+done
+shift
+[ "$1" = /bin/bash ] && [ "$5" = /usr/local/bin/crosslane ] || exit 92
+exec /bin/bash -c "$3" "$4" "$TEST_EXE" --exact kiro_batch_interrupt_is_scoped_to_its_own_exec_and_waits_for_cleanup
+"#,
+    );
+    let password = b" \t$\\p\0w \r\n";
+    let unterminated = b" \\ $password  ";
+    let mut running = Vec::new();
+    let batch = |auth, source| {
+        [
+            "account", "add", "--auth", auth, "--batch", source, "-pkiro",
+        ]
+    };
+    for (args, expected) in [
+        (
+            &batch("device-flow", csv.to_str().unwrap())[..],
+            input.as_slice(),
+        ),
+        (&batch("sso", "-")[..], input.as_slice()),
+        (
+            &[
+                "account",
+                "add",
+                "-pkiro",
+                "--auth",
+                "device-flow",
+                "--email",
+                "u@example.com",
+                "--password-stdin",
+            ][..],
+            password.as_slice(),
+        ),
+        (
+            &[
+                "account",
+                "add-sso",
+                "--email",
+                "u@example.com",
+                "--password-stdin",
+            ][..],
+            unterminated.as_slice(),
+        ),
+        (
+            &batch("device-flow", "/nonexistent/container.csv")[..],
+            &[][..],
+        ),
+    ] {
+        let ready = temp.path().join(format!("cli-{}", running.len()));
+        let mut child = Command::new("sh")
+            .process_group(0)
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/crosslane-docker"))
+            .args(args)
+            .env("CROSSLANE_DOCKER_CONTAINER", "test-container")
+            .env("TEST_EXE", std::env::current_exe().unwrap())
+            .env("FAKE_BATCH_CLI", &ready)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    temp.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        if args.contains(&"-") {
+            child.stdin.take().unwrap().write_all(input).unwrap();
+        } else if args.contains(&"add-sso") {
+            child.stdin.take().unwrap().write_all(unterminated).unwrap();
+        } else if args.contains(&"--password-stdin") {
+            // The second line must neither reach the CLI nor trigger its interrupt
+            // watcher. Leave the producer open until after the wrapper exits.
+            let writer = child.stdin.as_mut().unwrap();
+            writer.write_all(password).unwrap();
+            writer.write_all(b"another line\n").unwrap();
+        }
+        timeout(Duration::from_secs(5), async {
+            while !ready.exists() {
+                assert!(child.try_wait().unwrap().is_none(), "batch exited early");
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let docker_group = fs::read_to_string(ready.with_extension("group")).unwrap();
+        assert_ne!(
+            docker_group.trim(),
+            child.id().to_string(),
+            "the Docker transport must survive a terminal interrupt"
+        );
+        assert_eq!(fs::read(&ready).unwrap(), expected);
+        running.push((child, ready.with_extension("done")));
+    }
+    // Unexpected loss of the host wrapper also closes the live stream.
+    let (mut lost, done) = running.pop().unwrap();
+    lost.kill().unwrap();
+    lost.wait().unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !done.exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("CLI survived losing the wrapper");
+    while let Some((mut child, done)) = running.pop() {
+        // SAFETY: process_group(0) isolated this wrapper from the test runner.
+        // Match a terminal's Ctrl+C, which targets the foreground process group.
+        assert_eq!(
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGINT) },
+            0
+        );
+        assert_eq!(child.wait().unwrap().code(), Some(130));
+        assert!(done.exists(), "wrapper returned before CLI cleanup");
+        assert!(running.iter().all(|(_, other)| !other.exists()));
+    }
+}
+
+#[tokio::test]
+async fn unfinished_stdin_cannot_hold_docker_or_start_a_partial_batch() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::{sleep, timeout};
+
+    for (mode, password) in ["docker-exit", "interrupt", "lost-wrapper"]
+        .into_iter()
+        .flat_map(|mode| [(mode, false), (mode, true)])
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let ready = temp.path().join("reading");
+        let done = temp.path().join("finished");
+        let started = temp.path().join("unexpected-login");
+        // Flush a line immediately, then stay blocked on the open producer.
+        // A real base64 encoder may buffer several kilobytes before writing.
+        executable(
+            &temp.path().join("base64"),
+            "#!/bin/sh\necho encoder-ready\nexec cat\n",
+        );
+        executable(
+            &temp.path().join("docker"),
+            r#"#!/bin/sh
+if [ "$1" = inspect ]; then echo running; exit; fi
+while [ "$1" != test-container ]; do shift; done
+shift
+IFS= read -r marker
+[ "$marker" = encoder-ready ] || exit 92
+touch "$READY"
+if [ "$MODE" = docker-exit ]; then exit 125; fi
+export CROSSLANE_WRAPPER_BATCH_STDIN=1
+/bin/bash -c "$3" "$4" touch "$STARTED"
+result=$?
+touch "$DONE"
+exit "$result"
+"#,
+        );
+        let mut child = tokio::process::Command::new("sh")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/crosslane-docker"))
+            .args(["account", "add-sso"])
+            .args(if password {
+                &["--email", "u@example.com", "--password-stdin"][..]
+            } else {
+                &["--batch", "-"][..]
+            })
+            .env("CROSSLANE_DOCKER_CONTAINER", "test-container")
+            .env("MODE", mode)
+            .env("READY", &ready)
+            .env("DONE", &done)
+            .env("STARTED", &started)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    temp.path().display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        // Keep this handle open even when waiting for the wrapper to exit.
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(b"unfinished").await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while !ready.exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            match mode {
+                "lost-wrapper" => child.start_kill().unwrap(),
+                "interrupt" => {
+                    // SAFETY: this test owns the unreaped child.
+                    assert_eq!(
+                        unsafe { libc::kill(child.id().unwrap() as libc::pid_t, libc::SIGINT) },
+                        0
+                    );
+                }
+                _ => {}
+            }
+            let status = child.wait().await.unwrap();
+            if mode == "docker-exit" {
+                assert_eq!(status.code(), Some(125));
+            } else {
+                if mode == "interrupt" {
+                    assert_eq!(status.code(), Some(130));
+                }
+                while !done.exists() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            }
+            assert!(!started.exists(), "partial credentials reached the CLI");
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("blocked on unfinished stdin during {mode}, password={password}")
+        });
+    }
+}
+
+#[test]
+fn batch_supervisor_respects_explicit_provider_and_host_defaults() {
+    for (provider, options, supervised) in [
+        ("kiro", &[][..], true),
+        ("kiro", &["--provider=work-cp"][..], false),
+        ("work-cp", &["--provider", "kiro"][..], true),
+        ("work-cp", &[][..], false),
+    ] {
+        let mut args = vec!["account", "add", "--batch", "__HOST_BATCH__"];
+        args.extend_from_slice(options);
+        let (output, calls, _) = run_wrapper_scoped("running", &args, true, Some(provider));
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(calls.contains("crosslane-batch"), supervised, "{calls}");
+        let mut args = vec![
+            "account",
+            "add",
+            "--username",
+            "u@example.com",
+            "--password-stdin",
+        ];
+        args.extend_from_slice(options);
+        let (output, calls, _) = run_wrapper_scoped("running", &args, true, Some(provider));
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(calls.contains("crosslane-batch"), supervised, "{calls}");
+    }
+}
+
+#[test]
+fn kiro_help_and_manual_login_do_not_capture_passwords() {
+    for args in [
+        &["account", "add", "-pkiro", "--auth", "device-flow"][..],
+        &["account", "add-sso", "--password-stdin", "--help"][..],
+    ] {
+        let (output, calls, _) = run_wrapper("running", args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(!calls.contains("crosslane-batch"), "{calls}");
+    }
 }
 
 #[test]
