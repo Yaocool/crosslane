@@ -274,18 +274,20 @@ impl Fixture {
             Some(65_536),
             Some(4_096),
         )]);
-        let now = crosslane_pool::scheduling_time_ms();
-        assert!(pool.record_catalog(
-            &account,
-            CatalogSample::upstream(now - 10_000, now - 9_950, vec![TARGET.into()])
-        ));
-        if confirmed {
+        if state.config.current().pool.untagged.is_some() {
+            let now = crosslane_pool::scheduling_time_ms();
             assert!(pool.record_catalog(
                 &account,
-                CatalogSample::upstream(now - 1_000, now - 950, vec![TARGET.into()])
+                CatalogSample::upstream(now - 10_000, now - 9_950, vec![TARGET.into()])
             ));
+            if confirmed {
+                assert!(pool.record_catalog(
+                    &account,
+                    CatalogSample::upstream(now - 1_000, now - 950, vec![TARGET.into()])
+                ));
+            }
+            pool.reconcile_schedule().await;
         }
-        pool.reconcile_schedule().await;
         Self {
             _directory: directory,
             state,
@@ -1060,6 +1062,15 @@ async fn strict_tagged_retry_does_not_apply_credit_mapping_after_rejection() {
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(text.contains("pong"), "{text}");
     assert_eq!(fixture.wire_models().await, [SOURCE, SOURCE]);
+    let stats = fixture.state.stats.snapshot(Some(5));
+    let route = stats.recent_requests[0]
+        .diagnostics
+        .routing
+        .as_ref()
+        .unwrap();
+    assert_eq!(route["attempts"], 2, "{route}");
+    assert_eq!(route["sends"][0]["model"], SOURCE);
+    assert_eq!(route["sends"][1]["model"], SOURCE);
 }
 
 #[tokio::test]
@@ -1161,6 +1172,160 @@ async fn failed_transfer_is_not_submitted_twice_or_replayed_to_another_model() {
             .active(),
         0
     );
+}
+
+fn capacity_with_legacy_mapping() -> Config {
+    let mut config = settings();
+    let policy = config.pool.untagged.as_mut().unwrap();
+    policy.claude.failover.clear();
+    policy.transfer_target.clear();
+    config.features.default_model_id.clear();
+    config.model_mapping = vec![ModelMappingRule {
+        name: "old".into(),
+        source_models: vec!["claude*".into()],
+        target_models: vec!["gpt-5.6-terra".into()],
+        ..Default::default()
+    }];
+    config
+}
+
+#[tokio::test]
+async fn capacity_respects_account_credit_overrides_and_strict_requests() {
+    use crosslane_core::account::Usage;
+    let mut config = capacity_with_legacy_mapping();
+    let cheaper = "claude-haiku-4.5";
+    config.model_mapping.push(ModelMappingRule {
+        name: "credit".into(),
+        priority: 10,
+        source_models: vec![SOURCE.into()],
+        target_models: vec![cheaper.into()],
+        max_remaining_credit_percent: Some(75.0),
+        ..Default::default()
+    });
+    let fixture = Fixture::with_source(config, 200, false).await;
+    let pool = fixture.state.pool();
+    let mut accounts = pool.snapshot().await;
+    let source = accounts.iter_mut().find(|a| a.id == "source").unwrap();
+    source.usage = Some(Usage {
+        current: 50.0,
+        limit: 100.0,
+        overage_cap: None,
+        percent_used: 50.0,
+        updated_at: 1,
+        next_reset_date: None,
+    });
+    let source = source.clone();
+    pool.replace_accounts(accounts).await;
+    pool.get("source")
+        .await
+        .unwrap()
+        .set_supported_models([SOURCE.into(), cheaper.into()])
+        .await;
+    let now = crosslane_pool::scheduling_time_ms();
+    assert!(pool.record_catalog(
+        &source,
+        CatalogSample::upstream(now, now, vec![SOURCE.into(), cheaper.into()])
+    ));
+    pool.reconcile_schedule().await;
+    use crosslane_ipc::protocol::{method, Request as Rpc, Response};
+    let params = json!({"model":SOURCE,"service_id":SERVICE,"api_key_id":KEY});
+    let Response::Ok { result, .. } = crate::admin::handlers::dispatch(
+        &fixture.state,
+        Rpc::new(1, method::MODEL_RESOLVE, params),
+    )
+    .await
+    else {
+        panic!("resolution failed")
+    };
+    assert_eq!(result["resolved_model"], cheaper, "{result}");
+    for strict in [false, true] {
+        let (status, body) = fixture
+            .call("/v1/chat/completions", prompt(SOURCE), strict)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert_eq!(fixture.wire_models().await, [cheaper, SOURCE]);
+}
+
+#[tokio::test]
+async fn capacity_keeps_the_local_draw_of_a_cross_provider_override() {
+    use crosslane_core::config::ProviderConfig;
+    let mut config = capacity_with_legacy_mapping();
+    config.provider = vec![
+        ProviderConfig::default(),
+        ProviderConfig {
+            id: "copilot".into(),
+            kind: "copilot".into(),
+            enabled: true,
+            ..Default::default()
+        },
+    ];
+    config.provider[0].routing.allow_cross_provider_fallback = true;
+    config.proxy_service[0].allowed_providers = vec!["kiro".into(), "copilot".into()];
+    config.api_key[0].allowed_providers = config.proxy_service[0].allowed_providers.clone();
+    config.model_mapping.push(ModelMappingRule {
+        name: "mixed".into(),
+        priority: 10,
+        kind: "loadbalance".into(),
+        source_models: vec![SOURCE.into()],
+        target_models: vec![format!("kiro/{TARGET}"), "copilot/gpt-test".into()],
+        weights: Some(vec![1, 0]),
+        ..Default::default()
+    });
+    config.validate().unwrap();
+    let fixture = Fixture::new(config.clone(), 200, true).await;
+    let (status, body) = fixture
+        .call(
+            "/v1/chat/completions",
+            prompt(&format!("kiro/{SOURCE}")),
+            false,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.wire_models().await, [TARGET]);
+
+    config.model_mapping[1].weights = Some(vec![0, 1]);
+    config.api_key[0].allowed_models = vec!["copilot/gpt-test".into()];
+    let denied = Fixture::new(config, 200, true).await;
+    let (status, body) = denied
+        .call(
+            "/v1/chat/completions",
+            prompt(&format!("kiro/{SOURCE}")),
+            false,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(denied.wire_models().await.is_empty());
+}
+
+#[tokio::test]
+async fn capacity_discovery_keeps_the_group_override_after_the_blanket_map() {
+    let mut config = capacity_with_legacy_mapping();
+    config.model_mapping.push(ModelMappingRule {
+        name: "special".into(),
+        priority: 10,
+        kind: "alias".into(),
+        source_models: vec![SOURCE.into()],
+        target_models: vec![TARGET.into()],
+        target_account_group: Some(AccountGroup::NonClaude),
+        ..Default::default()
+    });
+    config.validate().unwrap();
+    let fixture = Fixture::new(config, 200, true).await;
+    let (_, models) = fixture.call("/v1/models", Value::Null, false).await;
+    assert!(
+        models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == SOURCE),
+        "{models}"
+    );
+    let (status, body) = fixture
+        .call("/v1/chat/completions", prompt(SOURCE), false)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.wire_models().await, [TARGET]);
 }
 
 #[tokio::test]
@@ -1362,6 +1527,7 @@ async fn legacy_alias_is_bound_to_the_authenticated_rule_until_delivery() {
             "kiro/native",
             None,
             false,
+            false,
         )
         .await
         .unwrap();
@@ -1417,26 +1583,115 @@ async fn intercepted_source_never_advertises_an_unusable_failover_or_bypasses_th
 }
 
 #[tokio::test]
+async fn pool_tables_opt_in_to_visible_names_without_changing_shared_snapshots() {
+    use crosslane_ipc::protocol::{method, Request as Rpc, Response};
+    let fixture = Fixture::new(settings(), 200, true).await;
+    for service in [None, Some(SERVICE)] {
+        for names in [true, false] {
+            let params =
+                json!({"model":ALIAS, "service_id":service, "include_account_names":names});
+            let Response::Ok { result, .. } =
+                crate::admin::handlers::dispatch(&fixture.state, Rpc::new(1, method::POOL, params))
+                    .await
+            else {
+                panic!("pool lookup failed")
+            };
+            for row in [&result["accounts"][0], &result["schedule"]["accounts"][0]] {
+                assert_eq!(row["account_id"], "acc_route");
+                if names {
+                    assert_eq!(row["account_name"], "gpt@example.invalid");
+                } else {
+                    assert!(row["account_name"].as_str().unwrap_or_default().is_empty());
+                }
+            }
+            assert!(!result["diagnostics"]
+                .to_string()
+                .contains("example.invalid"));
+        }
+        let params = json!({"model":ALIAS, "service_id":service, "include_account_names":true});
+        let Response::Ok { result, .. } = crate::admin::handlers::dispatch(
+            &fixture.state,
+            Rpc::new(1, method::MODEL_RESOLVE, params),
+        )
+        .await
+        else {
+            panic!("model lookup failed")
+        };
+        assert_eq!(result["accounts"][0]["account_name"], "gpt@example.invalid");
+    }
+    assert!(!fixture
+        .state
+        .pool()
+        .schedule_snapshot(SOURCE)
+        .unwrap()
+        .to_string()
+        .contains("example.invalid"));
+}
+
+#[tokio::test]
+async fn disabled_mapping_target_does_not_resolve_back_to_the_requested_model() {
+    use crosslane_ipc::protocol::{method, Request as Rpc, Response};
+    for observe in [false, true] {
+        let mut config = settings();
+        config.pool.untagged = observe.then(UntaggedConfig::default);
+        config.models.disabled = vec![SOURCE.into()];
+        config.model_mapping = vec![ModelMappingRule {
+            name: "disabled-target".into(),
+            kind: "replace".into(),
+            source_models: vec![TARGET.into()],
+            target_models: vec![SOURCE.into()],
+            ..Default::default()
+        }];
+        let fixture = Fixture::new(config, 200, true).await;
+        for service in [None, Some(SERVICE)] {
+            let params = json!({"model":TARGET, "service_id":service});
+            let Response::Ok { result, .. } = crate::admin::handlers::dispatch(
+                &fixture.state,
+                Rpc::new(1, method::MODEL_RESOLVE, params),
+            )
+            .await
+            else {
+                panic!("resolve failed")
+            };
+            assert_eq!(result["matched_accounts"], 0, "{result}");
+            assert!(result["resolved_model"].is_null());
+            assert_eq!(result["accounts"][0]["error"], "model_disabled");
+            assert_eq!(result["accounts"][0]["schedulable"], false);
+        }
+    }
+}
+
+#[tokio::test]
 async fn empty_service_previews_never_borrow_or_disclose_global_accounts() {
     use crosslane_ipc::protocol::{method, Request as Rpc, Response};
     let mut config = settings();
     config.proxy_service[0].excluded_account_ids = vec!["kiro/acc_route".into()];
     let fixture = Fixture::new(config, 200, true).await;
     for operation in [method::POOL, method::MODEL_RESOLVE] {
-        let params = json!({"model":ALIAS,"service_id":SERVICE});
-        let Response::Ok { result, .. } =
-            crate::admin::handlers::dispatch(&fixture.state, Rpc::new(1, operation, params)).await
-        else {
-            panic!()
-        };
-        assert_eq!(result["api_key_id"], KEY);
-        assert_eq!(result["accounts"], json!([]));
-        assert_eq!(result["preview"]["eligible"], 0);
-        assert!(!result.to_string().contains("acc_route"));
-        if operation == method::MODEL_RESOLVE {
-            assert_eq!(result["available"], false);
-        } else {
-            assert_eq!(result["ready_accounts"], 0);
+        for params in [
+            json!({"model":ALIAS,"service_id":SERVICE}),
+            json!({"model":ALIAS,"api_key_id":KEY,"explain":true}),
+            json!({"model":ALIAS,"service_id":SERVICE,"include_account_names":true}),
+        ] {
+            let Response::Ok { result, .. } =
+                crate::admin::handlers::dispatch(&fixture.state, Rpc::new(1, operation, params))
+                    .await
+            else {
+                panic!()
+            };
+            assert_eq!(result["api_key_id"], KEY);
+            if result["service_id"] == "" {
+                assert_eq!(result["key_scope_filtered"], true);
+            }
+            assert_eq!(result["accounts"], json!([]));
+            assert_eq!(result["preview"]["eligible"], 0);
+            assert!(!result.to_string().contains("acc_route"));
+            assert!(!result.to_string().contains("example.invalid"));
+            if operation == method::MODEL_RESOLVE {
+                assert_eq!(result["available"], false);
+            } else {
+                assert_eq!(result["ready_accounts"], 0);
+            }
         }
     }
 }
@@ -1553,4 +1808,291 @@ async fn capacity_shortage_serves_only_authorized_stateless_requests_and_never_r
         }
         assert_eq!(pool.get("acc_route").await.unwrap().active(), 0);
     }
+}
+
+#[tokio::test]
+async fn direct_credit_mapping_checks_the_source_and_exact_request_on_the_legacy_pool() {
+    for (strict, deny_source) in [(true, false), (false, true), (false, false)] {
+        let mut config = settings();
+        config.pool.untagged = None;
+        config.model_mapping = vec![ModelMappingRule {
+            name: "direct-credit".into(),
+            kind: "direct".into(),
+            source_models: vec![SOURCE.into()],
+            target_models: vec![TARGET.into()],
+            max_remaining_credit_percent: Some(75.0),
+            ..Default::default()
+        }];
+        if deny_source {
+            config.api_key[0].allowed_models = vec![TARGET.into()];
+        }
+        let fixture = Fixture::new(config, 200, true).await;
+        let pool = fixture.state.pool();
+        let mut accounts = pool.snapshot().await;
+        accounts[0].usage = Some(crosslane_core::account::Usage {
+            current: 50.0,
+            limit: 100.0,
+            overage_cap: None,
+            percent_used: 50.0,
+            updated_at: 1,
+            next_reset_date: None,
+        });
+        pool.replace_accounts(accounts).await;
+        pool.get("acc_route")
+            .await
+            .unwrap()
+            .set_supported_models([SOURCE.into(), TARGET.into()])
+            .await;
+        let (status, body) = fixture.call("/v1/messages", prompt(SOURCE), strict).await;
+        if strict || deny_source {
+            assert!(
+                !status.is_success(),
+                "strict={strict}, denied={deny_source}: {body}"
+            );
+            assert!(fixture.wire_models().await.is_empty());
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(fixture.wire_models().await, [TARGET]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_destination_acl_applies_before_admission_and_discovery() {
+    for active in [true, false] {
+        let mut config = capacity_with_legacy_mapping();
+        config.model_mapping = vec![ModelMappingRule {
+            name: "pin".into(),
+            kind: "direct".into(),
+            source_models: vec![SOURCE.into()],
+            target_models: vec![TARGET.into()],
+            ..Default::default()
+        }];
+        config.api_key[0].allowed_models = vec![SOURCE.into()];
+        let fixture = if active {
+            Fixture::with_source(config, 200, false).await
+        } else {
+            config.pool.untagged = None;
+            let fixture = Fixture::new(config, 200, false).await;
+            fixture
+                .state
+                .pool()
+                .get("acc_route")
+                .await
+                .unwrap()
+                .set_supported_models([SOURCE.into(), TARGET.into()])
+                .await;
+            fixture
+        };
+        fixture
+            .state
+            .models
+            .finish_refresh(vec![discovered_model(SOURCE, SOURCE, None, None)]);
+        let (status, models) = fixture.call("/v1/models", Value::Null, false).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = fixture.call("/v1/messages", prompt(SOURCE), false).await;
+        assert!(fixture.wire_models().await.is_empty());
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}, listed={models}");
+        assert!(
+            !models["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == SOURCE),
+            "{models}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn weighted_explanation_reports_only_branch_specific_fallback_candidates() {
+    use crosslane_ipc::protocol::{method, Request as Rpc, Response};
+    let mut config = capacity_with_legacy_mapping();
+    config.model_mapping[0].api_key_ids = Some(vec![KEY.into()]);
+    config.model_mapping.push(ModelMappingRule {
+        name: "weighted".into(),
+        kind: "loadbalance".into(),
+        source_models: vec!["claude-opus*".into()],
+        target_models: vec![SOURCE.into(), "claude-opus-5".into()],
+        ..Default::default()
+    });
+    config.model_mapping.push(ModelMappingRule {
+        name: "sonnet-sol".into(),
+        kind: "fallback".into(),
+        source_models: vec!["claude-sonnet*".into()],
+        target_models: vec![TARGET.into()],
+        ..Default::default()
+    });
+    let fixture = Fixture::with_source(config, 200, false).await;
+    let params =
+        json!({"model":"claude-opus-5","service_id":SERVICE,"api_key_id":KEY,"explain":true});
+    let Response::Ok { result, .. } =
+        crate::admin::handlers::dispatch(&fixture.state, Rpc::new(1, method::POOL, params)).await
+    else {
+        panic!()
+    };
+    let d = &result["diagnostics"]["routing"];
+    assert_eq!(d["decision"], "weighted", "{d}");
+    let applies = |v: &Value| {
+        v["candidates"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|c| c["rule"] == "sonnet-sol" && c["reason"] == "matched")
+        })
+    };
+    assert!(applies(&d["paths"][0]["routing"]), "{d}");
+    assert!(!applies(&d["paths"][1]["routing"]));
+    assert!(!applies(d));
+
+    // Supplying just this service would implicitly select its only key.
+    let incomplete = json!({"model":"claude-opus-5","explain":true});
+    let Response::Ok { result, .. } =
+        crate::admin::handlers::dispatch(&fixture.state, Rpc::new(2, method::POOL, incomplete))
+            .await
+    else {
+        panic!()
+    };
+    let d = &result["diagnostics"]["routing"];
+    assert_eq!(d["decision"], "undetermined", "{d}");
+    assert_eq!(d["mapping_rule"], "weighted", "{d}");
+    assert_eq!(d["blocked_by"], "missing_scope");
+    assert!(d["scheduled_model"].is_null(), "{d}");
+    assert!(d["fallback_rule"].is_null());
+    assert!(d["predicted_model"].is_null());
+}
+
+#[tokio::test]
+async fn weighted_explanation_keeps_unavailable_group_paths_without_exposing_forbidden_ones() {
+    use crosslane_ipc::protocol::{method, Request as Rpc, Response};
+    let mut config = settings();
+    config.model_mapping.push(ModelMappingRule {
+        name: "empty".into(),
+        kind: "loadbalance".into(),
+        source_models: vec!["balanced".into()],
+        target_models: vec!["gpt-5.6-absent".into(), "gpt-5.6-private".into()],
+        target_account_group: Some(AccountGroup::NonClaude),
+        ..Default::default()
+    });
+    config.api_key[0].allowed_models = vec!["balanced".into(), "gpt-5.6-absent".into()];
+    let fixture = Fixture::new(config, 200, true).await;
+    let params = json!({"model":"balanced","service_id":SERVICE,"api_key_id":KEY,"explain":true});
+    let Response::Ok { result, .. } =
+        crate::admin::handlers::dispatch(&fixture.state, Rpc::new(1, method::POOL, params)).await
+    else {
+        panic!()
+    };
+    let d = &result["diagnostics"]["routing"];
+    assert_eq!(d["decision"], "weighted", "{d}");
+    assert_eq!(d["paths"].as_array().unwrap().len(), 1);
+    assert_eq!(d["paths"][0]["routing"]["decision"], "blocked");
+    assert!(!d.to_string().contains("private"));
+    assert!(fixture.wire_models().await.is_empty());
+}
+
+#[tokio::test]
+async fn discovery_prefixed_sources_share_acl_with_the_scheduled_model() {
+    use crosslane_ipc::protocol::{method, Request as Rpc, Response};
+    for permitted in [true, false] {
+        let mut config = capacity_with_legacy_mapping();
+        config.api_key[0].allowed_models = vec![TARGET.into()];
+        if permitted {
+            config.api_key[0].allowed_models.push("claude*".into());
+        }
+        let fixture = Fixture::with_source(config, 200, false).await;
+        let input = format!("anthropic.{SOURCE}");
+        let (status, body) = fixture.call("/v1/messages", prompt(&input), false).await;
+        assert_eq!(
+            status,
+            if permitted {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            },
+            "{body}"
+        );
+        let params = json!({"model":input,"service_id":SERVICE,"api_key_id":KEY,"explain":true});
+        let Response::Ok { result, .. } =
+            crate::admin::handlers::dispatch(&fixture.state, Rpc::new(1, method::POOL, params))
+                .await
+        else {
+            panic!()
+        };
+        let d = &result["diagnostics"]["routing"];
+        if permitted {
+            assert_eq!(d["predicted_model"], SOURCE, "{d}");
+            assert_eq!(fixture.wire_models().await, [SOURCE]);
+        } else {
+            assert_eq!(d["blocked_by"], "model_unauthorized", "{d}");
+            assert!(fixture.wire_models().await.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn zero_weight_gpt_does_not_disable_scheduling_of_the_only_claude_target() {
+    use crosslane_ipc::protocol::{method, Request as Rpc, Response};
+    let mut config = capacity_with_legacy_mapping();
+    config.model_mapping.push(ModelMappingRule {
+        name: "weighted".into(),
+        kind: "loadbalance".into(),
+        source_models: vec!["claude-opus*".into()],
+        target_models: vec!["gpt-5.6-terra".into(), SOURCE.into()],
+        weights: Some(vec![0, 1]),
+        ..Default::default()
+    });
+    config.model_mapping.push(ModelMappingRule {
+        name: "sonnet-sol".into(),
+        kind: "fallback".into(),
+        source_models: vec!["claude-sonnet*".into()],
+        target_models: vec![TARGET.into()],
+        ..Default::default()
+    });
+    let fixture = Fixture::with_source(config, 200, true).await;
+    let params = json!({"model":"claude-opus-5","service_id":SERVICE,"api_key_id":KEY,"explain":true,"scenario":"shortage"});
+    let Response::Ok { result, .. } =
+        crate::admin::handlers::dispatch(&fixture.state, Rpc::new(1, method::POOL, params)).await
+    else {
+        panic!()
+    };
+    let d = &result["diagnostics"]["routing"];
+    assert_eq!(
+        d["paths"][0]["routing"]["fallback_rule"], "sonnet-sol",
+        "{d}"
+    );
+    assert_eq!(d["paths"][0]["routing"]["predicted_model"], TARGET, "{d}");
+    let (status, body) = fixture
+        .call("/v1/messages", prompt("claude-opus-5"), false)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.wire_models().await, [TARGET]);
+}
+
+#[tokio::test]
+async fn mapped_primary_in_explicit_capacity_list_beats_the_old_blanket_rule() {
+    let mut config = capacity_with_legacy_mapping();
+    config.pool.capacity_failover.source_models = vec![SOURCE.into()];
+    config.pool.capacity_failover.target_model = TARGET.into();
+    config.model_mapping[0].target_models = vec![TARGET.into()];
+    config.model_mapping.push(ModelMappingRule {
+        name: "specific".into(),
+        source_models: vec!["claude-opus*".into()],
+        target_models: vec![SOURCE.into()],
+        ..Default::default()
+    });
+    let fixture = Fixture::with_source(config.clone(), 200, false).await;
+    for (source, expected) in [("claude-opus-5", SOURCE), ("claude-haiku-4.5", TARGET)] {
+        let (status, body) = fixture.call("/v1/messages", prompt(source), false).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(fixture.wire_models().await.last().unwrap(), expected);
+    }
+    // A matching but unapproved branch must not broaden a custom source list.
+    config.model_mapping[1].kind = "loadbalance".into();
+    config.model_mapping[1]
+        .target_models
+        .push("claude-haiku-4.5".into());
+    let fixture = Fixture::with_source(config, 200, false).await;
+    let (status, body) = fixture
+        .call("/v1/messages", prompt("claude-opus-5"), false)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.wire_models().await, [TARGET]);
 }

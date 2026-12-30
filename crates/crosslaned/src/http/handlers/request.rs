@@ -413,7 +413,7 @@ pub(super) async fn handle_claude_route_inner(
     let review = ();
     // Native requests cannot occupy reserved Claude capacity while
     // downloading attachments. The lease rechecks the actual group later.
-    let config = state.config.current();
+    let config = state.config.routing();
     let current = service.current_service();
     let scope = kiro_route::Scope {
         state: &state,
@@ -2153,7 +2153,7 @@ async fn handle_openai_route_inner(
         tool_count = request.tools.len(),
         "client request validated"
     );
-    let config = state.config.current();
+    let config = state.config.routing();
     if config.features.disable_tools {
         request.tools.clear();
         request.tool_choice = None;

@@ -24,6 +24,7 @@ struct Dispatch<'a> {
     state: &'a AppState,
     lease: &'a AccountLease,
     account: &'a Account,
+    generation_model: Option<&'a str>,
     committed: AtomicBool,
     detached: AtomicBool,
     retry: bool,
@@ -41,6 +42,7 @@ impl<'a> Dispatch<'a> {
         state: &'a AppState,
         lease: &'a AccountLease,
         account: &'a Account,
+        generation_model: Option<&'a str>,
         retry: bool,
     ) -> Result<Self, KiroError> {
         if lease.protected() {
@@ -50,6 +52,7 @@ impl<'a> Dispatch<'a> {
             state,
             lease,
             account,
+            generation_model,
             committed: AtomicBool::new(false),
             detached: AtomicBool::new(false),
             retry: retry || lease.retrying(),
@@ -156,7 +159,7 @@ impl GenerationAdmission for Dispatch<'_> {
             return None;
         }
         let name = self.lease.route().failover.as_ref()?;
-        let config = self.state.config.current();
+        let config = self.state.config.routing();
         let rule = config
             .pool
             .untagged
@@ -179,6 +182,12 @@ impl GenerationAdmission for Dispatch<'_> {
                     .pool()
                     .commit_legacy(self.lease, self.account)
                     .map_err(admission_error)?;
+                if let Some(model) = self
+                    .generation_model
+                    .filter(|_| !self.lease.route().auxiliary)
+                {
+                    self.lease.route().root.record_legacy_send(model);
+                }
                 self.committed.store(true, Ordering::Release);
                 return Ok(());
             }
@@ -353,7 +362,7 @@ impl AppState {
             lease.finish(LeaseOutcome::Local);
             return Err(KiroError::unsent_route_change());
         }
-        let guard = Dispatch::prepare(self, lease, account, retry).await?;
+        let guard = Dispatch::prepare(self, lease, account, Some(model), retry).await?;
         let result = match isolated {
             #[cfg(feature = "crs")]
             Some(key) => {
@@ -436,7 +445,7 @@ impl AppState {
         retry: bool,
     ) -> Result<WebSearchResults, KiroError> {
         let client = self.kiro();
-        let guard = Dispatch::prepare(self, lease, account, retry).await?;
+        let guard = Dispatch::prepare(self, lease, account, None, retry).await?;
         let result = client
             .web_search_with_admission(account, query, redaction, Some(&guard))
             .await;

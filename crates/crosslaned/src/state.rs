@@ -714,6 +714,7 @@ impl AppState {
         next: &Config,
     ) -> Result<(), String> {
         let previous = self.runtime_config_snapshot();
+        next.validate_capacity_transition(&previous)?;
         let accounts = self.with_accounts(|store| store.all().to_vec());
         validate_service_account_references(next, &accounts, &self.paths.data_dir)?;
         let managed = previous.pool.untagged.is_some() || next.pool.untagged.is_some();
@@ -844,6 +845,7 @@ impl AppState {
             || previous.models.dynamic_discovery != next.models.dynamic_discovery
             || managed
                 && (catalog_policy_changed
+                    || previous.pool.capacity_failover != next.pool.capacity_failover
                     || previous.provider.iter().find(|p| p.kind == "kiro")
                         != next.provider.iter().find(|p| p.kind == "kiro")
                     || previous.proxy_service != next.proxy_service
@@ -922,7 +924,17 @@ impl AppState {
     }
 
     pub(crate) fn begin_proxy_request(&self) -> Option<crosslane_pool::RequestBudget> {
-        read_lock(&self.pool).begin_proxy_request()
+        let budget = read_lock(&self.pool).begin_proxy_request();
+        budget.or_else(|| {
+            // Direct routes need a task-local send log even on the legacy pool.
+            // Do not record a scheduler arrival or activate its limits.
+            self.config
+                .routing()
+                .model_mapping
+                .iter()
+                .any(|m| m.enabled && m.kind == "direct")
+                .then(crosslane_pool::RequestBudget::new)
+        })
     }
 
     pub fn kiro(&self) -> KiroClient {

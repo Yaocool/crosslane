@@ -72,6 +72,11 @@ pub const GLOBAL_MODEL_DISABLE_FEATURE: &str = "global_model_disable";
 /// Older daemons silently ignore excluded_service_ids on model mappings.
 pub const MODEL_MAPPING_SERVICE_EXCLUSIONS_FEATURE: &str = "model_mapping_service_exclusions";
 
+/// First scheduler that parses the Claude wildcard and resolves its legacy map precedence.
+pub const CLAUDE_WILDCARD_SCHEMA: u64 = 8;
+/// Mapped primary, direct and fallback rule types.
+pub const MAPPED_SCHEDULING_SCHEMA: u64 = 9;
+
 /// 管理面方法名。
 pub mod method {
     /// RPC/provider feature handshake.
@@ -1000,6 +1005,9 @@ pub struct ConfigShowResult {
     pub raw: String,
     /// 合并默认值后的配置。
     pub effective_json: serde_json::Value,
+    /// 预览默认分流时，返回当前账号均在调度范围内的服务。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_service_ids: Option<Vec<String>>,
 }
 
 /// `config.path` 结果。
@@ -1087,6 +1095,9 @@ pub struct LogTraceEntry {
 /// `logs.trace` result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogTraceResult {
+    /// Historical routing from a completed request, never a live projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<serde_json::Value>,
     /// Exact trace ID used for the search.
     pub trace_id: String,
     /// Matching records ordered by timestamp.

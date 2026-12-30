@@ -14,7 +14,7 @@ use crosslane_core::provider::ProviderProtocol;
 use crosslane_kiro::ModelInfo;
 use crosslane_pool::{failover::TransferSize, AccountLease, PoolError, RouteRequest};
 use crosslane_translate::model::{
-    first_mapping, map_model_with_groups, mapping_scope_matches, resolve_model_alias,
+    first_routing_mapping, map_model_with_groups, mapping_scope_matches, strip_discovery_prefix,
     ModelMappingContext, ModelRoute,
 };
 use crosslane_translate::ErrorFormat;
@@ -66,7 +66,7 @@ pub(super) fn classify(
     {
         return Default::default();
     }
-    let config = service.app.config.current();
+    let config = service.app.config.routing();
     let Some(policy) = config.pool.untagged.as_ref().filter(|cfg| cfg.executing()) else {
         return Default::default();
     };
@@ -101,13 +101,29 @@ pub(super) fn classify(
                     && rule.partial.allows_request_class(&class)
                     && rule.service_ids.contains(&service.service.id)
                     && rule.api_key_ids.contains(&key.id)
-                    && resolve_model_alias(&provider.upstream_model, &rule.source_models).is_some()
+                    && crosslane_kiro::catalog::failover_source(rule, &provider.upstream_model)
+                        .is_some()
+                    && (!rule.automatic
+                        || service
+                            .app
+                            .pool()
+                            .service_fully_scheduled(&service.current_service()))
             })
         });
     (class, can_reselect)
 }
 
 impl Scope<'_> {
+    fn capacity_in_scope(&self) -> bool {
+        !self
+            .config
+            .pool
+            .untagged
+            .as_ref()
+            .is_some_and(|p| p.claude.failover.iter().any(|rule| rule.automatic))
+            || self.state.pool().service_fully_scheduled(self.service)
+    }
+
     fn context(&self) -> ModelMappingContext<'_> {
         ModelMappingContext {
             provider_id: "kiro",
@@ -194,38 +210,39 @@ impl Scope<'_> {
 
     fn failover_source(&self, source: &str) -> Option<(&FailoverConfig, String)> {
         let policy = self.config.pool.untagged.as_ref()?;
-        let key = self.key?;
-        policy.claude.failover.iter().find_map(|rule| {
-            if !rule.enabled
-                || !rule.service_ids.contains(&self.service.id)
-                || !rule.api_key_ids.contains(&key.id)
-            {
-                return None;
-            }
-            let canonical = resolve_model_alias(source, &rule.source_models)?;
-            Some((rule, canonical))
-        })
+        crosslane_kiro::catalog::selected_failover(policy, source, self.context())
     }
 
     /// A transfer references a named mapping. A disabled/forbidden target
     /// does not disable the user's original model or unlock default routing.
-    fn transfer_target(&self, rule: &FailoverConfig, source: &str) -> Option<String> {
-        let quality = rule.approved_quality()?;
-        let target = self.config.model_mapping.iter().find(|candidate| {
-            candidate.name == rule.target_mapping
-                && candidate.target_account_group
-                    == Some(crosslane_core::config::AccountGroup::NonClaude)
-                && mapping_scope_matches(candidate, self.context())
-        })?;
+    fn transfer_target(&self, rule: &FailoverConfig, source: &str) -> Result<String, &'static str> {
+        let quality = rule.approved_quality().ok_or("quality_unverified")?;
+        let target = self
+            .config
+            .model_mapping
+            .iter()
+            .find(|candidate| {
+                candidate.name == rule.target_mapping
+                    && (candidate.target_account_group
+                        == Some(crosslane_core::config::AccountGroup::NonClaude)
+                        || (rule.selector.is_some() && candidate.kind == "fallback"))
+                    && mapping_scope_matches(candidate, self.context())
+            })
+            .ok_or("target_unavailable")?;
         let [configured] = target.target_models.as_slice() else {
-            return None;
+            return Err("target_unavailable");
         };
         let model = local_model(configured);
-        if !self.allowed(model) || !price_still_valid(self.state, source, model, quality.cost_ratio)
-        {
-            return None;
+        if self.config.is_model_disabled(model) {
+            return Err("target_disabled");
         }
-        Some(model.to_owned())
+        if !self.allowed(model) {
+            return Err("target_unauthorized");
+        }
+        if !price_still_valid(self.state, source, model, quality.cost_ratio) {
+            return Err("cost_ratio");
+        }
+        Ok(model.to_owned())
     }
 
     /// For a weighted group route, choose among compatible and permitted
@@ -346,7 +363,9 @@ impl Scope<'_> {
         };
         let mut request = self.base_request(model);
         request.streaming = streaming;
-        let original_only = active && requires_original(headers);
+        let require_original = requires_original(headers);
+        request.require_original = require_original;
+        let original_only = active && require_original;
         request.exact_model =
             original_only || (active && (provider.automatic || provider.web_search_operation));
         request.prefer_long_shift = streaming
@@ -354,7 +373,19 @@ impl Scope<'_> {
             || context.conversation_ref().is_some()
             || strict
             || provider.body.len() > 8192;
+        let can_transfer = active
+            && !provider.automatic
+            && !provider.web_search_operation
+            && provider.provider_id.as_str() == "kiro"
+            && (provider.original_model.starts_with("kiro/")
+                || self.config.allowed_providers_for_service(self.service) == ["kiro"]);
         if provider.lock_kiro_mapping {
+            request.exact_model |= provider.mapping_rule.as_ref().is_some_and(|name| {
+                self.config
+                    .model_mapping
+                    .iter()
+                    .any(|m| m.kind == "direct" && &m.name == name)
+            });
             if original_only
                 && !same_model(
                     self.config,
@@ -367,7 +398,11 @@ impl Scope<'_> {
             if active && provider.kiro_mapping_source.is_some() {
                 // Keep the winning rule even when it has just been disabled.
                 // The scheduler must reject the stale draw before dispatch.
-                self.check(unprefixed(model))?;
+                self.check(strip_discovery_prefix(model))?;
+                // The gateway already drew this mixed-provider rule. Validate
+                // the same priority order without sampling it again.
+                request.capacity_eligible = can_transfer;
+                request.capacity_routing = can_transfer && self.capacity_in_scope();
                 request.legacy_mapping.clone_from(&provider.mapping_rule);
             }
             return Ok(Plan {
@@ -380,12 +415,6 @@ impl Scope<'_> {
                 request,
             });
         }
-        let explicit = provider.original_model.starts_with("kiro/");
-        let can_transfer = active
-            && !provider.automatic
-            && !provider.web_search_operation
-            && provider.provider_id.as_str() == "kiro"
-            && (explicit || self.config.allowed_providers_for_service(self.service) == ["kiro"]);
         if can_transfer
             && !strict
             && !request.exact_model
@@ -394,8 +423,44 @@ impl Scope<'_> {
         {
             request.class = class;
         }
-        self.resolve(model, request, active, can_transfer, None, original_only)
-            .await
+        let root = request.root.clone();
+        let result = self
+            .resolve(model, request, active, can_transfer, None, require_original)
+            .await;
+        let plan = result.as_ref().ok();
+        let mapped = plan
+            .and_then(|p| p.mapping.rule_index)
+            .and_then(|i| self.config.model_mapping.get(i));
+        if active || mapped.is_some_and(|m| m.kind == "direct") {
+            let route = plan.map(|p| &p.request);
+            let failover = route.and_then(|r| r.failover.as_ref());
+            let rule = self
+                .config
+                .pool
+                .untagged
+                .iter()
+                .flat_map(|p| &p.claude.failover)
+                .find(|r| Some(&r.name) == failover);
+            let blocked = if result.is_err() {
+                Some(if original_only {
+                    "original_required"
+                } else {
+                    "route_denied"
+                })
+            } else {
+                route.and_then(|r| r.transfer_blocked)
+            };
+            root.record_routing(serde_json::json!({
+                "input_model":provider.original_model,"mapping_rule":mapped.map(|m|&m.name),
+                "direct":mapped.is_some_and(|m|m.kind=="direct"),
+                "scheduled_model":plan.map(|p|&p.mapping.mapped),"fallback_rule":failover,
+                "fallback_source":rule.map(|r|if r.selector.is_some(){"fallback"}else if r.automatic {"default"}else{"manual"}),
+                "fallback_model":route.and_then(|r|r.target.as_ref()),"sent_model":null,
+                "trigger":null,"blocked_by":blocked,"decision":if result.is_ok() {"selected"} else {"blocked"},
+                "policy_generation":self.state.pool().policy_generation(),"sampled_at_ms":crosslane_pool::scheduling_time_ms()
+            }));
+        }
+        result
     }
 
     /// Shared, read-only resolution. An inspection may narrow one weighted
@@ -410,13 +475,16 @@ impl Scope<'_> {
         original_only: bool,
     ) -> Result<Plan, ApiError> {
         let rules = &self.config.model_mapping;
+        request.capacity_eligible = can_transfer;
+        let can_transfer = can_transfer && self.capacity_in_scope();
+        request.capacity_routing = can_transfer;
         let winner = active
-            .then(|| first_mapping(model, rules, self.context(), true))
+            .then(|| first_routing_mapping(model, self.config, self.context(), true, can_transfer))
             .flatten();
         if active {
             // Reject a denied source before testing availability or a
             // configured default. An approved alternative never grants it.
-            self.check(unprefixed(model))?;
+            self.check(strip_discovery_prefix(model))?;
         }
         let mapping = if let Some(i) = winner.filter(|_| original_only) {
             // A mapping authorizes a set of targets. Narrow that set before
@@ -470,13 +538,7 @@ impl Scope<'_> {
             .flatten()
         {
             self.check(&canonical)?;
-            request.exact_model = true;
-            request.failover = Some(rule.name.clone());
-            if !rule.partial.allows_request_class(&request.class) {
-                request.class.clear();
-            } else if request.root.can_transfer() {
-                request.target = self.transfer_target(rule, &canonical);
-            }
+            self.bind_transfer(&mut request, rule, &canonical, original_only);
             ModelRoute {
                 original: model.to_owned(),
                 mapped: canonical,
@@ -494,20 +556,170 @@ impl Scope<'_> {
             } else {
                 rules.as_slice()
             };
-            let mut selected = map_model_with_groups(model, candidates, self.context(), "", false);
+            let mut selected = if let Some(index) = winner.filter(|&i| {
+                can_transfer
+                    && rules[i].kind == "loadbalance"
+                    && crosslane_translate::model::maps_claude(&rules[i], model)
+            }) {
+                let map = &rules[index];
+                let weights = map.target_models.iter().enumerate().map(|(i, t)| {
+                    let local = local_model(t);
+                    if !self.allowed(local)
+                        || self
+                            .failover_source(local)
+                            .is_some_and(|(_, id)| !self.allowed(&id))
+                    {
+                        0
+                    } else {
+                        u64::from(
+                            map.weights
+                                .as_ref()
+                                .and_then(|w| w.get(i))
+                                .copied()
+                                .unwrap_or(1),
+                        )
+                    }
+                });
+                let target = if let Some(candidate) = inspect_target {
+                    candidate
+                } else {
+                    let draw = WeightedIndex::new(weights).map_err(|_| unavailable(self.format))?;
+                    local_model(&map.target_models[draw.sample(&mut rand::thread_rng())])
+                };
+                ModelRoute {
+                    original: model.into(),
+                    mapped: target.into(),
+                    rule: Some(map.name.clone()),
+                    rule_index: Some(index),
+                }
+            } else {
+                map_model_with_groups(model, candidates, self.context(), "", false)
+            };
             if active {
                 if winner.is_some() && selected.rule.is_none() {
                     return Err(unavailable(self.format));
                 }
                 selected.rule_index = winner;
+            }
+            // A pinned branch is only a preview of the actual winning rule.
+            // Keep it pinned even when automatic scheduling is turned off.
+            if let (Some(candidate), Some(index)) = (inspect_target, selected.rule_index) {
+                let mapping = &rules[index];
+                if !mapping.target_models.iter().enumerate().any(|(i, m)| {
+                    local_model(m) == candidate
+                        && (i == 0 || mapping.kind == "loadbalance")
+                        && mapping.weights.as_ref().and_then(|w| w.get(i)) != Some(&0)
+                }) {
+                    return Err(unavailable(self.format));
+                }
+                selected.mapped = candidate.into();
+            }
+            if active {
                 if let Some(index) = winner {
                     request.legacy_mapping.clone_from(&selected.rule);
-                    selected.mapped = request.root.freeze_mapping(&rules[index], &selected.mapped);
+                    let mapping = &rules[index];
+                    selected.mapped = request.root.freeze_mapping(mapping, &selected.mapped);
+                    if mapping.kind == "direct" {
+                        self.check(&selected.mapped)?;
+                        request.exact_model = true;
+                    }
+                    if can_transfer && crosslane_translate::model::maps_claude(mapping, model) {
+                        if let Some((rule, canonical)) = self
+                            .failover_source(&selected.mapped)
+                            .filter(|(r, _)| r.automatic)
+                        {
+                            self.check(&selected.mapped)?;
+                            self.check(&canonical)?;
+                            request.mapped_primary = Some(canonical.clone());
+                            selected.mapped = canonical;
+                            self.bind_transfer(&mut request, rule, &selected.mapped, original_only);
+                        }
+                    }
                 }
             }
             selected
         };
+        if !active
+            && mapping
+                .rule_index
+                .is_some_and(|i| rules[i].kind == "direct")
+        {
+            // Explicit direct rules keep both ACLs and the original-model
+            // contract even on the legacy pool. Leave pre-existing ordinary
+            // mappings on their compatibility path.
+            self.check(strip_discovery_prefix(model))?;
+            self.check(&mapping.mapped)?;
+            if original_only && !same_model(self.config, model, &mapping.mapped) {
+                return Err(original_unavailable(self.format));
+            }
+            request.legacy_mapping.clone_from(&mapping.rule);
+            request.bind_guarded_policy(self.config);
+            request.exact_model = true;
+        }
         Ok(Plan { mapping, request })
+    }
+
+    fn bind_transfer(
+        &self,
+        request: &mut RouteRequest,
+        rule: &FailoverConfig,
+        primary: &str,
+        original_only: bool,
+    ) {
+        request.allow_capacity_credit_override = rule.automatic
+            && !original_only
+            && !request.exact_model
+            && self
+                .config
+                .model_mapping
+                .iter()
+                .any(|m| m.enabled && m.max_remaining_credit_percent.is_some());
+        request.exact_model = true;
+        request.failover = Some(rule.name.clone());
+        if !rule.partial.allows_request_class(&request.class) || !request.root.can_transfer() {
+            request.class.clear();
+            request.transfer_blocked = Some(if original_only {
+                "original_required"
+            } else {
+                "request_not_transferable"
+            });
+        } else {
+            match self.transfer_target(rule, primary) {
+                Ok(model) => request.target = Some(model),
+                Err(reason) => request.transfer_blocked = Some(reason),
+            }
+        }
+    }
+
+    async fn mapped_visible(&self, source: &str, map: &ModelMappingRule) -> bool {
+        for (i, model) in map.target_models.iter().enumerate() {
+            if map.weights.as_ref().and_then(|w| w.get(i)) == Some(&0)
+                || !self.allowed(local_model(model))
+            {
+                continue;
+            }
+            // Use a fresh preview budget for each possible member, never the
+            // listing HTTP request's sticky draw or selected account set.
+            let mut request = self.base_request(source);
+            request.root = crosslane_pool::RequestBudget::new();
+            request.class = "messages:short".to_owned();
+            let Ok(plan) = self
+                .resolve(source, request, true, true, Some(local_model(model)), false)
+                .await
+            else {
+                continue;
+            };
+            if self
+                .state
+                .pool()
+                .preview_route(&plan.mapping.mapped, self.accounts, &plan.request)
+                .await
+                .visible
+            {
+                return true;
+            }
+        }
+        false
     }
 
     async fn conditional_visible(
@@ -521,9 +733,10 @@ impl Scope<'_> {
         }
         let mut route = self.base_request(source);
         route.exact_model = true;
+        route.capacity_routing = can_transfer;
         route.failover = Some(rule.name.clone());
         if can_transfer {
-            route.target = self.transfer_target(rule, source);
+            route.target = self.transfer_target(rule, source).ok();
         }
         route.class = match self.format {
             ErrorFormat::Claude => "messages:short",
@@ -537,10 +750,58 @@ impl Scope<'_> {
             .visible
     }
 
+    // A source on the upstream catalog is not usable when its winning
+    // direct mapping requires an inaccessible destination.
+    fn direct_visible(&self, rule: &ModelMappingRule) -> bool {
+        let [target] = rule.target_models.as_slice() else {
+            return false;
+        };
+        let Some((provider, model)) = target.split_once('/') else {
+            return self.allowed(target);
+        };
+        if provider == "kiro" {
+            return self.allowed(model);
+        }
+        self.config
+            .provider
+            .iter()
+            .any(|p| p.id == provider && p.enabled)
+            && super::provider_gateway::authorize_provider(
+                self.config,
+                self.service,
+                self.key,
+                provider,
+                self.format,
+            )
+            .is_ok()
+            && !self.config.is_model_disabled(model)
+            && self
+                .key
+                .is_none_or(|k| model_is_allowed(&k.allowed_models, provider, model))
+    }
+
     /// Advertise only concrete, scoped entries. The account catalog remains
     /// raw upstream evidence; no aliases are written back into that catalog.
     pub async fn discovery(&self, mut models: Vec<ModelInfo>) -> Vec<ModelInfo> {
         let Some(policy) = self.config.pool.untagged.as_ref().filter(|p| p.executing()) else {
+            if self
+                .config
+                .model_mapping
+                .iter()
+                .any(|r| r.enabled && r.kind == "direct")
+            {
+                models.retain(|model| {
+                    first_routing_mapping(
+                        &model.model_id,
+                        self.config,
+                        self.context(),
+                        false,
+                        false,
+                    )
+                    .map(|i| &self.config.model_mapping[i])
+                    .is_none_or(|r| r.kind != "direct" || self.direct_visible(r))
+                });
+            }
             return models;
         };
         if self.accounts.is_empty() {
@@ -558,6 +819,8 @@ impl Scope<'_> {
                         .key
                         .is_none_or(|key| key.allowed_providers.contains(&other.id))
             });
+        let in_scope = self.capacity_in_scope();
+        let can_transfer = can_transfer && in_scope;
         let mut seen: HashSet<String> = models.iter().map(|m| m.model_id.clone()).collect();
         let original_count = models.len();
         let rules = &self.config.model_mapping;
@@ -578,9 +841,15 @@ impl Scope<'_> {
             if !self.allowed(source) {
                 continue;
             }
-            let winner = first_mapping(source, rules, self.context(), true).map(|i| &rules[i]);
+            let winner =
+                first_routing_mapping(source, self.config, self.context(), true, can_transfer)
+                    .map(|i| &rules[i]);
+            if winner.is_some_and(|r| r.kind == "direct" && !self.direct_visible(r)) {
+                continue;
+            }
             if let Some(rule) = winner.filter(|r| r.target_account_group.is_some()) {
                 let mut route = self.base_request(source);
+                route.capacity_routing = can_transfer;
                 route.group = rule.target_account_group;
                 route.mapping = Some(rule.name.clone());
                 if self
@@ -592,11 +861,18 @@ impl Scope<'_> {
                 {
                     continue;
                 }
+            } else if let Some(map) = winner
+                .filter(|r| can_transfer && crosslane_translate::model::maps_claude(r, source))
+            {
+                if !self.mapped_visible(source, map).await {
+                    continue;
+                }
             } else if index >= original_count {
                 // Another higher-priority mapping intercepted a synthetic alias.
                 continue;
-            } else if let Some((rule, canonical)) =
-                self.failover_source(source).filter(|_| winner.is_none())
+            } else if let Some((rule, canonical)) = self
+                .failover_source(source)
+                .filter(|_| in_scope && winner.is_none())
             {
                 // A static fallback catalog cannot establish either current
                 // source access or an approved transfer destination.
@@ -635,17 +911,35 @@ impl Scope<'_> {
             {
                 continue;
             }
-            for source in &rule.source_models {
+            let discovered = if rule.claude_wildcard() {
+                self.state.pool().claude_source_ids(self.accounts)
+            } else {
+                Vec::new()
+            };
+            let allowed = self
+                .key
+                .map_or(&[][..], |key| key.allowed_models.as_slice());
+            let sources = crosslane_kiro::catalog::failover_candidates(rule, allowed);
+            for source in sources.chain(discovered.iter().map(String::as_str)) {
                 if seen.contains(source)
-                    || source.contains('*')
                     || !self.allowed(source)
-                    || first_mapping(source, rules, self.context(), true).is_some()
+                    || self
+                        .failover_source(source)
+                        .is_none_or(|(r, _)| r.name != rule.name)
                 {
                     continue;
                 }
-                if self.conditional_visible(rule, source, true).await && seen.insert(source.clone())
+                let available = if let Some(index) =
+                    first_routing_mapping(source, self.config, self.context(), true, true)
                 {
-                    visible.push(super::configured_model_info(source.clone()));
+                    let map = &rules[index];
+                    crosslane_translate::model::maps_claude(map, source)
+                        && self.mapped_visible(source, map).await
+                } else {
+                    self.conditional_visible(rule, source, true).await
+                };
+                if available && seen.insert(source.to_owned()) {
+                    visible.push(super::configured_model_info(source.to_owned()));
                 }
             }
         }
@@ -662,13 +956,6 @@ fn unavailable(format: ErrorFormat) -> ApiError {
 
 fn local_model(model: &str) -> &str {
     model.strip_prefix("kiro/").unwrap_or(model)
-}
-
-fn unprefixed(model: &str) -> &str {
-    model
-        .get(..10)
-        .filter(|p| p.eq_ignore_ascii_case("anthropic."))
-        .map_or(model, |_| &model[10..])
 }
 
 /// The approved ratio is the service contract. A newer, more expensive
@@ -697,6 +984,7 @@ impl AppState {
         input: &str,
         inspect_target: Option<&str>,
         simulate: bool,
+        explain: bool,
     ) -> Result<(ModelRoute, RouteRequest), &'static str> {
         let key = key.map(|key| AuthenticatedApiKey {
             id: key.id.clone().unwrap_or_default(),
@@ -713,6 +1001,13 @@ impl AppState {
             format: ErrorFormat::Claude,
         };
         let source = local_model(input);
+        let acl_source = strip_discovery_prefix(source);
+        if config.is_model_disabled(source) || config.is_model_disabled(acl_source) {
+            return Err("model_disabled");
+        }
+        if !scope.allowed(acl_source) {
+            return Err("model_unauthorized");
+        }
         let active = config
             .pool
             .untagged
@@ -721,19 +1016,55 @@ impl AppState {
         let can_transfer = active
             && (input.starts_with("kiro/")
                 || config.allowed_providers_for_service(service) == ["kiro"]);
-        let mut request = scope.base_request(source);
-        request.class = "messages:short".into();
-        request.streaming = true;
-        request.prefer_long_shift = true;
-        let plan = scope
-            .resolve(source, request, active, can_transfer, inspect_target, false)
-            .await
-            .map_err(|error| match error.status {
-                axum::http::StatusCode::FORBIDDEN => "model_unauthorized",
-                _ if error.error_code == "model_not_available" => "model_unavailable",
-                _ if error.error_code == "model_disabled" => "model_disabled",
-                _ => "no_group_target",
-            })?;
+        let resolve = |target| {
+            let mut request = scope.base_request(source);
+            request.class = "messages:short".into();
+            request.streaming = true;
+            request.prefer_long_shift = true;
+            scope.resolve(source, request, active, can_transfer, target, false)
+        };
+        let mut result = resolve(inspect_target).await;
+        if explain
+            && inspect_target.is_none()
+            && key.is_some()
+            && !service.id.is_empty()
+            && !result.as_ref().is_ok_and(|p| {
+                scope.allowed(&p.mapping.mapped)
+                    && config.unqualified_model(&p.mapping.mapped) == p.mapping.mapped
+            })
+        {
+            // The serving draw may have no ready members or select a denied
+            // branch. Keep the winning rule for a detailed explanation by
+            // pinning one permitted local branch. Each branch will still
+            // receive its own pool preview and ordinary permission checks.
+            let candidate = first_routing_mapping(
+                source,
+                config,
+                scope.context(),
+                active,
+                can_transfer && scope.capacity_in_scope(),
+            )
+            .map(|i| &config.model_mapping[i])
+            .filter(|m| m.kind == "loadbalance" && m.target_models.len() > 1)
+            .and_then(|m| {
+                m.target_models.iter().enumerate().find_map(|(i, t)| {
+                    let target = local_model(t);
+                    (m.weights.as_ref().and_then(|w| w.get(i)) != Some(&0)
+                        && config.unqualified_model(target) == target
+                        && scope.allowed(target))
+                    .then_some(target)
+                })
+            });
+            if let Some(target) = candidate {
+                result = resolve(Some(target)).await;
+            }
+        }
+        let plan = result.map_err(|error| match error.status {
+            axum::http::StatusCode::FORBIDDEN => "model_unauthorized",
+            _ if error.error_code == "model_not_available" => "model_unavailable",
+            _ if error.error_code == "model_disabled" => "model_disabled",
+            _ => "no_group_target",
+        })?;
         if config.is_model_disabled(source) || config.is_model_disabled(&plan.mapping.mapped) {
             return Err("model_disabled");
         }
@@ -757,7 +1088,7 @@ impl AppState {
             return false;
         }
         let route = lease.route();
-        let config = self.config.current();
+        let config = self.config.routing();
         let Some(policy) = config.pool.untagged.as_ref().filter(|cfg| cfg.executing()) else {
             return false;
         };
@@ -769,7 +1100,10 @@ impl AppState {
         else {
             return false;
         };
-        let Some(source) = resolve_model_alias(&route.source, &rule.source_models) else {
+        let Some(source) = crosslane_kiro::catalog::failover_source(
+            rule,
+            route.mapped_primary.as_deref().unwrap_or(&route.source),
+        ) else {
             return false;
         };
         rule.approved_quality().is_some_and(|quality| {
@@ -790,7 +1124,7 @@ fn original_unavailable(format: ErrorFormat) -> ApiError {
     )
 }
 
-fn same_model(config: &Config, source: &str, target: &str) -> bool {
+pub(super) fn same_model(config: &Config, source: &str, target: &str) -> bool {
     use crosslane_core::model_policy::model_key;
     model_key(config.unqualified_model(source)) == model_key(config.unqualified_model(target))
 }
@@ -992,7 +1326,11 @@ pub(super) fn reservation_error(
     if premium
         && error.status == axum::http::StatusCode::TOO_MANY_REQUESTS
         && lease.is_some_and(|lease| {
-            lease.transferred() && lease.transfer_reason() != Some("claude_group_empty")
+            lease.transferred()
+                && !matches!(
+                    lease.transfer_reason(),
+                    Some("claude_group_empty" | "model_absent")
+                )
         })
     {
         before_send(error, policy, mapping, accounts)

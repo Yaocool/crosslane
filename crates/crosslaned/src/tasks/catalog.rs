@@ -359,7 +359,7 @@ impl RefreshSchedule {
     }
 
     async fn tick(&mut self, state: &Arc<AppState>) {
-        let config = state.config.current();
+        let config = state.config.routing();
         let Some(timing) = cadence(&config) else {
             self.next_regular_ms = 0;
             self.next_full_ms = 0;

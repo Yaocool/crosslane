@@ -1655,6 +1655,7 @@ async fn finish_accounting(
             "client stream response completed"
         );
     }
+    context.diagnostics.routing = context.lease.route().root.routing();
     context.state.stats.record(RequestLog {
         timestamp: now_secs(),
         trace_id: context.trace_id,

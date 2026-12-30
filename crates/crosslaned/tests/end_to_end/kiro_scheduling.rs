@@ -7,7 +7,12 @@ use crosslane_core::config::{
 use serde_json::{json, Value};
 
 const SOURCE: &str = "claude-opus-5";
+// Deliberately absent from the static Kiro catalog.
+const FUTURE: &str = "claude-opus-9.2";
+const SONNET: &str = "claude-sonnet-5";
+const WITHOUT_SONNET: usize = usize::MAX;
 const TARGET: &str = "gpt-5.6-sol";
+const TERRA: &str = "gpt-5.6-terra";
 
 // Keep the historical strict policy independent of the current defaults.
 const LEGACY_ROTATION: &str = r#"
@@ -217,10 +222,19 @@ async fn timed_fixture(
         .and(path("/ListAvailableModels"))
         .respond_with(move |request: &wiremock::Request| {
             starts.lock().unwrap().push(Instant::now());
-            let ids = if account_index(request) < count.load(Ordering::SeqCst) {
-                vec![SOURCE, "claude-sonnet-5", "auto", TARGET]
+            let inventory = count.load(Ordering::SeqCst);
+            let ids = if inventory == WITHOUT_SONNET && account_index(request) == 0 {
+                vec![SOURCE, FUTURE, "auto", TARGET, TERRA]
+            } else if account_index(request)
+                < if inventory == WITHOUT_SONNET {
+                    1
+                } else {
+                    inventory
+                }
+            {
+                vec![SOURCE, FUTURE, "claude-sonnet-5", "auto", TARGET, TERRA]
             } else {
-                vec![TARGET]
+                vec![TARGET, TERRA]
             };
             let models = ids
                 .into_iter()
@@ -261,6 +275,311 @@ async fn timed_fixture(
             .await,
     );
     (upstream, daemon, port)
+}
+
+async fn posted_models(upstream: &MockServer) -> Vec<(usize, String)> {
+    upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|req| req.url.path() == "/generateAssistantResponse")
+        .map(|req| {
+            let data: Value = req.body_json().unwrap();
+            let model = &data["conversationState"]["currentMessage"]["userInputMessage"]["modelId"];
+            (account_index(&req), model.as_str().unwrap().to_owned())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn default_capacity_routing_preserves_the_old_map_across_loss_recovery_and_disable() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let claude = Arc::new(AtomicUsize::new(1));
+    let (upstream, daemon, port) = fixture(2, Arc::clone(&claude), Duration::ZERO).await;
+    let mut cfg = read_config(&daemon).await;
+    cfg.model_mapping
+        .push(crosslane_core::config::ModelMappingRule {
+            name: "old".into(),
+            source_models: vec!["claude*".into()],
+            target_models: vec![TERRA.into()],
+            ..Default::default()
+        });
+    // Accelerate the normal catalog clock only. No operator-triggered
+    // refresh is needed to discover loss, prove absence, or switch back.
+    cfg.pool
+        .untagged
+        .get_or_insert_default()
+        .catalog
+        .refresh_seconds = 3;
+    publish(&daemon, &cfg).await;
+    until(&daemon, |s| {
+        s["claude_accounts"] == 1 && s["non_claude_accounts"] == 1
+    })
+    .await;
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Enforce;
+    publish(&daemon, &cfg).await;
+    until(&daemon, |s| {
+        s["on_duty"] == 1 && s["capacity_fallback_model"] == TERRA
+    })
+    .await;
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    assert_eq!(generate(&daemon, port, FUTURE, false).await, 200);
+    claude.store(0, Ordering::SeqCst);
+    until(&daemon, |s| {
+        s["failover"]["scopes"].as_array().is_some_and(|scopes| {
+            scopes.iter().any(|row| {
+                row["model"] == SOURCE && row["approved"] == true && row["proof_status"] == "absent"
+            })
+        })
+    })
+    .await;
+    assert_ne!(generate(&daemon, port, SOURCE, true).await, 200);
+    let models: Value = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/v1/models"))
+        .bearer_auth(daemon.api_key.as_ref().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect::<Vec<_>>();
+    assert!(ids.contains(&FUTURE), "{ids:?}");
+    assert!(ids.iter().all(|id| !id.contains('*')));
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    assert_eq!(generate(&daemon, port, FUTURE, false).await, 200);
+    claude.store(1, Ordering::SeqCst);
+    until(&daemon, |s| s["ordinary_slots"].as_u64().unwrap_or(0) > 0).await;
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    assert_eq!(generate(&daemon, port, FUTURE, false).await, 200);
+    cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Observe;
+    publish(&daemon, &cfg).await;
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    let calls = posted_models(&upstream).await;
+    assert_eq!(
+        calls.iter().map(|(_, m)| m.as_str()).collect::<Vec<_>>(),
+        [TERRA, SOURCE, FUTURE, TERRA, TERRA, SOURCE, FUTURE, TERRA]
+    );
+    assert_eq!((calls[3].0, calls[4].0), (1, 1));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn default_capacity_skips_the_old_blanket_map_before_resolving_explicit_overrides() {
+    use crosslane_core::config::ModelMappingRule;
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let (upstream, daemon, port) = fixture(2, Arc::new(AtomicUsize::new(1)), Duration::ZERO).await;
+    let mut cfg = read_config(&daemon).await;
+    cfg.model_mapping = vec![
+        ModelMappingRule {
+            name: "old".into(),
+            source_models: vec!["claude*".into()],
+            target_models: vec![TERRA.into()],
+            ..Default::default()
+        },
+        ModelMappingRule {
+            name: "specific".into(),
+            source_models: vec![FUTURE.into()],
+            target_models: vec![TARGET.into()],
+            priority: 10,
+            ..Default::default()
+        },
+    ];
+    cfg.pool.untagged = Some(Default::default());
+    publish(&daemon, &cfg).await;
+    refresh(&daemon).await;
+    until(&daemon, |s| {
+        s["claude_accounts"] == 1 && s["non_claude_accounts"] == 1
+    })
+    .await;
+    cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Enforce;
+    publish(&daemon, &cfg).await;
+    let preview =
+        || {
+            daemon.call("pool", json!({
+        "model":FUTURE, "service_id":cfg.proxy_service[0].id, "api_key_id":cfg.api_key[0].id
+    }))
+        };
+    let view = expect_ok(preview().await);
+    assert_eq!(view["mapping_rule"], "specific");
+    assert_eq!(view["mapped_model"], TARGET);
+    assert_eq!(generate(&daemon, port, FUTURE, false).await, 200);
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Observe;
+    publish(&daemon, &cfg).await;
+    assert_eq!(expect_ok(preview().await)["mapping_rule"], "old");
+    assert_eq!(generate(&daemon, port, FUTURE, false).await, 200);
+    assert_eq!(
+        posted_models(&upstream)
+            .await
+            .iter()
+            .map(|(_, m)| m.as_str())
+            .collect::<Vec<_>>(),
+        [TARGET, SOURCE, TERRA]
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn default_capacity_tracks_service_membership_without_overriding_unmanaged_maps() {
+    use crosslane_core::config::{SchedulingScope, ServiceAccountTags};
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let (upstream, daemon, port) = fixture(3, Arc::new(AtomicUsize::new(3)), Duration::ZERO).await;
+    let mut cfg = read_config(&daemon).await;
+    cfg.proxy_service[0].account_tag = Some(ServiceAccountTags::One("team".into()));
+    cfg.model_mapping
+        .push(crosslane_core::config::ModelMappingRule {
+            name: "old".into(),
+            source_models: vec!["claude*".into()],
+            target_models: vec![TERRA.into()],
+            ..Default::default()
+        });
+    let policy = cfg.pool.untagged.get_or_insert_default();
+    policy.scope = SchedulingScope::Selected;
+    policy.tags = vec!["prod".into()];
+    expect_ok(
+        daemon
+            .call(
+                "account.tag",
+                json!({"ids":["acc_00000001"],"add":["prod"]}),
+            )
+            .await,
+    );
+    expect_ok(
+        daemon
+            .call(
+                "account.tag",
+                json!({"ids":["acc_00000002"],"add":["team"]}),
+            )
+            .await,
+    );
+    publish(&daemon, &cfg).await;
+    refresh(&daemon).await;
+    until(&daemon, |s| s["claude_accounts"] == 1).await;
+    cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Enforce;
+    publish(&daemon, &cfg).await;
+    let scope = || daemon.call("config.show", json!({"include_capacity_scope":true}));
+    assert_eq!(expect_ok(scope().await)["capacity_service_ids"], json!([]));
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    assert_eq!(posted_models(&upstream).await, [(1, TERRA.into())]);
+    let stats = expect_ok(
+        daemon
+            .call("stats", json!({"detail":true,"recent":5}))
+            .await,
+    );
+    let route = &stats["stats"]["recent_requests"][0]["diagnostics"]["routing"];
+    assert_eq!(route["sent_model"], TERRA, "{route}");
+    assert_eq!(route["mapping_rule"], "old");
+    assert_ne!(route["decision"], "unsent");
+    expect_ok(
+        daemon
+            .call(
+                "account.tag",
+                json!({"ids":["acc_00000002"],"add":["prod"]}),
+            )
+            .await,
+    );
+    refresh(&daemon).await;
+    until(&daemon, |s| s["claude_accounts"] == 2).await;
+    assert_eq!(
+        expect_ok(scope().await)["capacity_service_ids"],
+        json!([cfg.proxy_service[0].id])
+    );
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    assert_eq!(
+        posted_models(&upstream).await,
+        [(1, TERRA.into()), (1, SOURCE.into())]
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn default_capacity_can_start_on_verified_terra_only_and_respects_key_permissions() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let (upstream, daemon, port) = fixture(1, Arc::new(AtomicUsize::new(0)), Duration::ZERO).await;
+    let mut cfg = read_config(&daemon).await;
+    cfg.pool
+        .untagged
+        .get_or_insert_default()
+        .catalog
+        .refresh_seconds = 3;
+    publish(&daemon, &cfg).await;
+    let readiness = || daemon.call("pool", json!({"check_activation":true}));
+    let pending = expect_ok(readiness().await);
+    assert_eq!(pending["observing"], true);
+    assert_eq!(pending["activation_ready"], false);
+    // Match the CLI: wait for two complete independent catalog sweeps. A
+    // single refresh RPC returning successfully cannot prove group loss.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while expect_ok(readiness().await)["activation_ready"] != true {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("verified GPT-only activation");
+    cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Enforce;
+    publish(&daemon, &cfg).await;
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    let recovery = explain(&daemon, &cfg, SOURCE, "recovered").await;
+    assert_eq!(recovery["scenario_applied"], true, "{recovery}");
+    assert_eq!(recovery["predicted_model"], SOURCE);
+    assert_eq!(
+        explain(&daemon, &cfg, SOURCE, "current").await["predicted_model"],
+        TERRA
+    );
+    cfg.api_key[0].allowed_models = vec![SOURCE.into()];
+    publish(&daemon, &cfg).await;
+    assert_ne!(generate(&daemon, port, SOURCE, false).await, 200);
+    assert_eq!(posted_models(&upstream).await, [(0, TERRA.into())]);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn default_capacity_only_spills_excess_and_returns_to_free_claude_slots() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let (upstream, daemon, port) =
+        fixture(2, Arc::new(AtomicUsize::new(1)), Duration::from_millis(650)).await;
+    let mut cfg = read_config(&daemon).await;
+    cfg.pool.untagged = Some(Default::default());
+    cfg.pool.max_concurrent_per_account = 2;
+    publish(&daemon, &cfg).await;
+    refresh(&daemon).await;
+    until(&daemon, |s| {
+        s["claude_accounts"] == 1 && s["non_claude_accounts"] == 1
+    })
+    .await;
+    cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Enforce;
+    publish(&daemon, &cfg).await;
+    until(&daemon, |s| s["ordinary_slots"] == 2).await;
+    let (first, second, excess) = tokio::join!(
+        generate(&daemon, port, FUTURE, false),
+        generate(&daemon, port, FUTURE, false),
+        async {
+            until(&daemon, |s| s["managed_inflight"]["claude"] == 2).await;
+            generate(&daemon, port, FUTURE, false).await
+        }
+    );
+    assert_eq!((first, second, excess), (200, 200, 200));
+    assert_eq!(generate(&daemon, port, FUTURE, false).await, 200);
+    assert_eq!(
+        posted_models(&upstream).await,
+        [
+            (0, FUTURE.into()),
+            (0, FUTURE.into()),
+            (1, TERRA.into()),
+            (0, FUTURE.into())
+        ]
+    );
+    daemon.stop().await;
 }
 
 #[tokio::test]
@@ -612,8 +931,9 @@ async fn automatic_claude_loss_reaches_gpt_within_a_minute_without_manual_refres
             .iter()
             .filter(|r| r.url.path() == "/generateAssistantResponse")
             .collect::<Vec<_>>();
-        assert_eq!(calls.len(), 3);
-        for (call, expected) in calls.iter().zip([SOURCE, "auto", TARGET]) {
+        let expected_models = [SOURCE, "auto", TARGET];
+        assert_eq!(calls.len(), expected_models.len());
+        for (call, expected) in calls.iter().zip(expected_models) {
             let body: Value = call.body_json().unwrap();
             assert_eq!(
                 body["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
@@ -852,4 +1172,352 @@ async fn manual_probe_needs_a_successful_terminal_response_even_in_legacy_mode()
         assert_eq!(result["ok"], good);
     }
     daemon.stop().await;
+}
+
+fn routing_map(
+    name: &str,
+    kind: &str,
+    source: &str,
+    target: &str,
+) -> crosslane_core::config::ModelMappingRule {
+    crosslane_core::config::ModelMappingRule {
+        name: name.into(),
+        kind: kind.into(),
+        source_models: vec![source.into()],
+        target_models: vec![target.into()],
+        ..Default::default()
+    }
+}
+
+async fn explain(daemon: &Daemon, cfg: &Config, model: &str, scenario: &str) -> Value {
+    let output = expect_ok(
+        daemon
+            .call(
+                "pool",
+                json!({"model":model,"service_id":cfg.proxy_service[0].id,
+        "api_key_id":cfg.api_key[0].id,"explain":true,"scenario":scenario}),
+            )
+            .await,
+    );
+    output["diagnostics"]["routing"].clone()
+}
+
+#[tokio::test]
+async fn mapped_scheduling_shares_sonnet_and_previews_without_consuming_budget() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let (upstream, daemon, port) =
+        fixture(2, Arc::new(AtomicUsize::new(1)), Duration::from_millis(750)).await;
+    let mut cfg = read_config(&daemon).await;
+    cfg.pool.untagged = Some(Default::default());
+    cfg.pool.max_concurrent_per_account = 2;
+    cfg.model_mapping = vec![
+        routing_map("old", "replace", "claude*", TERRA),
+        routing_map("opus-to-sonnet", "replace", "claude-opus*", SONNET),
+    ];
+    publish(&daemon, &cfg).await;
+    refresh(&daemon).await;
+    until(&daemon, |s| {
+        s["claude_accounts"] == 1 && s["non_claude_accounts"] == 1
+    })
+    .await;
+    cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Enforce;
+    publish(&daemon, &cfg).await;
+    until(&daemon, |s| s["ordinary_slots"] == 2).await;
+    let current = explain(&daemon, &cfg, FUTURE, "current").await;
+    assert_eq!(current["predicted_model"], SONNET, "{current}");
+    assert_eq!(current["candidates"][0]["reason"], "capacity_override");
+    for scenario in [
+        "shortage",
+        "model_absent",
+        "group_absent",
+        "shortage",
+        "recovered",
+    ] {
+        let v = explain(&daemon, &cfg, FUTURE, scenario).await;
+        assert_eq!(v["scheduled_model"], SONNET, "{v}");
+        assert_eq!(
+            v["predicted_model"],
+            if scenario == "recovered" {
+                SONNET
+            } else {
+                TERRA
+            },
+            "{v}"
+        );
+        assert!(v["sent_model"].is_null());
+        assert_eq!(v["history"], current["history"]);
+    }
+    assert!(posted_models(&upstream).await.is_empty());
+    assert_ne!(generate(&daemon, port, FUTURE, true).await, 200);
+    let (a, b, c) = tokio::join!(
+        generate(&daemon, port, SONNET, false),
+        generate(&daemon, port, SOURCE, false),
+        async {
+            until(&daemon, |s| s["managed_inflight"]["claude"] == 2).await;
+            generate(&daemon, port, FUTURE, false).await
+        }
+    );
+    assert_eq!((a, b, c), (200, 200, 200));
+    assert_eq!(generate(&daemon, port, FUTURE, false).await, 200);
+    assert_eq!(
+        posted_models(&upstream).await,
+        [
+            (0, SONNET.into()),
+            (0, SONNET.into()),
+            (1, TERRA.into()),
+            (0, SONNET.into())
+        ]
+    );
+    let logs = expect_ok(
+        daemon
+            .call("stats", json!({"detail":true,"recent":10}))
+            .await,
+    );
+    let rows = logs["stats"]["recent_requests"].as_array().unwrap();
+    let row = rows
+        .iter()
+        .find(|v| v["diagnostics"]["routing"]["sent_model"] == TERRA)
+        .unwrap_or_else(|| panic!("{rows:?}"));
+    let routing = &row["diagnostics"]["routing"];
+    assert_eq!(routing["mapping_rule"], "opus-to-sonnet");
+    assert_eq!(routing["trigger"], "capacity_shortage");
+    assert_eq!(routing["scheduled_model"], SONNET);
+    assert_eq!(routing["decision"], "transfer");
+    assert_eq!(routing["sends"][0]["model"], TERRA);
+    let trace = expect_ok(
+        daemon
+            .call("logs.trace", json!({"trace_id":row["trace_id"]}))
+            .await,
+    );
+    assert_eq!(trace["diagnostics"]["routing"]["sent_model"], TERRA);
+    assert_eq!(
+        trace["diagnostics"]["routing"]["trigger"],
+        "capacity_shortage"
+    );
+    assert_eq!(logs["routing_recent"]["transfer"], 1);
+    assert_eq!(logs["routing_recent"]["primary"], 3);
+    assert_eq!(logs["routing_recent"]["attempts"], 4);
+    assert_eq!(routing["attempts"], 1);
+    assert_eq!(row["model_path"], json!([FUTURE, SONNET, TERRA]));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn mapped_scheduling_single_model_outage_custom_target_acl_and_recovery() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let count = Arc::new(AtomicUsize::new(1));
+    let (upstream, daemon, port) = fixture(2, Arc::clone(&count), Duration::ZERO).await;
+    let mut cfg = read_config(&daemon).await;
+    cfg.pool
+        .untagged
+        .get_or_insert_default()
+        .catalog
+        .refresh_seconds = 3;
+    cfg.model_mapping = vec![
+        routing_map("old", "replace", "claude*", TERRA),
+        routing_map("specific", "replace", "claude-opus*", SONNET),
+        routing_map("sonnet-sol", "fallback", "claude-sonnet*", TARGET),
+        routing_map("sibling", "direct", "claude-haiku*", TERRA),
+    ];
+    publish(&daemon, &cfg).await;
+    until(&daemon, |s| {
+        s["claude_accounts"] == 1 && s["non_claude_accounts"] == 1
+    })
+    .await;
+    cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Enforce;
+    publish(&daemon, &cfg).await;
+    until(&daemon, |s| s["on_duty"] == 1).await;
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    count.store(WITHOUT_SONNET, Ordering::SeqCst);
+    until(&daemon, |s| {
+        s["failover"]["scopes"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|r| r["model"] == SONNET && r["proof_status"] == "absent")
+        })
+    })
+    .await;
+    let v = explain(&daemon, &cfg, SOURCE, "current").await;
+    assert_eq!(v["trigger"], "model_absent", "{v}");
+    assert_eq!(v["evidence"]["group_status"], "present");
+    assert_eq!(v["predicted_model"], TARGET, "{v}");
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    let bad = explain(&daemon, &cfg, "claude-typo-9", "current").await;
+    assert!(bad["predicted_model"].is_null(), "{bad}");
+    cfg.api_key[0].allowed_models = vec!["claude*".into(), TERRA.into()];
+    publish(&daemon, &cfg).await;
+    let blocked = explain(&daemon, &cfg, SOURCE, "current").await;
+    assert_eq!(blocked["fallback_rule"], "sonnet-sol", "{blocked}");
+    assert_eq!(blocked["trigger"], "model_absent", "{blocked}");
+    assert_eq!(blocked["blocked_by"], "target_unauthorized", "{blocked}");
+    assert!(blocked["fallback_model"].is_null());
+    assert!(blocked["predicted_model"].is_null(), "{blocked}");
+    assert_ne!(generate(&daemon, port, SOURCE, false).await, 200);
+    count.store(1, Ordering::SeqCst);
+    refresh(&daemon).await;
+    let start = Instant::now();
+    loop {
+        if explain(&daemon, &cfg, FUTURE, "current").await["predicted_model"] == SONNET {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    assert_eq!(
+        posted_models(&upstream).await,
+        [(0, SONNET.into()), (1, TARGET.into()), (0, SONNET.into())]
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn mapped_scheduling_direct_weighted_and_dormant_fallback() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let (upstream, daemon, port) = fixture(2, Arc::new(AtomicUsize::new(1)), Duration::ZERO).await;
+    let mut cfg = read_config(&daemon).await;
+    cfg.pool.untagged = Some(Default::default());
+    let mut weighted = routing_map("weighted", "loadbalance", "claude-opus*", SONNET);
+    weighted
+        .target_models
+        .extend([SOURCE.to_owned(), "claude-haiku-5".to_owned()]);
+    weighted.weights = Some(vec![3, 1, 0]);
+    cfg.model_mapping = vec![
+        routing_map("custom", "fallback", "claude-sonnet*", TARGET),
+        routing_map("direct", "direct", FUTURE, TERRA),
+        weighted,
+    ];
+    publish(&daemon, &cfg).await;
+    refresh(&daemon).await;
+    until(&daemon, |s| {
+        s["claude_accounts"] == 1 && s["non_claude_accounts"] == 1
+    })
+    .await;
+    let observed = explain(&daemon, &cfg, SOURCE, "shortage").await;
+    assert_eq!(observed["decision"], "weighted", "{observed}");
+    assert_eq!(observed["paths"].as_array().unwrap().len(), 2);
+    for (path, expected) in observed["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([SONNET, SOURCE])
+    {
+        assert_eq!(path["routing"]["decision"], "static", "{path}");
+        assert_eq!(path["routing"]["predicted_model"], expected);
+        assert!(path["routing"]["fallback_rule"].is_null());
+    }
+    assert_eq!(generate(&daemon, port, SONNET, false).await, 200);
+    cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Enforce;
+    publish(&daemon, &cfg).await;
+    until(&daemon, |s| s["on_duty"] == 1).await;
+    let v = explain(&daemon, &cfg, SOURCE, "shortage").await;
+    assert_eq!(v["decision"], "weighted", "{v}");
+    assert!(v["predicted_model"].is_null());
+    assert_eq!(v["paths"].as_array().unwrap().len(), 2);
+    assert_eq!(v["paths"][0]["weight"], 3);
+    assert_eq!(v["paths"][0]["routing"]["predicted_model"], TARGET, "{v}");
+    assert_eq!(v["paths"][1]["routing"]["predicted_model"], TERRA, "{v}");
+    let direct = explain(&daemon, &cfg, FUTURE, "group_absent").await;
+    assert_eq!(direct["decision"], "direct", "{direct}");
+    assert!(direct["fallback_rule"].is_null());
+    assert_eq!(generate(&daemon, port, FUTURE, false).await, 200);
+    assert_ne!(generate(&daemon, port, FUTURE, true).await, 200);
+    cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Hold;
+    publish(&daemon, &cfg).await;
+    assert_eq!(generate(&daemon, port, SONNET, false).await, 200);
+    assert_eq!(
+        posted_models(&upstream)
+            .await
+            .iter()
+            .map(|(_, id)| id.as_str())
+            .collect::<Vec<_>>(),
+        [SONNET, TERRA, SONNET]
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn direct_keeps_authorization_and_strict_constraints_when_scheduling_is_off() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let (upstream, daemon, port) = fixture(2, Arc::new(AtomicUsize::new(1)), Duration::ZERO).await;
+    let mut cfg = read_config(&daemon).await;
+    cfg.model_mapping = vec![routing_map("direct", "direct", SOURCE, TERRA)];
+    cfg.pool.untagged = None;
+    publish(&daemon, &cfg).await;
+    refresh(&daemon).await;
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    let stats = expect_ok(
+        daemon
+            .call("stats", json!({"detail":true,"recent":5}))
+            .await,
+    );
+    let route = stats["stats"]["recent_requests"][0]["diagnostics"]["routing"].clone();
+    let strict = generate(&daemon, port, SOURCE, true).await;
+    cfg.api_key[0].allowed_models = vec![TERRA.into()];
+    publish(&daemon, &cfg).await;
+    let forbidden = generate(&daemon, port, SOURCE, false).await;
+    assert!(
+        strict != 200 && forbidden == 403,
+        "strict={strict} forbidden={forbidden}"
+    );
+    assert_eq!(posted_models(&upstream).await.len(), 1);
+    assert_eq!(route["sent_model"], TERRA, "{route}");
+    assert_eq!(route["decision"], "direct");
+    assert_eq!(route["sends"].as_array().unwrap().len(), 1);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn explicit_future_backup_is_available_for_gpt_only_activation_and_discovery() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    for (input, selector) in [(FUTURE, FUTURE), (SONNET, "claude-opus-9*")] {
+        let (upstream, daemon, port) =
+            fixture(1, Arc::new(AtomicUsize::new(0)), Duration::ZERO).await;
+        let mut cfg = read_config(&daemon).await;
+        cfg.pool
+            .untagged
+            .get_or_insert_default()
+            .catalog
+            .refresh_seconds = 3;
+        cfg.api_key[0].allowed_models = vec!["claude*".into(), TARGET.into()];
+        cfg.model_mapping = vec![routing_map("custom", "fallback", selector, TARGET)];
+        if input != FUTURE {
+            cfg.model_mapping
+                .push(routing_map("forward", "replace", input, FUTURE));
+        }
+        publish(&daemon, &cfg).await;
+        tokio::time::timeout(Duration::from_secs(18), async {
+            while expect_ok(daemon.call("pool", json!({"check_activation":true})).await)
+                ["activation_ready"]
+                != true
+            {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .expect("explicit future source has a verified authorized GPT target");
+        cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Enforce;
+        publish(&daemon, &cfg).await;
+        let models: Value = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/v1/models"))
+            .bearer_auth(daemon.api_key.as_ref().unwrap())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            models["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == input),
+            "{models}"
+        );
+        assert_eq!(generate(&daemon, port, input, false).await, 200);
+        assert_eq!(posted_models(&upstream).await, [(0, TARGET.into())]);
+        daemon.stop().await;
+    }
 }

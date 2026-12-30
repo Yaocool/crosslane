@@ -136,7 +136,9 @@ pub async fn dispatch(state: &Arc<AppState>, request: Request) -> Response {
         method::V2_ACCOUNT_EXPORT => providers::handle_account_export(state, request.params).await,
         method::V2_MODELS => providers::handle_models(state, request.params).await,
         method::STATUS => handle_status(state, request.params).await,
-        method::CONFIG_SHOW => handle_config_show(state).await,
+        method::CONFIG_SHOW => {
+            handle_config_show(state, request.params["include_capacity_scope"] == true).await
+        }
         method::CONFIG_PATH => to_value(handle_config_path(state)),
         method::CONFIG_RELOAD => handle_config_reload(state, request.params).await,
         method::CONFIG_MIGRATE => migration::handle(state, request.params).await,
@@ -351,13 +353,33 @@ async fn handle_log_trace(state: &Arc<AppState>, params: serde_json::Value) -> H
     let base_path = resolved_log_base_path(state, &config.log);
     let trace_id = params.trace_id.clone();
     let scan_trace_id = trace_id.clone();
+    let include_recent = level.is_none();
     let scan = tokio::task::spawn_blocking(move || {
         crate::logging::scan_trace_logs(&base_path, &scan_trace_id, level.as_deref(), params.tail)
     })
     .await
     .map_err(|error| RpcError::internal(format!("trace log scan failed: {error}")))?
     .map_err(|error| RpcError::internal(format!("trace log scan failed: {error}")))?;
+    let routing = scan
+        .entries
+        .iter()
+        .rev()
+        .find_map(|entry| {
+            let fields = &entry.record["fields"];
+            if fields["event"] != "upstream.route.terminal" {
+                return None;
+            }
+            serde_json::from_str::<serde_json::Value>(fields["routing"].as_str()?)
+                .ok()
+                .filter(|r| r["kind"] == "request")
+        })
+        .or_else(|| {
+            include_recent
+                .then(|| state.stats.trace_routing(&trace_id))
+                .flatten()
+        });
     to_value(LogTraceResult {
+        diagnostics: routing.map(|r| serde_json::json!({"routing":r})),
         trace_id,
         entries: scan
             .entries
@@ -943,16 +965,28 @@ async fn handle_status(state: &Arc<AppState>, params: serde_json::Value) -> Hand
     })
 }
 
-async fn handle_config_show(state: &Arc<AppState>) -> Handled {
+async fn handle_config_show(state: &Arc<AppState>, include_capacity_scope: bool) -> Handled {
     let raw = tokio::fs::read_to_string(&state.paths.config_file)
         .await
         .unwrap_or_default();
-    let effective_json = serde_json::to_value(state.config.current().as_ref())
+    let config = state.config.current();
+    let effective_json = serde_json::to_value(config.as_ref())
         .map_err(|error| RpcError::internal(error.to_string()))?;
+    let capacity_service_ids =
+        (include_capacity_scope && config.uses_capacity_defaults()).then(|| {
+            let pool = state.pool();
+            config
+                .proxy_service
+                .iter()
+                .filter(|service| service.enabled && pool.service_fully_scheduled(service))
+                .map(|service| service.id.clone())
+                .collect()
+        });
     to_value(ConfigShowResult {
         path: state.paths.config_file.display().to_string(),
         raw,
         effective_json,
+        capacity_service_ids,
     })
 }
 
@@ -1101,8 +1135,18 @@ use accounts::{
     handle_regenerate_machine_id,
 };
 
-#[derive(serde::Deserialize)]
+mod routing;
+#[derive(Clone, serde::Deserialize)]
 struct PoolParams {
+    /// Requested by the human-readable account tables on the admin socket.
+    #[serde(default)]
+    include_account_names: bool,
+    #[serde(default)]
+    explain: bool,
+    #[serde(default)]
+    scenario: crosslane_pool::RouteScenario,
+    #[serde(default)]
+    check_activation: bool,
     #[serde(default = "default_pool_model")]
     model: String,
     #[serde(default, alias = "service")]
@@ -1134,6 +1178,7 @@ fn default_pool_model() -> String {
 /// One scope and one weighted choice for every row. A list of per-account
 /// previews cannot establish the absence of a model from the whole group.
 struct KiroInspection {
+    denied: Option<&'static str>,
     accounts: Vec<Account>,
     route: crosslane_pool::RouteRequest,
     mapping: crosslane_translate::model::ModelRoute,
@@ -1163,6 +1208,7 @@ fn inspection_scope<'a>(
         (Some(selector), _) => Some(selector),
         (None, Some(service)) => match service.api_key_ids.as_slice() {
             [only] => Some(only.as_str()),
+            _ if params.explain => None,
             _ => return Err(RpcError::bad_params("specify --api-key for this service")),
         },
         _ => None,
@@ -1203,12 +1249,30 @@ async fn inspect_kiro(
         return Err(RpcError::bad_params("expected one Kiro model ID"));
     }
     let (service, key) = inspection_scope(config, params)?;
+    // A key alone may span several services. Only show accounts reachable
+    // through one of its enabled Kiro services, without guessing a service.
+    let key_services = key.filter(|_| service.is_none()).map(|k| {
+        config
+            .proxy_service
+            .iter()
+            .filter(|s| {
+                s.enabled
+                    && k.id.as_ref().is_some_and(|id| s.api_key_ids.contains(id))
+                    && config.allowed_providers_for_service(s).contains(&"kiro")
+            })
+            .collect::<Vec<_>>()
+    });
     let pool = state.pool();
     let accounts: Vec<_> = pool
         .snapshot()
         .await
         .into_iter()
         .filter(|a| service.is_none_or(|s| s.includes_account(a)))
+        .filter(|a| {
+            key_services
+                .as_ref()
+                .is_none_or(|services| services.iter().any(|s| s.includes_account(a)))
+        })
         .collect();
     let ids = accounts.iter().map(|a| a.id.clone()).collect();
     let active = config
@@ -1216,7 +1280,10 @@ async fn inspect_kiro(
         .untagged
         .as_ref()
         .is_some_and(|cfg| cfg.executing());
-    let simulate = !active && (params.mapping.is_some() || params.failover.is_some());
+    // A branch of a detailed explanation must keep the current mode.
+    // Older explicit group and failover probes may still simulate execution.
+    let simulate =
+        !active && !params.explain && (params.mapping.is_some() || params.failover.is_some());
     let target = params.mapping.as_ref().map(|_| params.model.trim());
     let generic = ProxyServiceConfig::default();
     let resolved = state
@@ -1228,17 +1295,21 @@ async fn inspect_kiro(
             input,
             target,
             simulate,
+            params.explain,
         )
         .await;
     let (mapping, route, denied) = match resolved {
         Ok((map, route)) => {
-            let mismatch = params
-                .mapping
-                .as_ref()
-                .is_some_and(|v| route.mapping.as_ref() != Some(v))
-                || params
-                    .target_account_group
-                    .is_some_and(|g| route.group != Some(g))
+            let mismatch = params.mapping.as_ref().is_some_and(|v| {
+                route
+                    .mapping
+                    .as_ref()
+                    .or(route.legacy_mapping.as_ref())
+                    .or(map.rule.as_ref())
+                    != Some(v)
+            }) || params
+                .target_account_group
+                .is_some_and(|g| route.group != Some(g))
                 || params
                     .failover
                     .as_ref()
@@ -1261,7 +1332,9 @@ async fn inspect_kiro(
             Some(reason),
         ),
     };
-    let (mut preview, mut scores) = pool.explain_route(&mapping.mapped, &ids, &route).await;
+    let (mut preview, mut scores) = pool
+        .explain_scenario(&mapping.mapped, &ids, &route, params.scenario)
+        .await;
     let denied = denied.or_else(|| {
         (config.unqualified_model(&mapping.mapped) != mapping.mapped).then_some("cross_provider")
     });
@@ -1269,6 +1342,7 @@ async fn inspect_kiro(
     let used_default = denied.is_none()
         && active
         && preview.absent
+        && !route.exact_model
         && route.group.is_none()
         && route.failover.is_none()
         && !default.is_empty()
@@ -1298,6 +1372,7 @@ async fn inspect_kiro(
         }
     }
     Ok(KiroInspection {
+        denied,
         accounts,
         route,
         mapping,
@@ -1314,8 +1389,25 @@ async fn handle_pool(state: &Arc<AppState>, params: serde_json::Value) -> Handle
     } else {
         params
     })?;
-    let config = state.config.current();
     let pool = state.pool();
+    if params.check_activation {
+        // Preview the same transition reload will validate, without reserving
+        // seats, changing the running policy or sending a model request.
+        use crosslane_core::config::UntaggedMode;
+        let mut candidate = (*state.config.current()).clone();
+        let observing = candidate.pool.untagged.as_mut().is_some_and(|policy| {
+            let observing = policy.mode == UntaggedMode::Observe;
+            policy.mode = UntaggedMode::Enforce;
+            observing
+        });
+        return to_value(serde_json::json!({
+            "observing": observing,
+            "activation_ready": observing && pool.validate_policy(&candidate).is_ok(),
+        }));
+    }
+    let config = state.config.routing();
+    let inspection = inspect_kiro(state, &config, &params).await?;
+    let diagnostics = routing::explain(state, &config, &params, &inspection).await?;
     let KiroInspection {
         accounts,
         route,
@@ -1324,7 +1416,8 @@ async fn handle_pool(state: &Arc<AppState>, params: serde_json::Value) -> Handle
         scores,
         used_default,
         scoped,
-    } = inspect_kiro(state, &config, &params).await?;
+        ..
+    } = inspection;
     let account_names = accounts
         .iter()
         .map(|a| (a.id.as_str(), a.display_name()))
@@ -1349,11 +1442,25 @@ async fn handle_pool(state: &Arc<AppState>, params: serde_json::Value) -> Handle
         view["current_requests_per_second_limit"] =
             serde_json::json!(state.kiro().catalog_requests_per_second());
     }
+    // Enrich only this response, after applying the service/key scope. The
+    // scheduler's shared snapshots, diagnostics and JSON stay free of names.
+    if params.include_account_names {
+        if let Some(rows) = schedule.as_mut().and_then(|v| v["accounts"].as_array_mut()) {
+            for row in rows {
+                if let Some(name) = row["account_id"]
+                    .as_str()
+                    .and_then(|id| account_names.get(id))
+                {
+                    row["account_name"] = serde_json::json!(name);
+                }
+            }
+        }
+    }
     let scores = scores
         .into_iter()
         .map(|score| PoolAccountView {
             ready: score.eligible && score.reason != "at_capacity",
-            account_name: if scoped || schedule.is_some() {
+            account_name: if !params.include_account_names && (scoped || schedule.is_some()) {
                 String::new()
             } else {
                 account_names
@@ -1368,8 +1475,10 @@ async fn handle_pool(state: &Arc<AppState>, params: serde_json::Value) -> Handle
     let pool_config = &config.pool;
     let ready = scores.iter().filter(|s| s.ready).count();
     let simulated = schedule.as_ref().is_some_and(|s| s["mode"] == "observe");
-    to_value(serde_json::json!({
-        "scheduling_schema":6,
+    let mut output = serde_json::json!({
+        "scheduling_schema":crosslane_ipc::protocol::MAPPED_SCHEDULING_SCHEMA,
+        "route_diagnostics":true,
+        "diagnostics":{"routing":diagnostics},
         "schedule":schedule,
         "preview": preview,
         "simulated":simulated,
@@ -1382,7 +1491,7 @@ async fn handle_pool(state: &Arc<AppState>, params: serde_json::Value) -> Handle
         "service_id":route.service,
         "api_key_id":route.key,
         "used_default":used_default,
-        "queued": pool.queued(),
+        "queued": if scoped {pool.scoped_queued(&route.service,&route.key)}else{pool.queued()},
         "accounts": scores,
         "scoring": {
             "weight_active": pool_config.balance.weight_active,
@@ -1391,7 +1500,16 @@ async fn handle_pool(state: &Arc<AppState>, params: serde_json::Value) -> Handle
             "max_concurrent_per_account": pool_config.max_concurrent_per_account,
             "idle_window_ms": pool_config.balance.idle_window_ms,
         }
-    }))
+    });
+    confirm_key_scope(&params, &mut output);
+    Ok(output)
+}
+
+// Older daemons echoed the key ID even when they returned the global pool.
+fn confirm_key_scope(params: &PoolParams, output: &mut serde_json::Value) {
+    if params.api_key_id.is_some() && params.service_id.is_none() {
+        output["key_scope_filtered"] = true.into();
+    }
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -1553,9 +1671,13 @@ async fn handle_stats(state: &Arc<AppState>, params: serde_json::Value) -> Handl
         None => serde_json::to_value(&stats.total),
     }
     .map_err(|error| RpcError::internal(error.to_string()))?;
+    // Bound aggregation to the same filtered recent requests returned to
+    // this caller. No service name, model, key or trace becomes a label.
+    let routing = routing::recent_counts(&stats.recent_requests);
     to_value(serde_json::json!({
         "scope":"persistent",
         "range":range_json,
+        "routing_recent":routing,
         "stats":stats,
         "grouped":grouped,
         "latency":{"average_ms":average_ms,"p50_ms":percentiles.0,"p95_ms":percentiles.1,"p99_ms":percentiles.2}
@@ -1622,7 +1744,7 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
         return Err(RpcError::bad_params("model must not be empty"));
     }
     let params: PoolParams = parse_params(params)?;
-    let config = state.config.current();
+    let config = state.config.routing();
     let KiroInspection {
         mut accounts,
         route: policy,
@@ -1630,6 +1752,7 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
         preview,
         scores,
         used_default: initial_default,
+        denied,
         scoped,
     } = inspect_kiro(state, &config, &params).await?;
     accounts.retain(|account| account.enabled);
@@ -1658,7 +1781,7 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
         .find(|key| key.id.as_deref() == Some(&policy.key));
     let mut results = Vec::with_capacity(accounts.len());
     for account in accounts {
-        let account_name = if scoped || managed {
+        let account_name = if !params.include_account_names && (scoped || managed) {
             String::new()
         } else {
             account.display_name().to_owned()
@@ -1684,12 +1807,18 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
                 .and_then(|u| remaining_credit_percent(u, &config.pool)),
         };
         // Only an account-dependent rule can supersede the initial draw.
-        let credit_rule = if policy.group.is_none() && policy.failover.is_none() {
-            crosslane_translate::model::first_mapping(
+        let credit_rule = if denied.is_none()
+            && !preview.transferred
+            && policy.group.is_none()
+            && (!policy.exact_model || policy.allow_capacity_credit_override)
+            && (policy.failover.is_none() || policy.allow_capacity_credit_override)
+        {
+            crosslane_translate::model::first_routing_mapping(
                 &policy.source,
-                &config.model_mapping,
+                &config,
                 context,
                 false,
+                policy.capacity_routing,
             )
             .map(|i| &config.model_mapping[i])
             .filter(|r| r.max_remaining_credit_percent.is_some())
@@ -1732,7 +1861,13 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
         };
         let mut used_default = initial_default && credit_rule.is_none();
         let mut error = None;
-        let mut resolved_model = if protected {
+        // A rejected mapping has no valid target. The input retained for
+        // diagnostics must never be resolved as a fallback.
+        let mut resolved_model = if let Some(reason) = denied {
+            schedulable = false;
+            error = Some(reason.to_owned());
+            None
+        } else if protected {
             if !schedulable {
                 error = Some(
                     score
@@ -1743,8 +1878,8 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
             } else if let Some(rule) = credit_rule {
                 // Match the real quota remap's same-identity reacquisition.
                 let mut remap = policy.clone();
-                remap.legacy_mapping = Some(rule.name.clone());
-                remap.legacy_credit = context.remaining_percent;
+                remap.bind_credit_mapping(&rule.name, context.remaining_percent);
+                remap.exact_model |= rule.kind == "direct";
                 let result = pool
                     .preview_route(
                         &route.mapped,
@@ -1761,6 +1896,8 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
             } else {
                 Some(preview.model.clone())
             }
+        } else if policy.exact_model || credit_rule.is_some_and(|r| r.kind == "direct") {
+            crosslane_translate::model::resolve_model_alias(&route.mapped, &available_models)
         } else {
             let mut model =
                 crosslane_translate::model::resolve_dynamic_model(&route.mapped, &available_models);
@@ -1787,21 +1924,23 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
         {
             resolved_model = None;
             error = Some("model_disabled".to_owned());
-        } else if matches!(
-            preview.reason.as_str(),
-            "model_unauthorized" | "cross_provider" | "policy_changed"
-        ) || resolved_model.as_deref().is_some_and(|id| {
-            key.is_some_and(|key| {
-                !key.allowed_models.is_empty()
-                    && !key.allowed_models.iter().any(|pattern| {
-                        crosslane_translate::model::model_glob_matches(pattern, id)
-                            || crosslane_translate::model::model_glob_matches(
-                                pattern,
-                                &format!("kiro/{id}"),
-                            )
-                    })
+        } else if (credit_rule.is_some_and(|r| r.kind == "direct")
+            && key.is_some_and(|key| {
+                let source = crosslane_translate::model::strip_discovery_prefix(&policy.source);
+                [source, route.mapped.as_str()]
+                    .iter()
+                    .any(|id| !crate::http::model_is_allowed(&key.allowed_models, "kiro", id))
+            }))
+            || matches!(
+                preview.reason.as_str(),
+                "model_unauthorized" | "cross_provider" | "policy_changed"
+            )
+            || resolved_model.as_deref().is_some_and(|id| {
+                key.is_some_and(|key| {
+                    !crate::http::model_is_allowed(&key.allowed_models, "kiro", id)
+                })
             })
-        }) {
+        {
             resolved_model = None;
             error = Some("model_unauthorized".to_owned());
         }
@@ -1847,7 +1986,7 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
         .count();
     let total_accounts = results.iter().filter(|a| a.schedulable).count();
     let mut output = to_value(ModelResolutionResult {
-        input_model: params.model,
+        input_model: params.model.clone(),
         mapped_model: if preview.transferred {
             preview.model.clone()
         } else {
@@ -1874,6 +2013,7 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
             output["preview"] = serde_json::json!(preview);
         }
     }
+    confirm_key_scope(&params, &mut output);
     Ok(output)
 }
 

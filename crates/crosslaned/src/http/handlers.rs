@@ -774,7 +774,7 @@ async fn count_tokens_route(
     // Generation decides which tool results to clear before fetching remote
     // media. A candidate model's token count must not change that decision.
     let edit_input = has_context_edits.then(|| estimate_context_management_input_tokens(&request));
-    let config = state.config.current();
+    let config = state.config.routing();
     let account_ids = match &provider_route.account_ids {
         Some(ids) => Arc::clone(ids),
         None => service.account_ids().await,
@@ -910,15 +910,20 @@ async fn count_tokens_route(
             .iter()
             .map(|model| model.model_id.clone())
             .collect::<Vec<_>>();
-        resolve_kiro_authorization_model(
-            &route.mapped,
-            if automatic {
-                ""
-            } else {
-                &config.features.default_model_id
-            },
-            &available_models,
-        )
+        if policy.exact_model {
+            crosslane_translate::model::resolve_model_alias(&route.mapped, &available_models)
+                .unwrap_or_else(|| route.mapped.clone())
+        } else {
+            resolve_kiro_authorization_model(
+                &route.mapped,
+                if automatic {
+                    ""
+                } else {
+                    &config.features.default_model_id
+                },
+                &available_models,
+            )
+        }
     };
     provider_gateway::ensure_model_enabled(&config, &route.mapped, ErrorFormat::Claude)?;
     let mut normal = TranslationOptions::new(authorization_model, "AI_EDITOR");
@@ -1110,7 +1115,7 @@ pub async fn models(State(service): State<ServiceHttpState>, request: Request) -
             .pool()
             .matching_account_ids(|account| current_service.includes_account(account))
             .await;
-        let config = state.config.current();
+        let config = state.config.routing();
         let scope = kiro_route::Scope {
             state: &state,
             config: &config,
@@ -1965,7 +1970,7 @@ fn authenticate(
     format: ErrorFormat,
 ) -> Result<Option<AuthenticatedApiKey>, ApiError> {
     let state = &service.app;
-    let config = state.config.current();
+    let config = state.config.routing();
     let allowed_api_key_ids = &service.allowed_api_key_ids;
     let presented = headers
         .get("x-api-key")

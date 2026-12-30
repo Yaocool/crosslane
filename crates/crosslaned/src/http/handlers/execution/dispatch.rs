@@ -10,7 +10,9 @@ use crate::http::crs::{
 };
 use crosslane_pool::{AccountLease, RouteRequest};
 use crosslane_translate::error::log_model;
-use crosslane_translate::model::{first_mapping, map_model_with_groups, ModelMappingContext};
+use crosslane_translate::model::{
+    first_routing_mapping, map_model_with_groups, ModelMappingContext,
+};
 
 /// Refresh may publish credentials for other requests. Let an already-started
 /// refresh complete under its account lock even when this caller's local wait
@@ -276,7 +278,7 @@ async fn dispatch_upstream(
     #[cfg(feature = "crs")] mut summary_recovery: Option<&mut ClientSummaryRecovery>,
 ) -> Result<DispatchOutcome, ExecuteError> {
     let mut input_tokens = input_tokens;
-    let config = state.config.current();
+    let config = state.config.routing();
     if config.is_model_disabled(requested_model) {
         return Err(ExecuteError::Upstream(crosslane_kiro::KiroError {
             status: Some(400),
@@ -311,6 +313,7 @@ async fn dispatch_upstream(
         mut prepared_lease,
     ) = if let Some(selected) = prepared {
         policy.clone_from(selected.lease.route());
+        fixed |= policy.exact_model;
         (
             selected.kiro_model,
             selected.mapped_model,
@@ -326,12 +329,15 @@ async fn dispatch_upstream(
             model.to_owned(),
             payload.clone(),
             locked_mapping_rule.map(str::to_owned).or_else(|| {
-                if policy.auxiliary && policy.exact_model {
+                if policy.mapped_primary.is_some() {
+                    return policy.legacy_mapping.clone();
+                }
+                if policy.failover.is_some() || (policy.auxiliary && policy.exact_model) {
                     return None;
                 }
-                first_mapping(
+                first_routing_mapping(
                     requested_model,
-                    &config.model_mapping,
+                    &config,
                     ModelMappingContext {
                         provider_id: "kiro",
                         service_id,
@@ -339,6 +345,7 @@ async fn dispatch_upstream(
                         remaining_percent: None,
                     },
                     false,
+                    policy.capacity_routing,
                 )
                 .map(|index| config.model_mapping[index].name.clone())
             }),
@@ -479,7 +486,48 @@ async fn dispatch_upstream(
                 candidate_model = %actual_model,
                 "upstream account selected"
             );
-            if lease.protected() || fixed {
+            let context = ModelMappingContext {
+                provider_id: "kiro",
+                service_id,
+                api_key_id: key_id,
+                remaining_percent: account.usage.as_ref().and_then(|usage| {
+                    crosslane_pool::remaining_credit_percent(usage, &config.pool)
+                }),
+            };
+            let guarded = lease.protected() || fixed;
+            // Draw a legacy rule once. Repeating the lookup after checking
+            // direct rules could select a different rule at a schedule boundary.
+            let can_map = locked_mapping_rule.is_none() && fallback_model.is_none();
+            let legacy = (!guarded && can_map).then(|| {
+                map_model_with_groups(requested_model, &config.model_mapping, context, "", false)
+            });
+            // A direct rule selected by account balance needs the same ACL
+            // and exact target as one known before account selection.
+            let credit_rule = if let Some(route) = &legacy {
+                route
+                    .rule_index
+                    .map(|i| &config.model_mapping[i])
+                    .filter(|r| r.kind == "direct")
+            } else if can_map
+                && context.remaining_percent.is_some()
+                && (!fixed || policy.allow_capacity_credit_override)
+                && !policy.retry
+                && !policy.root.committed()
+                && !lease.transferred()
+            {
+                first_routing_mapping(
+                    requested_model,
+                    &config,
+                    context,
+                    false,
+                    policy.capacity_routing,
+                )
+                .map(|i| &config.model_mapping[i])
+                .filter(|r| r.max_remaining_credit_percent.is_some())
+            } else {
+                None
+            };
+            if guarded || credit_rule.is_some() {
                 // The protected scheduler selected a concrete on-duty wire
                 // model. Its permission is valid for that model only. Legacy
                 // credit conditions can still choose another explicit target,
@@ -490,70 +538,82 @@ async fn dispatch_upstream(
                         .clone()
                         .ok_or(ExecuteError::Pool(PoolError::RouteChanged))?;
                     model_mapping_rule.clone_from(&policy.failover);
-                } else if !fixed
-                    && !policy.retry
-                    && locked_mapping_rule.is_none()
-                    && !policy.root.committed()
-                {
-                    let context = ModelMappingContext {
-                        provider_id: "kiro",
-                        service_id,
-                        api_key_id: key_id,
-                        remaining_percent: account.usage.as_ref().and_then(|usage| {
-                            crosslane_pool::remaining_credit_percent(usage, &config.pool)
-                        }),
-                    };
-                    if let Some(i) =
-                        first_mapping(requested_model, &config.model_mapping, context, false)
-                            .filter(|i| {
-                                config.model_mapping[*i]
-                                    .max_remaining_credit_percent
-                                    .is_some()
-                            })
-                    {
-                        let rule = &config.model_mapping[i];
-                        let selected = map_model_with_groups(
+                } else if let Some(rule) = credit_rule {
+                    let selected = legacy.unwrap_or_else(|| {
+                        map_model_with_groups(
                             requested_model,
                             std::slice::from_ref(rule),
                             context,
                             "",
                             false,
-                        );
-                        if let Some((provider, target)) =
-                            configured_cross_provider_target(&config, "kiro", &selected.mapped)
-                        {
-                            return Err(ExecuteError::CrossProviderRoute {
-                                source_provider: "kiro".into(),
-                                target_provider: provider.into(),
-                                model: target.into(),
-                            });
+                        )
+                    });
+                    if let Some((provider, target)) =
+                        configured_cross_provider_target(&config, "kiro", &selected.mapped)
+                    {
+                        return Err(ExecuteError::CrossProviderRoute {
+                            source_provider: "kiro".into(),
+                            target_provider: provider.into(),
+                            model: target.into(),
+                        });
+                    }
+                    if rule.kind == "direct" {
+                        let source =
+                            crosslane_translate::model::strip_discovery_prefix(requested_model);
+                        for id in [source, selected.mapped.as_str()] {
+                            if !super::super::model_is_allowed(allowed_models, "kiro", id) {
+                                return Err(ExecuteError::ModelNotAllowed {
+                                    provider_id: "kiro".into(),
+                                    model: id.into(),
+                                });
+                            }
                         }
-                        mapped_model = policy.root.freeze_mapping(rule, &selected.mapped);
-                        model_mapping_rule = selected.rule;
-                        // Replace the provisional authorization even when
-                        // both rules happen to choose the same wire model.
-                        if policy.legacy_mapping != model_mapping_rule
-                            || policy.legacy_credit != context.remaining_percent
-                            || lease.model() != mapped_model
+                        if policy.require_original
+                            && !super::super::kiro_route::same_model(
+                                &config,
+                                source,
+                                &selected.mapped,
+                            )
                         {
-                            policy.legacy_mapping.clone_from(&model_mapping_rule);
-                            policy.legacy_credit = context.remaining_percent;
-                            drop(lease);
-                            lease = pool
-                                .acquire_routed(
-                                    &mapped_model,
-                                    estimate,
-                                    &HashSet::from([account.id.clone()]),
-                                    &attempted_accounts,
-                                    &policy,
-                                )
-                                .await
-                                .map_err(ExecuteError::Pool)?;
+                            return Err(ExecuteError::Pool(PoolError::Unavailable(
+                                "original_required".into(),
+                            )));
                         }
+                        policy.bind_guarded_policy(&config);
+                        policy.exact_model = true;
+                        fixed = true;
+                    }
+                    mapped_model = policy.root.freeze_mapping(rule, &selected.mapped);
+                    model_mapping_rule = selected.rule;
+                    // Replace the provisional authorization even when
+                    // both rules happen to choose the same wire model.
+                    if policy.legacy_mapping != model_mapping_rule
+                        || policy.legacy_credit != context.remaining_percent
+                        || lease.model() != mapped_model
+                    {
+                        policy.bind_credit_mapping(&rule.name, context.remaining_percent);
+                        policy
+                            .root
+                            .record_credit_mapping(rule, requested_model, &mapped_model);
+                        drop(lease);
+                        lease = pool
+                            .acquire_routed(
+                                &mapped_model,
+                                estimate,
+                                &HashSet::from([account.id.clone()]),
+                                &attempted_accounts,
+                                &policy,
+                            )
+                            .await
+                            .map_err(ExecuteError::Pool)?;
                     }
                 }
                 actual_model = lease.model().to_owned();
-                model_path = build_model_path(requested_model, &mapped_model, &actual_model);
+                model_path = build_model_path(
+                    requested_model,
+                    policy.mapped_primary.as_deref().unwrap_or(&mapped_model),
+                    &actual_model,
+                );
                 set_payload_model(&mut request_payload, &actual_model);
                 tracing::info!(event="upstream.route.reserved",trace_id,
                     service_id = service_id.unwrap_or_default(),
@@ -567,27 +627,12 @@ async fn dispatch_upstream(
                 let mut account_model_incompatible = false;
                 let mut available_models = Vec::new();
                 if let Some(runtime) = pool.get(&account.id).await {
-                    let remaining = account.usage.as_ref().and_then(|usage| {
-                        crosslane_pool::remaining_credit_percent(usage, &config.pool)
-                    });
                     if let Some(fallback) = fallback_model.clone() {
                         mapped_model = fallback;
                     } else if let Some(rule) = locked_mapping_rule {
                         mapped_model = model.to_owned();
                         model_mapping_rule = Some(rule.to_owned());
-                    } else {
-                        let route = map_model_with_groups(
-                            requested_model,
-                            &config.model_mapping,
-                            ModelMappingContext {
-                                provider_id: "kiro",
-                                service_id,
-                                api_key_id: key_id,
-                                remaining_percent: remaining,
-                            },
-                            "",
-                            false,
-                        );
+                    } else if let Some(route) = legacy {
                         mapped_model = route.mapped;
                         model_mapping_rule = route.rule;
                     }

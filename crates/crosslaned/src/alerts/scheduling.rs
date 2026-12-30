@@ -337,7 +337,11 @@ impl Monitor {
             if scope.proof_status == ProofStatus::Pending && !full {
                 add(
                     format!("phase/confirm/{id}"),
-                    "Claude 组缺失待确认",
+                    if scope.group_status == ProofStatus::Present {
+                        "Claude 型号缺失待确认"
+                    } else {
+                        "Claude 组缺失待确认"
+                    },
                     detail(),
                     false,
                 );
@@ -345,7 +349,11 @@ impl Monitor {
             if full {
                 add(
                     format!("full/{id}"),
-                    "Claude 组缺失，正在处理备用路由",
+                    if scope.group_status == ProofStatus::Present {
+                        "Claude 型号缺失，正在处理备用路由"
+                    } else {
+                        "Claude 组缺失，正在处理备用路由"
+                    },
                     detail(),
                     true,
                 );
@@ -378,6 +386,22 @@ impl Monitor {
                         true,
                     );
                 }
+            }
+            if scope.incident_ms.is_some() && !full && scope.reason == "capacity_shortage" {
+                add(
+                    format!("phase/shortage/{id}"),
+                    "Claude 容量不足，备用路由已获准",
+                    detail(),
+                    true,
+                );
+            }
+            if scope.incident_ms.is_some() && scope.first_return_success_ms.is_some() {
+                add(
+                    format!("phase/return/{id}"),
+                    "主模型回切后首次生成成功",
+                    detail(),
+                    true,
+                );
             }
             if scope.incident_ms.is_some() && scope.first_success_ms.is_some() {
                 add(

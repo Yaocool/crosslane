@@ -80,6 +80,9 @@ fn has_mapping(
     model: &str,
 ) -> bool {
     config.model_mapping.iter().any(|rule| {
+        if rule.kind == "fallback" {
+            return false;
+        }
         if rule.target_account_group.is_some() {
             return config
                 .pool
@@ -137,7 +140,7 @@ pub(super) async fn plan(
     };
     #[cfg(feature = "crs")]
     let body = &normalized_body;
-    let config = service.app.config.current();
+    let config = service.app.config.routing();
     let pool = service.current_service();
     let original_only = super::kiro_route::requires_original(headers)
         && config
@@ -145,9 +148,40 @@ pub(super) async fn plan(
             .untagged
             .as_ref()
             .is_some_and(|policy| policy.executing());
+    let capacity_scope = config
+        .pool
+        .untagged
+        .as_ref()
+        .is_some_and(|p| p.claude.failover.iter().any(|r| r.automatic))
+        && service.app.pool().service_fully_scheduled(&pool);
     let pinned = |pool: &ProxyServiceConfig| {
-        select_provider_route(&config, pool, key, body, format, original_only)
-            .map(RoutePlan::pinned)
+        let selected = select_provider_route(
+            &config,
+            pool,
+            key,
+            body,
+            format,
+            original_only,
+            capacity_scope,
+        )?;
+        // Direct mappings also apply outside scheduling. Only the new
+        // direct rules opt in to this check on the legacy provider path.
+        if !original_only && super::kiro_route::requires_original(headers) {
+            if let Some(rule) = selected.mapping_rule.as_ref().and_then(|name| {
+                config
+                    .model_mapping
+                    .iter()
+                    .find(|r| r.kind == "direct" && &r.name == name)
+            }) {
+                super::kiro_route::original_target(
+                    &config,
+                    rule,
+                    &selected.original_model,
+                    format,
+                )?;
+            }
+        }
+        Ok(RoutePlan::pinned(selected))
     };
     // Sequential n=1 children must not re-enter automatic provider balancing
     // after their parent has selected Kiro and disabled transfers.
@@ -158,7 +192,15 @@ pub(super) async fn plan(
         .is_some_and(|cfg| cfg.executing())
         && !crosslane_pool::RequestBudget::default().can_transfer()
     {
-        let route = select_provider_route(&config, &pool, key, body, format, original_only)?;
+        let route = select_provider_route(
+            &config,
+            &pool,
+            key,
+            body,
+            format,
+            original_only,
+            capacity_scope,
+        )?;
         if route.provider_kind != "kiro" {
             // A change to the default provider, or the removal/replacement of
             // a mapping, cannot move one child outside its Kiro batch.
@@ -698,6 +740,7 @@ mod tests {
                 &Bytes::from_static(br#"{"model":"claude-sonnet-4-6"}"#),
                 ErrorFormat::Claude,
                 false,
+                false,
             )
             .unwrap_or_else(|_| panic!("test route"));
             route.automatic = true;
@@ -923,6 +966,7 @@ mod tests {
                 None,
                 &Bytes::from_static(br#"{"model":"claude-sonnet-4-6"}"#),
                 ErrorFormat::OpenAi,
+                false,
                 false,
             )
             .unwrap_or_else(|_| panic!("test route"));

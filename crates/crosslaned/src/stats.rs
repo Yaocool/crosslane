@@ -49,6 +49,8 @@ pub struct ContextOverflowDiagnostics {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RequestDiagnostics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_context: Option<crosslane_core::client_context::ClientContext>,
     #[serde(default)]
     pub original_tool_count: usize,
@@ -681,7 +683,10 @@ impl StatsStore {
         }
     }
 
-    pub fn record(&self, request: RequestLog) {
+    pub fn record(&self, mut request: RequestLog) {
+        if request.provider_id == "kiro" && request.diagnostics.routing.is_none() {
+            request.diagnostics.routing = crosslane_pool::RequestBudget::current_routing();
+        }
         #[cfg(feature = "crs")]
         if let Some(attempt) =
             RequestStatsAttempt::current().filter(|attempt| attempt.matches(self, &request))
@@ -708,6 +713,54 @@ impl StatsStore {
             attempt.error = sanitize_error_message(&attempt.error);
         }
         request.error = request.error.as_deref().map(sanitize_error_message);
+        if let Some(route) = request
+            .diagnostics
+            .routing
+            .as_mut()
+            .filter(|v| v.is_object())
+        {
+            for key in [
+                "input_model",
+                "scheduled_model",
+                "fallback_model",
+                "sent_model",
+            ] {
+                if let Some(model) = route[key].as_str() {
+                    route[key] = log_model(model).into();
+                }
+            }
+            for key in ["mapping_rule", "fallback_rule"] {
+                if let Some(rule) = route[key].as_str() {
+                    route[key] = sanitize_error_message(rule).into();
+                }
+            }
+            if let Some(sends) = route["sends"].as_array_mut() {
+                for send in sends {
+                    if let Some(model) = send["model"].as_str() {
+                        send["model"] = log_model(model).into();
+                    }
+                }
+            }
+            route["terminal_status"] = request.status.into();
+            if !request.diagnostics.error_code.is_empty() {
+                route["error_code"] =
+                    sanitize_error_message(&request.diagnostics.error_code).into();
+            }
+            if !request.diagnostics.error_stage.is_empty() {
+                route["error_stage"] =
+                    sanitize_error_message(&request.diagnostics.error_stage).into();
+            }
+            route["completed"] =
+                (request.error.is_none() && (200..300).contains(&request.status)).into();
+            // The legacy attempt log also contains local failures and can
+            // omit a successful first send. Only count transport commits.
+            if route["sent_model"].is_null() {
+                route["attempts"] = 0.into();
+                route["decision"] = "unsent".into();
+            }
+            tracing::info!(event="upstream.route.terminal",trace_id=%request.trace_id,provider_id="kiro",
+                routing=%route,"Kiro routing completed");
+        }
         let notification = request.clone();
         let request = Arc::new(request);
         let mut state = lock(&self.state);
@@ -738,6 +791,15 @@ impl StatsStore {
 
     pub fn session_started_at(&self) -> i64 {
         self.session_started_at
+    }
+
+    pub(crate) fn trace_routing(&self, trace: &str) -> Option<serde_json::Value> {
+        lock(&self.state)
+            .recent_requests
+            .iter()
+            .rev()
+            .filter(|request| request.trace_id == trace)
+            .find_map(|r| r.diagnostics.routing.clone())
     }
 
     pub fn snapshot(&self, recent: Option<usize>) -> ProxyStats {

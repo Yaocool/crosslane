@@ -154,6 +154,7 @@ personal_access = "unknown-secret"
 "#;
         let mut show = ConfigShowResult {
             path: "/tmp/config.toml".into(),
+            capacity_service_ids: None,
             raw: raw.into(),
             effective_json: serde_json::json!({
                 "admin":{"rest":{"enabled":true,"token_sha256":"admin-write-digest","read_token_sha256":"admin-read-digest","tokens":[{"id":"adm_0123456789abcdef","name":"ops","token_sha256":"admin-named-digest"}]}},
