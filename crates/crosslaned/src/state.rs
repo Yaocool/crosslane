@@ -414,9 +414,9 @@ impl AppState {
         self.remember_applied_config_file();
     }
 
-    /// The migration verified the exact bytes and their hot configuration
-    /// under the writer locks. Do not adopt a later manual edit on re-read.
-    pub(crate) fn mark_config_migrated(&self, at: i64, text: String) {
+    /// Record the exact bytes verified under the writer locks, avoiding
+    /// a subsequent read that could adopt a later manual edit.
+    pub(crate) fn mark_config_snapshot_applied(&self, at: i64, text: String) {
         self.config_reloaded_at.store(at, Ordering::Relaxed);
         *write_lock(&self.applied_config_text) = Some(text);
         *write_lock(&self.config_drift) = None;

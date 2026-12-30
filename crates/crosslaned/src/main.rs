@@ -23,7 +23,7 @@ use clap::Parser;
 use crosslane_core::paths::Paths;
 use crosslane_store::bootstrap::ensure_layout;
 use crosslane_store::config_loader::{
-    load_config, merge_hot_reload, spawn_config_watcher_with_hook, ConfigHandle,
+    load_config, merge_hot_reload, spawn_config_watcher_with_snapshot, ConfigHandle,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -94,23 +94,27 @@ async fn main() -> Result<()> {
     state.status_http.initialize(Arc::clone(&state)).await?;
     let reload_state = Arc::clone(&state);
     let reload_runtime = tokio::runtime::Handle::current();
-    let _watcher = spawn_config_watcher_with_hook(
+    let _watcher = spawn_config_watcher_with_snapshot(
         state.paths.config_file.clone(),
         state.config.clone(),
         CONFIG_DEBOUNCE,
-        Arc::new(move |config| {
+        Arc::new(move |config, raw| {
             reload_runtime.block_on(async {
                 let _pool_change = reload_state.lock_pool_change().await;
+                // An editor and an explicit reload may have overtaken this
+                // event while it waited for the runtime transaction.
+                if !std::fs::read_to_string(&reload_state.paths.config_file)
+                    .is_ok_and(|latest| latest == raw)
+                {
+                    return Err("configuration changed before watcher apply".into());
+                }
                 let current = reload_state.config.current();
                 // A migration or explicit reload has already committed these
                 // bytes. Do not rebuild providers or touch the active roster
                 // a second time when the file watcher observes the rename.
                 if crosslane_store::config_migration::equivalent(&current, config).unwrap_or(false)
                     && reload_state.config_drift().is_none()
-                    && reload_state.applied_config_text().is_some_and(|applied| {
-                        std::fs::read_to_string(&reload_state.paths.config_file)
-                            .is_ok_and(|raw| raw == applied)
-                    })
+                    && reload_state.applied_config_text().as_deref() == Some(raw)
                 {
                     return Ok(());
                 }
@@ -122,7 +126,7 @@ async fn main() -> Result<()> {
                     return Err(error);
                 }
                 reload_state.apply_config_transaction(config).await?;
-                reload_state.mark_config_reloaded(now_secs());
+                reload_state.mark_config_snapshot_applied(now_secs(), raw.to_owned());
                 Ok(())
             })
         }),
@@ -198,6 +202,7 @@ async fn reload_after_sighup(state: &Arc<AppState>) {
                 return;
             }
         };
+    let _pool_change = state.lock_pool_change().await;
     match load_config(&state.paths.config_file).await {
         Ok(next) => match next.validate() {
             Ok(()) => {
@@ -206,7 +211,6 @@ async fn reload_after_sighup(state: &Arc<AppState>) {
                 for field in needs_restart {
                     warn!(field, "SIGHUP field requires restart to take effect");
                 }
-                let _pool_change = state.lock_pool_change().await;
                 if let Err(error) = admin::handlers::reload_pool_guard(state, &current, &next).await
                 {
                     config_rejection::restore_rejected(state, &error).await;

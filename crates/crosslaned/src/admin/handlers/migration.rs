@@ -75,7 +75,7 @@ async fn migrate(state: &AppState, dry_run: bool) -> Result<ConfigMigrateResult>
         .map_err(|e| anyhow!("{e}。原文件备份位于 {}", backup.display()))?;
     // The live hot configuration is identical. Advance the rollback snapshot
     // without restarting providers, invalidating catalogs or resetting shifts.
-    state.mark_config_migrated(now_secs(), migration.text);
+    state.mark_config_snapshot_applied(now_secs(), migration.text);
     result.backup_file = Some(backup.display().to_string());
     Ok(result)
 }

@@ -16,6 +16,10 @@ use crate::atomic::{is_missing, lock_file_exclusive_blocking, read_to_string_wit
 /// Synchronous runtime validation/application hook used by the file watcher.
 pub type ConfigApplyHook = Arc<dyn Fn(&Config) -> std::result::Result<(), String> + Send + Sync>;
 
+/// A daemon can verify the exact bytes again after acquiring its runtime lock.
+pub type ConfigSnapshotHook =
+    Arc<dyn Fn(&Config, &str) -> std::result::Result<(), String> + Send + Sync>;
+
 /// 一次重载的结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReloadOutcome {
@@ -44,28 +48,66 @@ fn parse_config(raw: &str, path: &Path) -> Result<Config> {
 /// 共享配置句柄。
 #[derive(Debug, Clone)]
 pub struct ConfigHandle {
-    inner: Arc<RwLock<Arc<Config>>>,
+    inner: Arc<RwLock<Snapshot>>,
+}
+
+// Publish the file view and the derived route table as a single generation.
+// Runtime-only bindings must never leak into config edits or backups.
+#[derive(Debug)]
+struct Snapshot {
+    configured: Arc<Config>,
+    routing: Arc<Config>,
+}
+
+impl Snapshot {
+    fn new(config: Config) -> Self {
+        let configured = Arc::new(config);
+        let routing = if configured.uses_capacity_defaults() {
+            Arc::new(configured.as_ref().clone().into_kiro_routing())
+        } else {
+            Arc::clone(&configured)
+        };
+        Self {
+            configured,
+            routing,
+        }
+    }
 }
 
 impl ConfigHandle {
     /// 用初始配置构造。
     pub fn new(config: Config) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(Arc::new(config))),
+            inner: Arc::new(RwLock::new(Snapshot::new(config))),
         }
     }
 
     /// 获取当前配置快照。
     pub fn current(&self) -> Arc<Config> {
-        match self.inner.read() {
-            Ok(guard) => Arc::clone(&guard),
-            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        Arc::clone(
+            &self
+                .inner
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .configured,
+        )
+    }
+
+    /// Kiro request routing only. Includes the active capacity policy.
+    pub fn routing(&self) -> Arc<Config> {
+        Arc::clone(&self.inner.read().unwrap_or_else(|e| e.into_inner()).routing)
+    }
+
+    fn replace_if_current(&self, expected: &Arc<Config>, config: Config) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if Arc::ptr_eq(&guard.configured, expected) {
+            *guard = Snapshot::new(config);
         }
     }
 
     /// 整体替换配置。
     pub fn replace(&self, config: Config) {
-        let next = Arc::new(config);
+        let next = Snapshot::new(config);
         match self.inner.write() {
             Ok(mut guard) => *guard = next,
             Err(poisoned) => *poisoned.into_inner() = next,
@@ -144,6 +186,16 @@ pub fn spawn_config_watcher_with_hook(
     debounce: Duration,
     hook: ConfigApplyHook,
 ) -> Result<ConfigWatcher> {
+    spawn_config_watcher_with_snapshot(path, handle, debounce, Arc::new(move |cfg, _| hook(cfg)))
+}
+
+/// 监听配置变更，向回调传入与候选配置对应的文件原文。
+pub fn spawn_config_watcher_with_snapshot(
+    path: PathBuf,
+    handle: ConfigHandle,
+    debounce: Duration,
+    hook: ConfigSnapshotHook,
+) -> Result<ConfigWatcher> {
     let watch_target = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -154,7 +206,7 @@ pub fn spawn_config_watcher_with_hook(
     let reload_watch_target = watch_target.clone();
     let event_handle = handle.clone();
     let event_hook = Arc::clone(&hook);
-    let last_seen_contents = Arc::new(Mutex::new(std::fs::read(&path).ok()));
+    let last_seen_contents = Arc::new(Mutex::new(std::fs::read_to_string(&path).ok()));
     let event_last_seen_contents = Arc::clone(&last_seen_contents);
     let mut debouncer = new_debouncer(
         debounce,
@@ -239,8 +291,8 @@ fn events_affect_config(
 fn apply_reload_if_contents_changed(
     path: &Path,
     handle: &ConfigHandle,
-    hook: &ConfigApplyHook,
-    last_seen_contents: &Mutex<Option<Vec<u8>>>,
+    hook: &ConfigSnapshotHook,
+    last_seen_contents: &Mutex<Option<String>>,
 ) -> ReloadOutcome {
     // Cooperating writers keep this lock for their complete read-modify-write
     // and runtime-apply transaction. Waiting here prevents the watcher from
@@ -256,21 +308,18 @@ fn apply_reload_if_contents_changed(
             };
         }
     };
-    let current = std::fs::read(path).ok();
+    let current = std::fs::read_to_string(path);
     {
         let mut last_seen = last_seen_contents
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *last_seen == current {
+        let bytes = current.as_deref().ok();
+        if last_seen.as_deref() == bytes {
             return ReloadOutcome::default();
         }
-        *last_seen = current;
+        *last_seen = bytes.map(str::to_owned);
     }
-    apply_reload(path, handle, hook)
-}
-
-fn apply_reload(path: &Path, handle: &ConfigHandle, hook: &ConfigApplyHook) -> ReloadOutcome {
-    let raw = match std::fs::read_to_string(path) {
+    let raw = match current {
         Ok(raw) => raw,
         Err(read_error) => {
             error!(error = %read_error, path = %path.display(), "cannot reload config");
@@ -280,7 +329,17 @@ fn apply_reload(path: &Path, handle: &ConfigHandle, hook: &ConfigApplyHook) -> R
             };
         }
     };
-    let next = match parse_config(&raw, path) {
+    apply_reload(path, handle, hook, &raw)
+}
+
+fn apply_reload(
+    path: &Path,
+    handle: &ConfigHandle,
+    hook: &ConfigSnapshotHook,
+    raw: &str,
+) -> ReloadOutcome {
+    let current = handle.current();
+    let next = match parse_config(raw, path) {
         Ok(config) => config,
         Err(parse_error) => {
             error!(error = %parse_error, "config syntax invalid; keeping current config");
@@ -298,7 +357,6 @@ fn apply_reload(path: &Path, handle: &ConfigHandle, hook: &ConfigApplyHook) -> R
         };
     }
 
-    let current = handle.current();
     let (next, needs_restart) = merge_hot_reload(&current, next);
     for field in &needs_restart {
         warn!(
@@ -306,7 +364,7 @@ fn apply_reload(path: &Path, handle: &ConfigHandle, hook: &ConfigApplyHook) -> R
             "config field requires restart to take effect"
         );
     }
-    if let Err(apply_error) = hook(&next) {
+    if let Err(apply_error) = hook(&next, raw) {
         error!(error = %apply_error, "runtime config apply failed; keeping current config");
         return ReloadOutcome {
             applied: false,
@@ -314,7 +372,9 @@ fn apply_reload(path: &Path, handle: &ConfigHandle, hook: &ConfigApplyHook) -> R
             needs_restart,
         };
     }
-    handle.replace(next);
+    // A runtime hook may already have published under its own mutation
+    // lock. Do not publish a second time after that lock has been released.
+    handle.replace_if_current(&current, next);
     info!(path = %path.display(), "config reloaded");
     ReloadOutcome {
         applied: true,
@@ -516,13 +576,43 @@ mod tests {
     }
 
     #[test]
+    fn watcher_never_overwrites_a_snapshot_committed_while_the_hook_ran() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        std::fs::write(&path, "[server]\nport = 6100\n").unwrap();
+        let handle = ConfigHandle::new(Config::default());
+        let runtime = handle.clone();
+        let hook: ConfigSnapshotHook = Arc::new(move |candidate, _| {
+            // The runtime publishes under the daemon mutation lock. A
+            // subsequent explicit reload can finish before the hook returns.
+            let mut committed = candidate.clone();
+            committed.server.port = 6200;
+            runtime.replace(committed);
+            Ok(())
+        });
+        apply_reload(
+            &path,
+            &handle,
+            &hook,
+            &std::fs::read_to_string(&path).unwrap(),
+        );
+        assert_eq!(handle.current().server.port, 6200);
+        assert_eq!(handle.routing().server.port, 6200);
+    }
+
+    #[test]
     fn runtime_hook_failure_keeps_previous_config() {
         let directory = tempdir().expect("tempdir");
         let path = directory.path().join("config.toml");
         std::fs::write(&path, "[server]\nport = 6100\n").expect("edit");
         let handle = ConfigHandle::new(Config::default());
-        let hook: ConfigApplyHook = Arc::new(|_| Err("listener bind failed".into()));
-        let outcome = apply_reload(&path, &handle, &hook);
+        let hook: ConfigSnapshotHook = Arc::new(|_, _| Err("listener bind failed".into()));
+        let outcome = apply_reload(
+            &path,
+            &handle,
+            &hook,
+            &std::fs::read_to_string(&path).unwrap(),
+        );
 
         assert!(!outcome.applied);
         assert_eq!(outcome.error.as_deref(), Some("listener bind failed"));
