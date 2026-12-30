@@ -199,7 +199,8 @@ pub fn claude_discovery_model_id(model: &str) -> String {
     }
 }
 
-fn strip_discovery_prefix(model: &str) -> &str {
+/// Remove the Claude discovery prefix before matching a Kiro model or its ACL.
+pub fn strip_discovery_prefix(model: &str) -> &str {
     model
         .get(..10)
         .filter(|prefix| prefix.eq_ignore_ascii_case("anthropic."))
@@ -375,7 +376,8 @@ pub fn mapping_matches(
     model: &str,
     context: ModelMappingContext<'_>,
 ) -> bool {
-    mapping_scope_matches(rule, context)
+    rule.kind != "fallback"
+        && mapping_scope_matches(rule, context)
         && rule.source_models.iter().any(|pattern| {
             glob(pattern, model)
                 || glob(pattern, strip_discovery_prefix(model))
@@ -396,13 +398,218 @@ pub fn first_mapping(
     context: ModelMappingContext<'_>,
     include_groups: bool,
 ) -> Option<usize> {
+    first_matching_rule(model, rules, context, include_groups, |_| true)
+}
+
+fn first_matching_rule(
+    model: &str,
+    rules: &[ModelMappingRule],
+    context: ModelMappingContext<'_>,
+    include_groups: bool,
+    eligible: impl Fn(&ModelMappingRule) -> bool,
+) -> Option<usize> {
     rules
         .iter()
         .enumerate()
         .filter(|(_, rule)| include_groups || rule.target_account_group.is_none())
-        .filter(|(_, rule)| mapping_matches(rule, model, context))
+        .filter(|(_, rule)| mapping_matches(rule, model, context) && eligible(rule))
         .min_by_key(|(_, rule)| rule.priority)
         .map(|(index, _)| index)
+}
+
+pub fn fallback_pattern_matches(pattern: &str, model: &str) -> bool {
+    glob(
+        strip_discovery_prefix(pattern),
+        strip_discovery_prefix(model),
+    ) || !pattern.contains('*')
+        && crosslane_core::model_policy::model_key(pattern)
+            == crosslane_core::model_policy::model_key(model)
+}
+
+/// Intersect the automatic policy with the winning operator selector.
+/// A fallback is never eligible for ordinary mapping, even in observe mode.
+pub fn failover_matches(
+    rule: &crosslane_core::config::FailoverConfig,
+    model: &str,
+    ctx: ModelMappingContext<'_>,
+) -> bool {
+    rule.enabled
+        && rule
+            .service_ids
+            .iter()
+            .any(|s| Some(s.as_str()) == ctx.service_id)
+        && rule
+            .api_key_ids
+            .iter()
+            .any(|s| Some(s.as_str()) == ctx.api_key_id)
+        && rule.matches_source(model)
+        && rule.selector.as_ref().is_none_or(|m| {
+            mapping_scope_matches(m, ctx)
+                && m.source_models
+                    .iter()
+                    .any(|p| fallback_pattern_matches(p, model))
+        })
+}
+
+/// Only load balancers draw beyond the first target. Zero-weight entries
+/// never contribute a primary to automatic Kiro scheduling.
+pub fn selectable_targets(rule: &ModelMappingRule) -> impl Iterator<Item = &str> {
+    rule.target_models
+        .iter()
+        .enumerate()
+        .filter_map(|(i, target)| {
+            let selected = if rule.kind == "loadbalance" {
+                rule.weights.as_ref().and_then(|w| w.get(i)) != Some(&0)
+            } else {
+                i == 0
+            };
+            selected.then_some(target.as_str())
+        })
+}
+
+fn claude_model(id: &str) -> bool {
+    let local = id.strip_prefix("kiro/").unwrap_or(id);
+    let lower = strip_discovery_prefix(local).to_ascii_lowercase();
+    !local.contains('/')
+        && lower
+            .strip_prefix("claude")
+            .is_some_and(|tail| tail.starts_with(['-', '.', '_']))
+}
+
+fn only_claude_targets(rule: &ModelMappingRule) -> bool {
+    let mut targets = selectable_targets(rule);
+    matches!(rule.kind.as_str(), "replace" | "alias" | "loadbalance")
+        && rule.max_remaining_credit_percent.is_none()
+        && rule.target_account_group.is_none()
+        // Mixed-provider rules remain locked at the gateway, even while a
+        // remote branch is at zero. Its weight can change during a batch.
+        && rule.target_models.iter().all(|id| !id.strip_prefix("kiro/").unwrap_or(id).contains('/'))
+        && targets.next().is_some_and(claude_model)
+        && targets.all(claude_model)
+}
+
+/// Used before a specific request is known, e.g. when negotiating a daemon
+/// upgrade. A wildcard with a partial prefix can also match a Claude input.
+pub fn can_map_claude(rule: &ModelMappingRule) -> bool {
+    rule.enabled
+        && (rule.providers.is_empty() || rule.providers.iter().any(|p| p == "kiro"))
+        && rule.source_models.iter().any(|id| {
+            let source = strip_discovery_prefix(id);
+            claude_model(source)
+                || source
+                    .split_once('*')
+                    .is_some_and(|(p, _)| "claude".starts_with(p))
+        })
+        && only_claude_targets(rule)
+}
+
+/// Only an intra-Kiro Claude rewrite may inherit the automatic policy.
+/// Mixed provider/family draws, strict, credit and grouped routes stay bound.
+pub fn maps_claude(rule: &ModelMappingRule, input: &str) -> bool {
+    claude_model(input) && only_claude_targets(rule)
+}
+
+/// A legacy list may approve the scheduled primary but not the client's
+/// original model. Resolve the first ordinary rule once without blanket
+/// redirects. Never follow a second rewrite or draw a weighted branch here.
+fn capacity_covers_request(
+    config: &crosslane_core::config::Config,
+    context: ModelMappingContext<'_>,
+    model: &str,
+) -> bool {
+    let (Some(service), Some(key)) = (context.service_id, context.api_key_id) else {
+        return false;
+    };
+    let Some(rule) = config.pool.untagged.as_ref().and_then(|p| {
+        p.claude.failover.iter().find(|r| {
+            r.automatic
+                && r.enabled
+                && r.service_ids.iter().any(|id| id == service)
+                && r.api_key_ids.iter().any(|id| id == key)
+        })
+    }) else {
+        return false;
+    };
+    if rule.claude_wildcard() {
+        return rule.matches_source(model);
+    }
+    let covered = |id: &str| resolve_model_alias(id, &rule.source_models).is_some();
+    if covered(model) {
+        return true;
+    }
+    let target = &config.pool.capacity_failover.target_model;
+    let winner = first_matching_rule(
+        model,
+        &config.model_mapping,
+        ModelMappingContext {
+            remaining_percent: None,
+            ..context
+        },
+        true,
+        |m| !m.legacy_capacity_mapping(target),
+    );
+    winner.is_some_and(|i| {
+        let mapping = &config.model_mapping[i];
+        maps_claude(mapping, model)
+            && selectable_targets(mapping).all(|id| covered(id.strip_prefix("kiro/").unwrap_or(id)))
+    })
+}
+
+/// A legacy Claude wildcard pointing directly at the configured backup must
+/// not bypass Claude-first selection. Leave every other rule and every other
+/// service/provider unchanged, including explicit model-specific overrides.
+pub fn capacity_replaces_mapping(
+    config: &crosslane_core::config::Config,
+    context: ModelMappingContext<'_>,
+    model: &str,
+    mapping: &ModelMappingRule,
+) -> bool {
+    context.provider_id == "kiro"
+        && mapping.legacy_capacity_mapping(&config.pool.capacity_failover.target_model)
+        && capacity_covers_request(config, context, model)
+}
+
+/// Remove only the old unconditional backup mapping *before* resolving
+/// priorities. A more specific operator rule can follow it in the file.
+/// Keep the original index for reservation checks and weighted draws.
+pub fn first_routing_mapping(
+    model: &str,
+    config: &crosslane_core::config::Config,
+    context: ModelMappingContext<'_>,
+    include_groups: bool,
+    capacity: bool,
+) -> Option<usize> {
+    let skip_blanket = std::cell::LazyCell::new(|| capacity_covers_request(config, context, model));
+    first_matching_rule(
+        model,
+        &config.model_mapping,
+        context,
+        include_groups,
+        |rule| {
+            !capacity
+                || context.provider_id != "kiro"
+                || !rule.legacy_capacity_mapping(&config.pool.capacity_failover.target_model)
+                || !*skip_blanket
+        },
+    )
+}
+
+/// Draw the selected ordinary mapping once, using the same precedence as
+/// conditional routing. Neither the fallback nor a group rule is a draw.
+pub fn map_routing_model(
+    model: &str,
+    config: &crosslane_core::config::Config,
+    context: ModelMappingContext<'_>,
+    capacity: bool,
+) -> ModelRoute {
+    if !capacity {
+        return map_model_with_groups(model, &config.model_mapping, context, "", false);
+    }
+    let index = first_routing_mapping(model, config, context, false, true);
+    let rules = index.map_or(&[][..], |i| std::slice::from_ref(&config.model_mapping[i]));
+    let mut route = map_model_with_groups(model, rules, context, "", false);
+    route.rule_index = route.rule_index.and(index);
+    route
 }
 
 /// Allow the serving plane to skip proposed group rules in observe mode.
@@ -468,13 +675,8 @@ pub fn schedule_active(schedule: Option<&ModelMappingSchedule>) -> bool {
     schedule_active_at(schedule, now, day, minutes)
 }
 
-fn schedule_active_at(
-    schedule: &ModelMappingSchedule,
-    timestamp_ms: i64,
-    day: u8,
-    minutes: u16,
-) -> bool {
-    let mode = if schedule.mode == "always"
+fn schedule_mode(schedule: &ModelMappingSchedule) -> &str {
+    if schedule.mode == "always"
         && (schedule.start.is_some()
             || schedule.end.is_some()
             || schedule.start_minutes.is_some()
@@ -489,8 +691,16 @@ fn schedule_active_at(
         "range"
     } else {
         schedule.mode.as_str()
-    };
-    match mode {
+    }
+}
+
+fn schedule_active_at(
+    schedule: &ModelMappingSchedule,
+    timestamp_ms: i64,
+    day: u8,
+    minutes: u16,
+) -> bool {
+    match schedule_mode(schedule) {
         "range" => {
             schedule.start_at.is_none_or(|start| timestamp_ms >= start)
                 && schedule.end_at.is_none_or(|end| timestamp_ms <= end)
@@ -783,6 +993,25 @@ fn budget_to_effort(budget: u32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_zero_weight_local_targets_are_ignored_for_claude_scheduling() {
+        let mut rule = ModelMappingRule {
+            kind: "loadbalance".into(),
+            source_models: vec!["claude-opus*".into()],
+            target_models: vec!["kiro/claude-sonnet-5".into(), "kiro/gpt-5.6-terra".into()],
+            weights: Some(vec![1, 0]),
+            ..Default::default()
+        };
+        assert!(maps_claude(&rule, "claude-opus-5"));
+        assert!(can_map_claude(&rule));
+        rule.weights = Some(vec![1, 1]);
+        assert!(!maps_claude(&rule, "claude-opus-5"));
+        rule.weights = Some(vec![1, 0]);
+        rule.target_models[1] = "copilot/gpt-test".into();
+        assert!(!maps_claude(&rule, "claude-opus-5"));
+        assert!(!can_map_claude(&rule));
+    }
 
     #[test]
     fn wildcard_match_is_anchored() {

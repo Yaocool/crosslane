@@ -1,6 +1,10 @@
 //! Built-in model catalog used only while per-account discovery is unavailable.
 
 use crosslane_core::account::SubscriptionKind;
+use crosslane_core::config::FailoverConfig;
+use crosslane_translate::model::{
+    resolve_model_alias, strip_discovery_prefix, ModelMappingContext,
+};
 
 use crate::ModelInfo;
 
@@ -54,6 +58,138 @@ const fn static_model(
         rate_multiplier,
         free_tier,
     }
+}
+
+/// Concrete names for cold-start discovery and known aliases only. A new
+/// Claude ID can match the capacity rule before this snapshot is updated.
+pub fn static_claude_ids() -> &'static [String] {
+    static IDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        STATIC_MODEL_CATALOG
+            .iter()
+            .filter(|m| m.id.starts_with("claude-"))
+            .map(|m| m.id.to_owned())
+            .collect()
+    })
+}
+
+pub fn failover_source(rule: &FailoverConfig, model: &str) -> Option<String> {
+    if !rule.claude_wildcard() {
+        return resolve_model_alias(model, &rule.source_models);
+    }
+    resolve_model_alias(model, static_claude_ids()).or_else(|| {
+        let lower = model.to_ascii_lowercase();
+        let local = lower.strip_prefix("anthropic.").unwrap_or(&lower);
+        rule.matches_source(local).then(|| local.to_owned())
+    })
+}
+
+/// Automatic overrides are compiled in stable priority order, default last.
+/// Selection never depends on target health or permission: a blocked winner
+/// cannot silently be replaced by the next rule.
+pub fn selected_failover<'a>(
+    cfg: &'a crosslane_core::config::UntaggedConfig,
+    model: &str,
+    ctx: crosslane_translate::model::ModelMappingContext<'_>,
+) -> Option<(&'a FailoverConfig, String)> {
+    cfg.claude.failover.iter().find_map(|r| {
+        let id = failover_source(r, model)?;
+        crosslane_translate::model::failover_matches(r, &id, ctx).then_some((r, id))
+    })
+}
+
+/// Explicit Claude primaries are also known on a cold start, before any
+/// upstream has advertised them. Use only selectable, in-scope targets.
+pub fn mapped_claude_targets<'a>(
+    mappings: &'a [crosslane_core::config::ModelMappingRule],
+    context: crosslane_translate::model::ModelMappingContext<'a>,
+) -> impl Iterator<Item = &'a str> {
+    use crosslane_translate::model::{can_map_claude, mapping_scope_matches, selectable_targets};
+    mappings
+        .iter()
+        .filter(move |map| mapping_scope_matches(map, context) && can_map_claude(map))
+        .flat_map(selectable_targets)
+        .filter(|id| !id.contains('*'))
+        .map(|id| strip_discovery_prefix(id.strip_prefix("kiro/").unwrap_or(id)))
+}
+
+/// A restricted key may already allow a newer model on a Terra-only
+/// installation. Concrete candidates never grant account or model access.
+pub fn failover_candidates<'a>(
+    rule: &'a FailoverConfig,
+    allowed: &'a [String],
+) -> impl Iterator<Item = &'a str> {
+    let wildcard = rule.claude_wildcard();
+    let sources = if wildcard {
+        static_claude_ids()
+    } else {
+        &rule.source_models
+    };
+    // An exact operator selector is also an explicit source. A glob
+    // can filter these candidates, but can never introduce a model ID.
+    let explicit = rule.selector.iter().flat_map(|m| &m.source_models);
+    sources
+        .iter()
+        .map(String::as_str)
+        .chain(allowed.iter().chain(explicit).filter_map(move |pattern| {
+            let id = strip_discovery_prefix(pattern.strip_prefix("kiro/").unwrap_or(pattern));
+            (wildcard && rule.matches_source(id)).then_some(id)
+        }))
+        .filter(move |source| {
+            rule.selector.as_ref().is_none_or(|m| {
+                m.source_models.iter().any(|pattern| {
+                    crosslane_translate::model::fallback_pattern_matches(pattern, source)
+                })
+            })
+        })
+}
+
+/// Activation and CLI validation must consider the same configured primaries.
+/// A mapped-only target does not imply a new, publicly callable model.
+pub fn activation_candidates<'a>(
+    config: &'a crosslane_core::config::Config,
+    rule: &'a FailoverConfig,
+    allowed: &'a [String],
+    scope: ModelMappingContext<'a>,
+) -> impl Iterator<Item = &'a str> {
+    use crosslane_translate::model::{
+        failover_matches, first_routing_mapping, maps_claude, model_glob_matches,
+        selectable_targets,
+    };
+    let direct = failover_candidates(rule, allowed).filter(move |source| {
+        !rule.automatic || first_routing_mapping(source, config, scope, true, true).is_none()
+    });
+    // A candidate may be known only through a rewrite. Verify the *input*
+    // before admitting its winning targets, and never map a target twice.
+    let sources = static_claude_ids()
+        .iter()
+        .chain(allowed)
+        .chain(&rule.source_models)
+        .chain(config.model_mapping.iter().flat_map(|m| &m.source_models));
+    let mut seen = std::collections::HashSet::new();
+    let mapped = sources
+        .take_while(move |_| rule.automatic)
+        .filter_map(move |source| {
+            let source = source.strip_prefix("kiro/").unwrap_or(source);
+            let local = strip_discovery_prefix(source);
+            if local.contains('*')
+                || config.is_model_disabled(local)
+                || !allowed.is_empty()
+                    && !allowed.iter().any(|p| {
+                        model_glob_matches(p, local)
+                            || model_glob_matches(p, &format!("kiro/{local}"))
+                    })
+            {
+                return None;
+            }
+            let index = first_routing_mapping(source, config, scope, true, true)?;
+            let map = &config.model_mapping[index];
+            (maps_claude(map, source) && seen.insert(index)).then_some(map)
+        })
+        .flat_map(selectable_targets)
+        .map(|id| strip_discovery_prefix(id.strip_prefix("kiro/").unwrap_or(id)))
+        .filter(move |id| failover_matches(rule, id, scope));
+    direct.chain(mapped)
 }
 
 pub fn static_models() -> Vec<ModelInfo> {
@@ -151,6 +287,85 @@ fn normalize_model(model: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_capacity_policy_also_covers_models_outside_the_static_catalog() {
+        let policy = crosslane_core::config::CapacityFailoverConfig::default();
+        let rule = FailoverConfig {
+            automatic: true,
+            source_models: policy.source_models.clone(),
+            ..Default::default()
+        };
+        let catalog = STATIC_MODEL_CATALOG
+            .iter()
+            .filter(|m| m.id.starts_with("claude-"));
+        let target = STATIC_MODEL_CATALOG
+            .iter()
+            .find(|m| m.id == policy.target_model)
+            .unwrap();
+        assert_eq!(policy.source_models, ["claude*"]);
+        assert_eq!(
+            failover_source(&rule, "anthropic.claude-opus-4-6").as_deref(),
+            Some("claude-opus-4.6")
+        );
+        assert_eq!(
+            failover_source(&rule, "claude-future-7").as_deref(),
+            Some("claude-future-7")
+        );
+        for id in ["auto", "claude*", "gpt-5.6-terra", "other/claude-opus-5"] {
+            assert_eq!(failover_source(&rule, id), None);
+        }
+        for model in catalog {
+            assert_eq!(failover_source(&rule, model.id).as_deref(), Some(model.id));
+            assert!(target.rate_multiplier / model.rate_multiplier <= policy.max_cost_ratio);
+        }
+    }
+
+    #[test]
+    fn activation_uses_local_ids_and_only_enabled_in_scope_weighted_targets() {
+        use crosslane_core::config::{Config, ModelMappingRule};
+        let mut config = Config::default();
+        let mut map = ModelMappingRule {
+            name: "weighted".into(),
+            kind: "loadbalance".into(),
+            source_models: vec!["claude-opus*".into()],
+            target_models: vec!["kiro/claude-next-2".into(), "claude-next-3".into()],
+            weights: Some(vec![1, 0]),
+            service_ids: vec!["svc".into()],
+            ..Default::default()
+        };
+        config.model_mapping.push(map.clone());
+        map.enabled = false;
+        map.target_models[0] = "claude-next-disabled".into();
+        config.model_mapping.push(map);
+        let rule = FailoverConfig {
+            automatic: true,
+            enabled: true,
+            service_ids: vec!["svc".into(), "other".into()],
+            api_key_ids: vec!["ak".into()],
+            source_models: vec!["claude*".into()],
+            selector: Some(Box::new(ModelMappingRule {
+                kind: "fallback".into(),
+                source_models: vec!["anthropic.claude-next-1".into(), "claude-next*".into()],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        for service in ["svc", "other"] {
+            let context = ModelMappingContext {
+                provider_id: "kiro",
+                service_id: Some(service),
+                api_key_id: Some("ak"),
+                remaining_percent: None,
+            };
+            let ids = activation_candidates(&config, &rule, &[], context).collect::<Vec<_>>();
+            if service == "svc" {
+                assert_eq!(ids, ["claude-next-1", "claude-next-2"]);
+            } else {
+                assert_eq!(ids, ["claude-next-1"]);
+            }
+        }
+    }
 
     #[test]
     fn free_tier_matrix_covers_premium_non_opus_models() {
