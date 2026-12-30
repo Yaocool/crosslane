@@ -370,7 +370,13 @@ impl Live {
             if input.free == 0 && input.source_wait_ms == Some(0) {
                 input.source_wait_ms = None;
             }
-            input.burst_ready = plan.normal.iter().any(|c| c.burst && !c.last_resort);
+            input.burst_slots = plan
+                .normal
+                .iter()
+                .filter(|c| c.burst && !c.last_resort)
+                .map(|c| c.free)
+                .sum();
+            input.burst_ready = input.burst_slots > 0;
         }
     }
 
@@ -384,7 +390,12 @@ impl Live {
         let policy = Arc::clone(&self.policy);
         let cfg = policy.pool.untagged.as_ref();
         let id = next_id();
-        if let (Some(cfg), Some(input)) =
+        if req.route.transfer_blocked.is_some() && !req.route.auxiliary {
+            // A denied destination is never sampled as a target outage.
+            req.route
+                .root
+                .record_routing(plan.diagnosis(req, now, self.policy_generation, None));
+        } else if let (Some(cfg), Some(input)) =
             (cfg.filter(|cfg| cfg.executing()), plan.transfer.as_ref())
         {
             let decision = self.persistent.failover.evaluate(cfg, now, input);
@@ -392,6 +403,14 @@ impl Live {
             let priority = decision.remaining > plan.prior_scope
                 && decision.rule_remaining > plan.prior_rule
                 && decision.shared_remaining > plan.prior_transfers;
+            if !req.route.auxiliary && !input.background {
+                let mut route = plan.diagnosis(req, now, self.policy_generation, Some(&decision));
+                if decision.allowed && !priority {
+                    route["blocked_by"] = "earlier_waiter".into();
+                    route["decision"] = "waiting".into();
+                }
+                req.route.root.record_routing(route);
+            }
             if decision.allowed && priority {
                 for target in &plan.targets {
                     let decision =

@@ -8,7 +8,7 @@ use crosslane_core::config::{
 };
 use crosslane_core::model_policy::model_key;
 use crosslane_translate::model::{
-    first_mapping, mapping_scope_matches, model_glob_matches, resolve_model_alias,
+    first_routing_mapping, mapping_scope_matches, model_glob_matches, resolve_model_alias,
     ModelMappingContext,
 };
 use sha2::{Digest, Sha256};
@@ -40,10 +40,7 @@ pub(super) fn fingerprint(signature: &impl serde::Serialize) -> u64 {
 }
 
 pub(super) fn model_allowed(config: &Config, route: &RouteRequest, model: &str) -> bool {
-    let model = model
-        .get(..10)
-        .filter(|p| p.eq_ignore_ascii_case("anthropic."))
-        .map_or(model, |_| &model[10..]);
+    let model = crosslane_translate::model::strip_discovery_prefix(model);
     if model.is_empty() {
         return true;
     }
@@ -107,8 +104,14 @@ fn authorization(config: &Config, route: &RouteRequest) -> u64 {
     let mapping = if route.legacy_mapping.is_some() {
         let mut scope = context(route);
         scope.remaining_percent = route.legacy_credit;
-        first_mapping(local(&route.source), &config.model_mapping, scope, false)
-            .map(|index| &config.model_mapping[index])
+        first_routing_mapping(
+            local(&route.source),
+            config,
+            scope,
+            false,
+            route.capacity_routing,
+        )
+        .map(|index| &config.model_mapping[index])
     } else {
         route
             .mapping
@@ -268,6 +271,9 @@ impl Request {
         }
     }
     pub fn valid(&self, live: &Live) -> bool {
+        self.valid_for(live, false)
+    }
+    fn valid_for(&self, live: &Live, background: bool) -> bool {
         let config = &live.policy;
         let r = &self.route;
         if !r.root.authority_matches(|| r.permission_signature(config))
@@ -285,19 +291,62 @@ impl Request {
         if (r.mapping.is_some() || r.group.is_some() || r.failover.is_some()) && live.retiring() {
             return false;
         }
+        // The original ID set is intentionally frozen. A newly imported
+        // service member cannot be detected by checking that set alone.
+        // Revalidate both entry into and exit from automatic scheduling.
+        let mut capacity = r.capacity_routing;
+        if !r.auxiliary
+            && (r.capacity_eligible || capacity)
+            && live
+                .configured()
+                .is_some_and(|p| p.claude.failover.iter().any(|f| f.automatic))
+        {
+            if let Some(service) = config.proxy_service.iter().find(|s| s.id == r.service) {
+                capacity = live.service_fully_scheduled(service);
+                if r.failover.is_some() && !capacity {
+                    return false;
+                }
+            }
+        }
+        // A queued or reserved conditional path was selected only because
+        // no mapping won. A reload or newly active schedule can change that
+        // before the first send. Never commit the stale fallback.
+        if r.capacity_routing
+            && r.failover.is_some()
+            && !background
+            && r.mapped_primary.is_none()
+            && first_routing_mapping(local(&r.source), config, context(r), true, true).is_some()
+        {
+            return false;
+        }
+        if r.capacity_routing && r.failover.is_some() && !r.auxiliary {
+            let Some(policy) = live.configured() else {
+                return false;
+            };
+            if crosslane_kiro::catalog::selected_failover(policy, &self.model, context(r))
+                .is_none_or(|(f, _)| Some(&f.name) != r.failover.as_ref())
+            {
+                return false;
+            }
+        }
         if let Some(name) = &r.legacy_mapping {
             let mut scope = context(r);
             scope.remaining_percent = r.legacy_credit;
-            let Some(index) = first_mapping(
-                local(&r.source),
-                &config.model_mapping,
-                scope,
-                live.enforcing(),
-            ) else {
+            let Some(index) =
+                first_routing_mapping(local(&r.source), config, scope, live.enforcing(), capacity)
+            else {
                 return false;
             };
             let rule = &config.model_mapping[index];
             if rule.target_account_group.is_some()
+                || r.mapped_primary.as_ref().is_some_and(|mapped| {
+                    !crosslane_translate::model::maps_claude(rule, &r.source)
+                        || !equivalent(mapped, &self.model)
+                        || !rule.target_models.iter().enumerate().any(|(i, m)| {
+                            equivalent(local(m), mapped)
+                                && rule.weights.as_ref().and_then(|w| w.get(i)) != Some(&0)
+                        })
+                })
                 || &rule.name != name
                 || !r.root.mapping_unchanged(fingerprint(rule))
             {
@@ -306,7 +355,7 @@ impl Request {
         }
         if let Some(name) = &r.mapping {
             let Some(index) =
-                first_mapping(local(&r.source), &config.model_mapping, context(r), true)
+                first_routing_mapping(local(&r.source), config, context(r), true, capacity)
             else {
                 return false;
             };
@@ -330,7 +379,7 @@ impl Request {
         let route = &self.route;
         if route.auxiliary
             || route.mapping.is_some()
-            || route.legacy_mapping.is_some()
+            || route.legacy_mapping.is_some() != route.mapped_primary.is_some()
             || route.group.is_some()
             || route.service.is_empty()
             || route.key.is_empty()
@@ -345,23 +394,32 @@ impl Request {
                 && r.name == *name
                 && r.service_ids.contains(&route.service)
                 && r.api_key_ids.contains(&route.key)
-                && r.source_models.contains(&self.model)
+                && r.matches_source(&self.model)
         })?;
-        if !equivalent(local(&route.source), &self.model)
-            || !model_allowed(config, route, &self.model)
+        if !equivalent(
+            route
+                .mapped_primary
+                .as_deref()
+                .unwrap_or_else(|| local(&route.source)),
+            &self.model,
+        ) || !model_allowed(config, route, &self.model)
         {
             return None;
         }
         let target = config.model_mapping.iter().find(|t| {
             t.name == rule.target_mapping
-                && t.target_account_group == Some(AccountGroup::NonClaude)
+                && (t.target_account_group == Some(AccountGroup::NonClaude)
+                    || (rule.selector.is_some() && t.kind == "fallback"))
                 && mapping_scope_matches(t, context(route))
                 && t.target_models.len() == 1
         })?;
         if !target.enabled
             || !route.root.failover_unchanged(name, fingerprint(rule))
             || !route.root.mapping_unchanged(fingerprint(target))
-            || !model_allowed(config, route, local(&target.target_models[0]))
+            // A blocked request can still collect source-only evidence. It
+            // never gets a target candidate, permission, or background grant.
+            || (!model_allowed(config, route, local(&target.target_models[0])) &&
+                !(rule.automatic && route.target.is_none() && route.transfer_blocked.is_some()))
         {
             return None;
         }
@@ -520,7 +578,7 @@ impl Live {
         now: u64,
         mode: PlanMode,
     ) -> Result<Plan, PoolError> {
-        if !req.valid(self) {
+        if !req.valid_for(self, mode == PlanMode::Background) {
             return Err(PoolError::RouteChanged);
         }
         let background = mode == PlanMode::Background;
@@ -553,6 +611,8 @@ impl Live {
         let mut uncertain = false;
         let mut transferred = 0usize;
         let mut in_use = 0usize;
+        let mut primary_sent = 0;
+        let mut transfer_sent = 0;
         let mut own = HashMap::<&str, usize>::new();
         let rule = req.rule(self);
         // Source accounting is only needed for an authorized transfer rule.
@@ -561,8 +621,10 @@ impl Live {
             if req.demand_matches(&a.request) {
                 if a.transfer {
                     transferred += 1;
+                    transfer_sent += usize::from(a.sent_ms.is_some());
                 } else {
                     in_use += 1;
+                    primary_sent += usize::from(a.sent_ms.is_some());
                     // A loan becomes ordinary as soon as a normal slot
                     // frees up. A subsequent loan may be on the same identity.
                     if !a
@@ -582,7 +644,9 @@ impl Live {
         let mut identities = Vec::new();
         let mut target_ids = Vec::new();
         let mut global_targets = Vec::new();
-        let target = rule.map(|(_, map)| local(&map.target_models[0]));
+        let target = rule
+            .filter(|_| req.route.transfer_blocked.is_none())
+            .map(|(_, map)| local(&map.target_models[0]));
         let rotation = self.rotation();
         let jitter = || rand::random::<f64>() * 1e-10;
 
@@ -630,7 +694,7 @@ impl Live {
             if !authorized {
                 continue;
             }
-            if legacy {
+            if legacy && (row.enabled || !rule.is_some_and(|(rule, _)| rule.automatic)) {
                 mixed = true;
             }
             if !row.enabled {
@@ -963,7 +1027,11 @@ impl Live {
             stable = stable.min(rotation.sustainable_capacity(&req.model, &identities));
             let target = local(&map.target_models[0]);
             let scope_version = fingerprint(&(
-                req.auth,
+                if req.route.mapped_primary.is_some() {
+                    req.route.permission_signature(&self.policy)
+                } else {
+                    req.auth
+                },
                 &identities,
                 rule.name.as_str(),
                 &rule.source_models,
@@ -982,6 +1050,59 @@ impl Live {
                 });
             if !valid_scope || identities.iter().any(|key| self.reverify.contains(key)) {
                 proof.status = ProofStatus::Unknown;
+            }
+            let group_status = proof.status;
+            let mut model_status = ProofStatus::Unknown;
+            let mut known_model = !rule.claude_wildcard();
+            if rule.automatic && valid_scope && group_status != ProofStatus::Unknown {
+                let exact = self.persistent.catalog.model_proof(
+                    &identities,
+                    &cfg.catalog,
+                    rule,
+                    now,
+                    &req.model,
+                );
+                let explicit = !rule.claude_wildcard()
+                    || req.route.mapped_primary.is_some()
+                    || (background
+                        && crosslane_kiro::catalog::mapped_claude_targets(
+                            &self.policy.model_mapping,
+                            context(&req.route),
+                        )
+                        .any(|m| equivalent(m, &req.model)))
+                    || rule.selector.as_ref().is_some_and(|m| {
+                        m.source_models
+                            .iter()
+                            .any(|id| !id.contains('*') && equivalent(id, &req.model))
+                    })
+                    || self
+                        .policy
+                        .api_key
+                        .iter()
+                        .find(|k| k.id.as_ref() == Some(&req.route.key))
+                        .is_some_and(|k| {
+                            k.allowed_models
+                                .iter()
+                                .any(|id| !id.contains('*') && equivalent(local(id), &req.model))
+                        });
+                known_model |= exact.seen_claude || explicit;
+                model_status = exact.status;
+                if group_status == ProofStatus::Present {
+                    // Sibling positives cannot reopen a missing model's authority.
+                    // An invented ID is never proof of a single-model outage.
+                    proof = exact;
+                    if proof.status != ProofStatus::Present && !proof.seen_claude && !explicit {
+                        proof.status = ProofStatus::Unknown;
+                        model_status = ProofStatus::Unknown;
+                    }
+                } else if !exact.seen_claude
+                    && !explicit
+                    && !crosslane_kiro::catalog::static_claude_ids()
+                        .iter()
+                        .any(|id| equivalent(id, &req.model))
+                {
+                    proof.status = ProofStatus::Unknown;
+                }
             }
             let waiting = self
                 .queue
@@ -1026,6 +1147,7 @@ impl Live {
             let fresh = usize::from(!background && !current_already_counted);
             let eligible = !background
                 && valid_scope
+                && req.route.transfer_blocked.is_none()
                 && rule.approved_quality().is_some()
                 && req
                     .route
@@ -1041,19 +1163,53 @@ impl Live {
                     .path_allowed(target, Some(AccountGroup::NonClaude), true, false);
             let demand = in_use + transferred + pending + fresh;
             let temporary = in_use.saturating_sub(same_ordinary);
+            let deadlines =
+                self.persistent
+                    .catalog
+                    .evidence_deadlines(&identities, &cfg.catalog, now);
+            let next_catalog_check_ms = proof
+                .pending_since_ms
+                .map(|t| t.saturating_add(rule.absence_recheck_seconds.saturating_mul(1000)))
+                .or_else(|| deadlines.map(|(_, refresh)| refresh));
             let input = TransferInput {
                 background,
                 attempt: req.attempt(""),
                 rule: rule.name.clone(),
-                authorized_sources: rule
-                    .source_models
-                    .iter()
-                    .filter(|m| model_allowed(&self.policy, &req.route, m))
-                    .cloned()
-                    .collect(),
+                // A changing catalog must not change the scope version or
+                // reset another model's incident. Request::rule checks both
+                // ends against the actual service/key for every model.
+                authorized_sources: if rule.automatic && !rule.claude_wildcard() {
+                    vec![req.model.clone()]
+                } else if rule.claude_wildcard() {
+                    Vec::new()
+                } else {
+                    rule.source_models
+                        .iter()
+                        .filter(|m| model_allowed(&self.policy, &req.route, m))
+                        .cloned()
+                        .collect()
+                },
                 target: target.to_owned(),
                 scope_version,
                 proof,
+                group_status,
+                model_status,
+                valid_scope,
+                known_model,
+                verified_source,
+                queued: pending,
+                primary_sent,
+                transfer_sent,
+                primary_reserved: in_use - primary_sent,
+                transfer_reserved: transferred - transfer_sent,
+                burst_slots: result
+                    .normal
+                    .iter()
+                    .filter(|r| r.burst && !r.last_resort)
+                    .map(|r| r.free)
+                    .sum(),
+                next_catalog_check_ms,
+                catalog_valid_until_ms: deadlines.map(|(expires, _)| expires),
                 eligible,
                 arrived_ms: req.route.root.arrived_ms,
                 target_identities: target_ids,
@@ -1121,6 +1277,7 @@ impl Live {
             service: service.into(),
             key: key.into(),
             source: model.into(),
+            capacity_routing: rule.automatic,
             failover: Some(rule.name.clone()),
             root: super::RequestBudget::new(),
             ..Default::default()
@@ -1137,19 +1294,46 @@ impl Live {
         rows: &Inventory,
         rule: &FailoverConfig,
     ) -> bool {
-        rule.service_ids.iter().any(|service| {
-            rule.api_key_ids.iter().any(|key| {
-                rule.source_models.iter().any(|model| {
-                    self.transfer_snapshot(now, rows, rule, service, key, model)
-                        .is_some_and(|input| {
-                            input.proof.status == ProofStatus::Absent
-                                && rows.iter().any(|row| {
-                                    row.ready() && input.target_identities.contains(&row.key)
+        self.policy
+            .proxy_service
+            .iter()
+            .filter(|s| s.enabled && rule.service_ids.contains(&s.id))
+            .any(|service| {
+                service
+                    .api_key_ids
+                    .iter()
+                    .filter(|key| rule.api_key_ids.contains(key))
+                    .any(|key| {
+                        let allowed = self
+                            .policy
+                            .api_key
+                            .iter()
+                            .find(|k| k.id.as_ref() == Some(key))
+                            .map_or(&[][..], |k| k.allowed_models.as_slice());
+                        let scope = ModelMappingContext {
+                            provider_id: "kiro",
+                            service_id: Some(&service.id),
+                            api_key_id: Some(key),
+                            remaining_percent: None,
+                        };
+                        crosslane_kiro::catalog::activation_candidates(
+                            &self.policy,
+                            rule,
+                            allowed,
+                            scope,
+                        )
+                        .any(|model| {
+                            self.transfer_snapshot(now, rows, rule, &service.id, key, model)
+                                .is_some_and(|input| {
+                                    input.proof.status == ProofStatus::Absent
+                                        && rows.iter().any(|row| {
+                                            row.ready()
+                                                && input.target_identities.contains(&row.key)
+                                        })
                                 })
                         })
-                })
+                    })
             })
-        })
     }
 
     pub(super) fn refresh_transfers(&mut self, now: u64, rows: &Inventory) {
@@ -1158,32 +1342,52 @@ impl Live {
             return;
         };
         for rule in cfg.claude.failover.iter().filter(|rule| rule.enabled) {
-            for service in &rule.service_ids {
-                for key in &rule.api_key_ids {
-                    let mut valid = false;
-                    let bound = policy
-                        .proxy_service
-                        .iter()
-                        .any(|s| s.id == *service && s.enabled && s.api_key_ids.contains(key));
-                    for model in rule.source_models.iter().filter(|_| bound) {
-                        let Some(input) =
-                            self.transfer_snapshot(now, rows, rule, service, key, model)
-                        else {
-                            continue;
-                        };
-                        valid = true;
-                        if cfg.mode == UntaggedMode::Observe {
-                            self.shadow_failover.simulate(cfg, now, &input);
-                        } else {
-                            self.persistent.failover.evaluate(cfg, now, &input);
-                        }
+            let tracked = rule
+                .automatic
+                .then(|| self.persistent.failover.tracked_bindings(&rule.name));
+            let mut refresh = |service: &str, key: &str, models: &[String]| {
+                let bound = policy.proxy_service.iter().any(|s| {
+                    s.id == service && s.enabled && s.api_key_ids.iter().any(|id| id == key)
+                });
+                let mut valid = false;
+                for model in models.iter().filter(|_| bound) {
+                    let Some(input) = self.transfer_snapshot(now, rows, rule, service, key, model)
+                    else {
+                        continue;
+                    };
+                    valid = true;
+                    if cfg.mode == UntaggedMode::Observe {
+                        self.shadow_failover.simulate(cfg, now, &input);
+                    } else {
+                        self.persistent.failover.evaluate(cfg, now, &input);
                     }
-                    if !valid {
-                        self.persistent
-                            .failover
-                            .invalidate_scope(now, service, key, &rule.name);
-                        self.shadow_failover
-                            .invalidate_scope(now, service, key, &rule.name);
+                }
+                if !valid && rule.automatic {
+                    for model in models {
+                        self.persistent.failover.invalidate_binding(
+                            now,
+                            service,
+                            key,
+                            &rule.name,
+                            Some(model),
+                        );
+                    }
+                } else if !valid {
+                    self.persistent
+                        .failover
+                        .invalidate_scope(now, service, key, &rule.name);
+                    self.shadow_failover
+                        .invalidate_scope(now, service, key, &rule.name);
+                }
+            };
+            if let Some(bindings) = tracked {
+                for (service, key, models) in bindings {
+                    refresh(&service, &key, &models);
+                }
+            } else {
+                for service in &rule.service_ids {
+                    for key in &rule.api_key_ids {
+                        refresh(service, key, &rule.source_models);
                     }
                 }
             }

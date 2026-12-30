@@ -33,6 +33,7 @@ struct State {
     guarded: bool,
     mapping_versions: HashSet<u64>,
     failover_versions: HashMap<String, u64>,
+    routing: Option<serde_json::Value>,
 }
 
 impl State {
@@ -121,6 +122,80 @@ impl RequestBudget {
             id: next_id(),
             arrived_ms: scheduling_time_ms(),
             state: Arc::new(Mutex::new(State::default())),
+        }
+    }
+
+    pub fn current_routing() -> Option<serde_json::Value> {
+        CURRENT.try_with(Self::routing).ok().flatten()
+    }
+
+    pub fn routing(&self) -> Option<serde_json::Value> {
+        lock(&self.state).routing.clone()
+    }
+
+    pub fn record_routing(&self, mut routing: serde_json::Value) {
+        let mut state = lock(&self.state);
+        if state.locked_model.is_none()
+            && state
+                .routing
+                .as_ref()
+                .is_none_or(|r| r["sent_model"].is_null())
+            && routing.is_object()
+        {
+            if let Some(initial) = &state.routing {
+                for key in [
+                    "input_model",
+                    "direct",
+                    "fallback_source",
+                    "policy_generation",
+                    "blocked_by",
+                ] {
+                    if (key == "input_model" || routing[key].is_null())
+                        && !initial[key].is_null()
+                        && (key != "blocked_by" || routing["decision"] == "blocked")
+                    {
+                        routing[key] = initial[key].clone();
+                    }
+                }
+            }
+            routing["kind"] = "request".into();
+            state.routing = Some(routing);
+        }
+    }
+
+    pub fn record_credit_mapping(&self, rule: &ModelMappingRule, source: &str, model: &str) {
+        let mut state = lock(&self.state);
+        if state.locked_model.is_some()
+            || state
+                .routing
+                .as_ref()
+                .is_some_and(|r| !r["sent_model"].is_null())
+        {
+            return;
+        }
+        if rule.kind == "direct" && state.routing.is_none() {
+            state.routing = Some(serde_json::json!({
+                "kind":"request", "input_model":source,"sampled_at_ms":scheduling_time_ms()
+            }));
+        }
+        if let Some(route) = &mut state.routing {
+            for key in [
+                "fallback_rule",
+                "fallback_source",
+                "fallback_model",
+                "trigger",
+                "blocked_by",
+                "capacity",
+                "history",
+                "evidence",
+            ] {
+                route[key] = serde_json::Value::Null;
+            }
+            route["decision"] = "selected".into();
+            route["reason"] = "credit_condition".into();
+            route["direct"] = (rule.kind == "direct").into();
+            route["mapping_rule"] = rule.name.clone().into();
+            route["scheduled_model"] = model.into();
         }
     }
 
@@ -311,6 +386,44 @@ impl RequestBudget {
         path_allowed(&state, model, group, transfer, auxiliary)
     }
 
+    /// A legacy lease may resolve its model after account selection. Keep
+    /// diagnostics separate from the scheduler's model and retry locks.
+    pub fn record_legacy_send(&self, model: &str) {
+        Self::record_send(&mut lock(&self.state), model, false);
+    }
+
+    fn record_send(state: &mut State, model: &str, transfer: bool) {
+        if let Some(route) = &mut state.routing {
+            let at = scheduling_time_ms();
+            route["attempts"] = route["attempts"]
+                .as_u64()
+                .unwrap_or_default()
+                .saturating_add(1)
+                .into();
+            if !route["sends"].is_array() {
+                route["sends"] = serde_json::json!([]);
+            }
+            let sends = route["sends"].as_array_mut().unwrap();
+            if sends.len() < 32 {
+                sends.push(serde_json::json!({"model":model,"sent_ms":at}));
+            } else {
+                route["truncated"] = true.into();
+            }
+            if route["sent_model"].is_null() {
+                route["sent_model"] = model.into();
+                route["sent_ms"] = at.into();
+                route["decision"] = if transfer {
+                    "transfer"
+                } else if route["direct"] == true {
+                    "direct"
+                } else {
+                    "primary"
+                }
+                .into();
+            }
+        }
+    }
+
     /// Check, consume the scheduler reservation, then make the choice final.
     /// Scheduler lock must always precede the root lock, never the reverse.
     pub(super) fn commit(
@@ -328,6 +441,9 @@ impl RequestBudget {
             || !authorize()
         {
             return false;
+        }
+        if !auxiliary {
+            Self::record_send(&mut state, model, transfer);
         }
         state.committed = true;
         if !auxiliary {
@@ -399,9 +515,23 @@ pub struct RouteRequest {
     /// Capture the matcher used for authorization, not only the chosen model.
     pub legacy_mapping: Option<String>,
     pub legacy_credit: Option<f64>,
+    /// Preserve the initial Claude-first mapping decision on revalidation.
+    pub capacity_routing: bool,
+    /// This request could use automatic routing if the service became fully
+    /// managed. An unqualified multi-provider request never opts into it.
+    pub capacity_eligible: bool,
+    /// Exact Claude primary after the one ordinary rewrite. The source
+    /// remains the client input for authorization and mapping revalidation.
+    pub mapped_primary: Option<String>,
+    /// An ordinary request can still match a credit condition once its
+    /// primary account is known. Never override a strict or transferred route.
+    pub allow_capacity_credit_override: bool,
     pub failover: Option<String>,
     pub target: Option<String>,
+    pub transfer_blocked: Option<&'static str>,
     pub class: String,
+    /// Retain the client's constraint for direct rules chosen after account selection.
+    pub require_original: bool,
     /// Exact aliases are allowed, substituting a sibling version is not.
     pub exact_model: bool,
     pub streaming: bool,
@@ -411,8 +541,24 @@ pub struct RouteRequest {
     pub root: RequestBudget,
 }
 
+impl RouteRequest {
+    /// An account-specific mapping needs a fresh permit for the same account.
+    /// Do not carry the previous conditional transfer into that reservation.
+    pub fn bind_credit_mapping(&mut self, name: &str, remaining: Option<f64>) {
+        self.legacy_mapping = Some(name.to_owned());
+        self.legacy_credit = remaining;
+        self.allow_capacity_credit_override = false;
+        self.mapped_primary = None;
+        self.failover = None;
+        self.target = None;
+        self.transfer_blocked = None;
+    }
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct RoutePreview {
+    #[serde(skip)]
+    pub diagnostics: Option<serde_json::Value>,
     pub model: String,
     pub group: Option<AccountGroup>,
     pub absent: bool,
@@ -455,4 +601,16 @@ pub enum LeaseOutcome {
     Region {
         retry_after_ms: u64,
     },
+}
+
+/// Counterfactuals live only on the read-only inspection API.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteScenario {
+    #[default]
+    Current,
+    Shortage,
+    ModelAbsent,
+    GroupAbsent,
+    Recovered,
 }

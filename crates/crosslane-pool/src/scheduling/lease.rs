@@ -311,7 +311,9 @@ impl Live {
         let group = a.group;
         let token = super::inventory::token_fingerprint(account);
         let mut attempt = req.attempt(&a.identity);
-        if !transfer {
+        // Use the scheduled ID for policy history and retry accounting.
+        // An exact wire alias is still recorded separately on the lease.
+        if !transfer && req.route.failover.is_none() {
             attempt.model.clone_from(&model);
         }
         let policy = Arc::clone(&self.policy);

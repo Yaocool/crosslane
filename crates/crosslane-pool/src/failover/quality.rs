@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 
-const MAX_CLASSES: usize = 256;
+pub(super) const MAX_CLASSES: usize = 256;
 const MAX_TOTAL_SAMPLES: usize = 65_536;
 // Retain a full five-minute window at 100 requests/s in a single class.
 // The maximum configured *minimum* sample count is not a retention limit.

@@ -140,16 +140,42 @@ pub struct Catalog {
     entries: BTreeMap<String, Entry>,
 }
 
+const MAX_SEEN_MODELS: usize = 256;
+
 fn restore_entries<'de, D>(deserializer: D) -> Result<BTreeMap<String, Entry>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let mut entries = BTreeMap::<String, Entry>::deserialize(deserializer)?;
-    for entry in entries
-        .values_mut()
-        .filter(|entry| entry.seen_auto.is_none())
-    {
-        entry.upgrade_auto_evidence();
+    for entry in entries.values_mut() {
+        if entry.seen_auto.is_none() {
+            entry.upgrade_auto_evidence();
+        }
+        // Pre-v9 checkpoints did not retain exact-model negative rounds.
+        // Seed only a trusted positive. Never reinterpret a group scan as
+        // an extra completed model round after an upgrade.
+        if let Some(snapshot) = entry
+            .verified
+            .as_ref()
+            .filter(|v| v.status == CatalogStatus::Claude)
+        {
+            for id in snapshot
+                .models
+                .iter()
+                .filter(|id| is_claude(id))
+                .take(MAX_SEEN_MODELS)
+            {
+                let key = model_key(id);
+                entry
+                    .seen_models
+                    .entry(key.clone())
+                    .or_insert(snapshot.finished_ms);
+                entry
+                    .positive_since
+                    .entry(key)
+                    .or_insert(snapshot.finished_ms);
+            }
+        }
     }
     Ok(entries)
 }
@@ -166,6 +192,10 @@ struct Entry {
     /// This protects an identity without inventing a named Claude observation.
     #[serde(default)]
     seen_auto: Option<bool>,
+    /// Display candidates during an outage only. Never used to prove
+    /// availability, absence, or permission to select this account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    last_claude_ids: Vec<String>,
     verified: Option<Verified>,
     release: Release,
     /// A network outage breaks an in-progress pair. A pair already complete
@@ -173,6 +203,15 @@ struct Entry {
     interruption: u64,
     invalid: bool,
     negatives: VecDeque<Negative>,
+    // One compact history per identity, never per client-supplied model.
+    // A complete scan is negative for a model only if it started after
+    // the last observation of that exact canonical ID.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    scans: VecDeque<Negative>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    seen_models: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    positive_since: BTreeMap<String, u64>,
     generation_results: BTreeMap<String, GenerationResult>,
 }
 
@@ -325,6 +364,25 @@ impl Release {
 }
 
 impl Entry {
+    fn observe_model(&mut self, key: String, at: u64) {
+        if !self.seen_models.contains_key(&key) && self.seen_models.len() >= MAX_SEEN_MODELS {
+            if let Some(old) = self
+                .seen_models
+                .iter()
+                .min_by_key(|(_, t)| **t)
+                .map(|(m, _)| m.clone())
+            {
+                self.seen_models.remove(&old);
+            }
+            // Forgetting a positive invalidates the scan history it fenced.
+            self.scans.clear();
+        }
+        self.seen_models
+            .entry(key)
+            .and_modify(|v| *v = (*v).max(at))
+            .or_insert(at);
+    }
+
     fn requires_confirmation(&self) -> bool {
         self.last_positive_ms.is_some() || self.seen_auto == Some(true)
     }
@@ -420,6 +478,10 @@ impl Entry {
 
     fn clear_evidence(&mut self) {
         self.verified = None;
+        self.last_claude_ids.clear();
+        self.scans.clear();
+        self.seen_models.clear();
+        self.positive_since.clear();
         self.negatives.clear();
         self.release = Release::default();
         self.first_positive_ms = None;
@@ -428,34 +490,26 @@ impl Entry {
         }
     }
 
-    fn remember_negative(&mut self, observation: Negative) {
-        if self
-            .negatives
-            .iter()
-            .any(|old| old.round == observation.round)
-        {
+    fn remember(rounds: &mut VecDeque<Negative>, observation: Negative) {
+        if rounds.iter().any(|old| old.round == observation.round) {
             return;
         }
-        if self.negatives.len() >= MAX_ROUNDS {
+        if rounds.len() >= MAX_ROUNDS {
             // A service may refresh much faster than the required proof gap.
             // Preserve the oldest usable anchor plus the most recent scans
             // while thinning densely spaced intermediate observations.
-            let remove = if self.negatives[0].valid_until_ms <= observation.finished_ms
-                || self.negatives[0].interruption != observation.interruption
+            let remove = if rounds[0].valid_until_ms <= observation.finished_ms
+                || rounds[0].interruption != observation.interruption
             {
                 0
             } else {
-                (1..self.negatives.len() - 1)
-                    .min_by_key(|&i| {
-                        self.negatives[i + 1]
-                            .round
-                            .abs_diff(self.negatives[i - 1].round)
-                    })
+                (1..rounds.len() - 1)
+                    .min_by_key(|&i| rounds[i + 1].round.abs_diff(rounds[i - 1].round))
                     .unwrap_or(0)
             };
-            self.negatives.remove(remove);
+            rounds.remove(remove);
         }
-        self.negatives.push_back(observation);
+        rounds.push_back(observation);
     }
 
     fn apply(&mut self, cfg: &CatalogConfig, sample: CatalogSample) {
@@ -472,6 +526,7 @@ impl Entry {
                 // Incomplete pagination cannot prove absence. The last trusted
                 // individual snapshot can still serve within its own TTL.
                 self.negatives.clear();
+                self.scans.clear();
                 self.invalid = true;
                 return;
             }
@@ -513,8 +568,45 @@ impl Entry {
             (previous.status == CatalogStatus::Empty) != (status == CatalogStatus::Empty)
         }) {
             self.negatives.clear();
+            self.scans.clear();
         }
+        self.positive_since.retain(|key, _| {
+            status == CatalogStatus::Claude && sample.models.iter().any(|id| model_key(id) == *key)
+        });
+        let mut complete_model_scan = true;
         if status == CatalogStatus::Claude {
+            let current: Vec<_> = sample
+                .models
+                .iter()
+                .filter(|id| is_claude(id))
+                .take(MAX_SEEN_MODELS + 1)
+                .collect();
+            if current.len() > MAX_SEEN_MODELS {
+                // Never count a truncated scan as evidence of absence.
+                self.scans.clear();
+                complete_model_scan = false;
+            }
+            for id in current.iter().take(MAX_SEEN_MODELS) {
+                let key = model_key(id);
+                self.positive_since
+                    .entry(key.clone())
+                    .or_insert(sample.finished_ms);
+                self.observe_model(key, sample.finished_ms);
+            }
+            // Keep recently verified siblings discoverable while one of them
+            // is temporarily missing. Authorization is checked at listing time.
+            self.last_claude_ids
+                .retain(|id| self.seen_models.contains_key(&model_key(id)));
+            for id in current.into_iter().take(MAX_SEEN_MODELS) {
+                if !self
+                    .last_claude_ids
+                    .iter()
+                    .any(|old| model_key(old) == model_key(id))
+                {
+                    self.last_claude_ids.push(id.clone());
+                }
+            }
+            self.last_claude_ids.truncate(MAX_SEEN_MODELS);
             self.last_positive_ms = Some(sample.finished_ms);
             self.first_positive_ms.get_or_insert(sample.finished_ms);
         } else {
@@ -527,16 +619,40 @@ impl Entry {
         }
         if matches!(status, CatalogStatus::NonClaude | CatalogStatus::Empty) {
             if let Some(round) = sample.round {
-                self.remember_negative(Negative {
-                    round,
-                    interruption: self.interruption,
-                    started_ms: sample.started_ms,
-                    finished_ms: sample.finished_ms,
-                    valid_until_ms: deadline,
-                });
+                Self::remember(
+                    &mut self.negatives,
+                    Negative {
+                        round,
+                        interruption: self.interruption,
+                        started_ms: sample.started_ms,
+                        finished_ms: sample.finished_ms,
+                        valid_until_ms: deadline,
+                    },
+                );
             }
         } else {
             self.negatives.clear();
+        }
+        if complete_model_scan
+            && matches!(
+                status,
+                CatalogStatus::Claude | CatalogStatus::NonClaude | CatalogStatus::Empty
+            )
+        {
+            if let Some(round) = sample.round {
+                Self::remember(
+                    &mut self.scans,
+                    Negative {
+                        round,
+                        interruption: self.interruption,
+                        started_ms: sample.started_ms,
+                        finished_ms: sample.finished_ms,
+                        valid_until_ms: deadline,
+                    },
+                );
+            }
+        } else {
+            self.scans.clear();
         }
         self.verified = Some(Verified {
             started_ms: sample.started_ms,
@@ -549,6 +665,12 @@ impl Entry {
 }
 
 impl Catalog {
+    pub(crate) fn last_claude_ids(&self, id: &str) -> &[String] {
+        self.entries
+            .get(id)
+            .map_or(&[], |entry| &entry.last_claude_ids)
+    }
+
     /// Returns false for out-of-order results, replays or invalid timestamps.
     /// The caller must additionally check the account and credential generation.
     pub fn record(&mut self, id: &str, cfg: &CatalogConfig, mut sample: CatalogSample) -> bool {
@@ -778,6 +900,9 @@ impl Catalog {
             entry.generation = entry.generation.saturating_add(1);
         }
         record.last_success_ms = Some(now_ms);
+        if is_claude(model) {
+            entry.observe_model(model_key(model), now_ms);
+        }
     }
 
     /// D is the complete authorization set, *before* filtering on quota,
@@ -790,6 +915,49 @@ impl Catalog {
         rule: &FailoverConfig,
         now_ms: u64,
     ) -> Proof {
+        self.collect_proof(identities, cfg, rule, now_ms, None)
+    }
+
+    pub(crate) fn evidence_deadlines(
+        &self,
+        ids: &[String],
+        cfg: &CatalogConfig,
+        now: u64,
+    ) -> Option<(u64, u64)> {
+        // A partial inventory cannot establish freshness of the whole scope.
+        let mut expiry = u64::MAX;
+        let mut refresh = u64::MAX;
+        for id in ids {
+            let entry = self.entries.get(id)?;
+            if entry.invalid || entry.source != CatalogSource::Upstream {
+                return None;
+            }
+            let scan = entry.verified.as_ref().filter(|s| s.fresh(cfg, now))?;
+            expiry = expiry.min(scan.deadline(cfg));
+            refresh = refresh.min(scan.finished_ms.saturating_add(millis(cfg.refresh_seconds)));
+        }
+        (!ids.is_empty()).then_some((expiry, refresh))
+    }
+
+    pub(crate) fn model_proof(
+        &self,
+        identities: &[String],
+        cfg: &CatalogConfig,
+        rule: &FailoverConfig,
+        now_ms: u64,
+        model: &str,
+    ) -> Proof {
+        self.collect_proof(identities, cfg, rule, now_ms, Some(&model_key(model)))
+    }
+
+    fn collect_proof(
+        &self,
+        identities: &[String],
+        cfg: &CatalogConfig,
+        rule: &FailoverConfig,
+        now_ms: u64,
+        model: Option<&str>,
+    ) -> Proof {
         let ids = identities.iter().collect::<BTreeSet<_>>();
         let mut proof = Proof {
             scope_size: ids.len(),
@@ -800,11 +968,25 @@ impl Catalog {
             let Some(entry) = self.entries.get(id) else {
                 continue;
             };
-            proof.last_positive_ms = proof.last_positive_ms.max(entry.last_positive_ms);
+            let last = match model {
+                Some(key) => entry.seen_models.get(key).copied(),
+                None => entry.last_positive_ms,
+            };
+            proof.last_positive_ms = proof.last_positive_ms.max(last);
             let status = entry.status(cfg, now_ms);
-            if status == CatalogStatus::Claude {
+            let offered = model.is_none_or(|key| {
+                entry
+                    .verified
+                    .as_ref()
+                    .is_some_and(|v| v.models.iter().any(|id| model_key(id) == key))
+            });
+            if status == CatalogStatus::Claude && offered {
                 proof.status = ProofStatus::Present;
-                if let Some(first) = entry.first_positive_ms {
+                if let Some(first) = if let Some(key) = model {
+                    entry.positive_since.get(key).copied()
+                } else {
+                    entry.first_positive_ms
+                } {
                     proof.first_positive_ms =
                         Some(proof.first_positive_ms.unwrap_or(first).min(first));
                 }
@@ -816,6 +998,7 @@ impl Catalog {
                     | CatalogStatus::Pending
                     | CatalogStatus::Empty
             ) && !entry.invalid
+                && (model.is_none() || entry.source == CatalogSource::Upstream)
             {
                 proof.confirmed += 1;
                 members.push(entry);
@@ -838,15 +1021,21 @@ impl Catalog {
         let gap = millis(rule.absence_recheck_seconds);
         let anchor = members[0];
         let mut rounds = Vec::new();
-        for candidate in anchor.negatives.iter().rev() {
-            let Some(round) = Round::collect(&members, candidate.round, cfg) else {
+        let by_model = model.is_some();
+        for candidate in anchor.history(by_model).iter().rev() {
+            let Some(round) = Round::collect(&members, candidate.round, cfg, by_model) else {
                 continue;
             };
             if round.finished_ms > now_ms
                 || round.finished_ms.saturating_sub(round.started_ms) > max_span
                 || proof
                     .last_positive_ms
-                    .is_some_and(|last| last > round.started_ms)
+                    // The model history includes positive rounds too. A
+                    // zero-duration positive must not be counted as the
+                    // first negative when both timestamps have the same ms.
+                    .is_some_and(|last| {
+                        last > round.started_ms || (by_model && last == round.started_ms)
+                    })
             {
                 continue;
             }
@@ -889,6 +1078,16 @@ impl Catalog {
     }
 }
 
+impl Entry {
+    fn history(&self, by_model: bool) -> &VecDeque<Negative> {
+        if by_model {
+            &self.scans
+        } else {
+            &self.negatives
+        }
+    }
+}
+
 struct Round {
     started_ms: u64,
     finished_ms: u64,
@@ -897,7 +1096,12 @@ struct Round {
 }
 
 impl Round {
-    fn collect(members: &[&Entry], round_id: u64, cfg: &CatalogConfig) -> Option<Self> {
+    fn collect(
+        members: &[&Entry],
+        round_id: u64,
+        cfg: &CatalogConfig,
+        by_model: bool,
+    ) -> Option<Self> {
         let mut round = Self {
             started_ms: u64::MAX,
             finished_ms: 0,
@@ -906,7 +1110,7 @@ impl Round {
         };
         for member in members {
             let observation = member
-                .negatives
+                .history(by_model)
                 .iter()
                 .find(|item| item.round == round_id)?;
             round.started_ms = round.started_ms.min(observation.started_ms);

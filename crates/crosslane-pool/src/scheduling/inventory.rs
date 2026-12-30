@@ -894,27 +894,32 @@ impl Live {
         if report.covered || report.emergency && report.available > 0 {
             return Ok(());
         }
-        // A genuinely GPT-only installation can explicitly approve empty
-        // startup. A partial sweep or formerly Claude inventory cannot.
+        // The built-in policy also covers loss before activation. Require
+        // confirmed absence across the service and a ready, authorized target.
+        // Keep the original cold-start restriction for manual rules.
         let managed = rows
             .iter()
             .filter(|r| r.enabled && r.managed)
             .collect::<Vec<_>>();
         if managed
             .iter()
-            .all(|r| r.group() == Some(AccountGroup::NonClaude) && !r.catalog.seen_claude)
+            .all(|r| r.group() == Some(AccountGroup::NonClaude))
             && managed.iter().any(|r| r.ready())
         {
-            let next = cfg.pool.untagged.as_ref().expect("configured policy");
+            let next = preview.configured().expect("configured policy");
+            let cold_start = managed.iter().all(|r| !r.catalog.seen_claude);
             let empty = next.claude.failover.iter().any(|rule| {
                 rule.enabled
+                    && (cold_start || rule.automatic)
                     && rule.allow_empty_start
                     && rule.approved_quality().is_some()
                     && rule.when == crosslane_core::config::FailoverWhen::ClaudeGroupEmpty
                     && preview.empty_start_ready(now, &rows, rule)
             });
             if empty
-                || next.claude.baseline_concurrency == 0 && next.claude.prewarm_concurrency == 0
+                || cold_start
+                    && next.claude.baseline_concurrency == 0
+                    && next.claude.prewarm_concurrency == 0
             {
                 return Ok(());
             }

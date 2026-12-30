@@ -945,3 +945,301 @@ async fn a_new_explicit_tagged_member_cannot_take_the_last_untagged_only_grace()
     }
     req.finish(LeaseOutcome::Success);
 }
+
+fn capacity_defaults() -> Config {
+    let mut cfg = failover_config(4);
+    cfg.model_mapping.clear();
+    let policy = cfg.pool.untagged.as_mut().unwrap();
+    policy.claude.failover.clear();
+    policy.transfer_target.clear();
+    cfg.pool.capacity_failover.target_model = GPT.into();
+    cfg
+}
+
+fn default_transfer() -> RouteRequest {
+    RouteRequest {
+        failover: Some("kiro-claude-capacity".into()),
+        ..transfer(OPUS)
+    }
+}
+
+#[tokio::test]
+async fn capacity_grant_rechecks_new_mapping_before_sending() {
+    let mut cfg = capacity_defaults();
+    cfg.model_mapping
+        .push(crosslane_core::config::ModelMappingRule {
+            name: "old".into(),
+            source_models: vec!["claude*".into()],
+            target_models: vec![GPT.into()],
+            ..Default::default()
+        });
+    let (pool, accounts) = takeover(&cfg).await;
+    let route = RouteRequest {
+        capacity_routing: true,
+        ..default_transfer()
+    };
+    let lease = routed(&pool, &accounts, OPUS, &route).await.unwrap();
+    assert!(lease.transferred());
+    cfg.model_mapping
+        .push(crosslane_core::config::ModelMappingRule {
+            name: "new".into(),
+            source_models: vec![OPUS.into()],
+            target_models: vec![SONNET.into()],
+            priority: 10,
+            ..Default::default()
+        });
+    pool.apply_policy(&cfg);
+    assert!(
+        lease.commit().is_err(),
+        "an unsent grant cannot bypass a new mapping"
+    );
+}
+
+#[tokio::test]
+async fn automatic_capacity_starts_with_only_new_authorized_claude_models() {
+    let future = ["claude-opus-9.2", "claude-future-7"];
+    let mut cfg = capacity_defaults();
+    cfg.api_key[0].allowed_models = vec![future[0].into(), future[1].into(), GPT.into()];
+    let (pool, accounts) = takeover(&cfg).await;
+    pool.validate_policy(&cfg).unwrap();
+    for model in future {
+        let request = RouteRequest {
+            source: model.into(),
+            ..default_transfer()
+        };
+        let lease = routed(&pool, &accounts, model, &request).await.unwrap();
+        assert!(lease.transferred());
+    }
+    let denied = pool
+        .preview_route(OPUS, &all_ids(&accounts), &default_transfer())
+        .await;
+    assert!(!denied.transferred && !denied.visible, "{denied:?}");
+}
+
+#[tokio::test]
+async fn automatic_capacity_reactivation_retains_approval_while_waiting_for_new_evidence() {
+    let cfg = capacity_defaults();
+    let (pool, accounts) = takeover(&cfg).await;
+    let lease = routed(&pool, &accounts, OPUS, &default_transfer())
+        .await
+        .unwrap();
+    assert!(lease.transferred());
+    drop(lease);
+    let mut off = cfg.clone();
+    off.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Observe;
+    pool.apply_policy(&off);
+    pool.apply_policy(&cfg);
+    pool.reconcile_schedule().await;
+    assert!(
+        !pool
+            .preview_route(OPUS, &all_ids(&accounts), &default_transfer())
+            .await
+            .transferred
+    );
+    let mut live = lock(&pool.scheduler.live);
+    let now = scheduling_time_ms();
+    for at in [now + 1_000, now + 8_000] {
+        for a in &accounts {
+            let key = live.inventory[&a.id].key.clone();
+            assert!(live.persistent.catalog.record(
+                &key,
+                &cfg.pool.untagged.as_ref().unwrap().catalog,
+                CatalogSample::upstream(at - 1, at, vec![GPT.into()]).in_round(at)
+            ));
+        }
+    }
+    let request =
+        super::super::policy::Request::new(&live, OPUS, &default_transfer(), None, &HashSet::new());
+    let (preview, _) = live.preview(&request, now + 8_001);
+    assert!(preview.transferred, "{preview:?}");
+}
+
+#[tokio::test]
+async fn automatic_capacity_reload_persists_the_active_incident() {
+    let cfg = capacity_defaults();
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = vec![account("a")];
+    let pool = AccountPool::new_persistent(accounts.clone(), &cfg, dir.path()).unwrap();
+    let now = scheduling_time_ms();
+    for at in [now - 10_000, now - 10] {
+        sample(&pool, &accounts[0], &[GPT], at);
+    }
+    pool.reconcile_schedule().await;
+    let lease = routed(&pool, &accounts, OPUS, &default_transfer())
+        .await
+        .unwrap();
+    assert!(lease.transferred());
+    drop(lease);
+    lock(&pool.scheduler.live).changed();
+    pool.prepare_policy(&cfg).await.unwrap();
+    drop(pool);
+    let (_writer, read) = Store::open(dir.path(), false).unwrap();
+    let (_, state) = read.unwrap();
+    assert_eq!(
+        state.failover.snapshot(scheduling_time_ms()).scopes.len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn automatic_capacity_can_activate_after_confirmed_claude_loss() {
+    let cfg = capacity_defaults();
+    let mut observe = cfg.clone();
+    observe.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Observe;
+    let a = account("a");
+    let pool = AccountPool::new(vec![a.clone()], observe.pool.clone());
+    pool.apply_policy(&observe);
+    let now = scheduling_time_ms();
+    sample(&pool, &a, &[OPUS, GPT], now - 50_000);
+    sample(&pool, &a, &[GPT], now - 30_000);
+    pool.reconcile_schedule().await;
+    assert!(pool.validate_policy(&cfg).is_err());
+    sample(&pool, &a, &[GPT], now - 10);
+    pool.reconcile_schedule().await;
+    assert!(pool.validate_policy(&failover_config(4)).is_err());
+    pool.validate_policy(&cfg).unwrap();
+    pool.apply_policy(&cfg);
+    let lease = routed(&pool, &[a], OPUS, &default_transfer())
+        .await
+        .unwrap();
+    assert!(lease.transferred());
+}
+
+#[tokio::test]
+async fn automatic_capacity_uses_account_tags_for_selected_services() {
+    let mut cfg = capacity_defaults();
+    cfg.proxy_service[0].account_tag = Some(ServiceAccountTags::One("team".into()));
+    let policy = cfg.pool.untagged.as_mut().unwrap();
+    policy.scope = SchedulingScope::Selected;
+    policy.tags = vec!["prod".into()];
+    let a = tagged("shared", &["prod", "team"]);
+    let mut accounts = vec![a.clone(), tagged("outside", &["team"])];
+    let pool = AccountPool::new(accounts.clone(), cfg.pool.clone());
+    pool.apply_policy(&cfg);
+    assert!(!pool.service_fully_scheduled(&cfg.proxy_service[0]));
+    accounts[1].enabled = false;
+    pool.replace_accounts(accounts.clone()).await;
+    assert!(pool.service_fully_scheduled(&cfg.proxy_service[0]));
+    let now = scheduling_time_ms();
+    for at in [now - 10_000, now - 10] {
+        sample(&pool, &a, &[GPT], at);
+    }
+    pool.reconcile_schedule().await;
+    let lease = routed(&pool, &accounts, OPUS, &default_transfer())
+        .await
+        .unwrap();
+    assert!(lease.transferred());
+}
+
+#[tokio::test]
+async fn automatic_grant_rechecks_the_service_boundary_before_send() {
+    for transferred in [false, true] {
+        let mut cfg = capacity_defaults();
+        cfg.proxy_service[0].account_ids.push("outside".into());
+        cfg.model_mapping
+            .push(crosslane_core::config::ModelMappingRule {
+                name: "old".into(),
+                source_models: vec!["claude*".into()],
+                target_models: vec![GPT.into()],
+                ..Default::default()
+            });
+        let (pool, mut accounts) = if transferred {
+            takeover(&cfg).await
+        } else {
+            seeded(&cfg, 2, 1).await
+        };
+        let service = &cfg.proxy_service[0];
+        assert!(pool.service_fully_scheduled(service));
+        let route = RouteRequest {
+            capacity_routing: true,
+            ..default_transfer()
+        };
+        let lease = routed(&pool, &accounts, OPUS, &route).await.unwrap();
+        assert_eq!(lease.transferred(), transferred);
+        // A newly imported manual member is absent from the frozen request IDs.
+        accounts.push(tagged("outside", &["private"]));
+        pool.replace_accounts(accounts).await;
+        assert!(!pool.service_fully_scheduled(service));
+        assert_eq!(
+            lease.commit(),
+            Err(PoolError::RouteChanged),
+            "transfer={transferred}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_wildcard_is_rechecked_when_a_service_becomes_fully_managed() {
+    for eligible in [false, true] {
+        let mut cfg = capacity_defaults();
+        cfg.proxy_service[0].account_ids.push("outside".into());
+        cfg.model_mapping
+            .push(crosslane_core::config::ModelMappingRule {
+                name: "old".into(),
+                source_models: vec!["claude*".into()],
+                target_models: vec![GPT.into()],
+                ..Default::default()
+            });
+        let (pool, accounts) = seeded(&cfg, 2, 1).await;
+        let mut mixed = accounts.clone();
+        mixed.push(tagged("outside", &["private"]));
+        pool.replace_accounts(mixed).await;
+        let service = &cfg.proxy_service[0];
+        assert!(!pool.service_fully_scheduled(service));
+        let route = RouteRequest {
+            capacity_eligible: eligible,
+            legacy_mapping: Some("old".into()),
+            ..request("svc", OPUS)
+        };
+        let lease = routed(&pool, &accounts, GPT, &route).await.unwrap();
+        pool.replace_accounts(accounts).await;
+        assert!(pool.service_fully_scheduled(service));
+        if eligible {
+            assert_eq!(lease.commit(), Err(PoolError::RouteChanged));
+        } else {
+            lease.commit().unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn gpt_only_activation_requires_a_reachable_winning_mapping() {
+    use crosslane_core::config::ModelMappingRule;
+    let mut cfg = capacity_defaults();
+    cfg.model_mapping = vec![
+        ModelMappingRule {
+            name: "all-to-sonnet".into(),
+            source_models: vec!["claude*".into()],
+            target_models: vec![SONNET.into()],
+            ..Default::default()
+        },
+        ModelMappingRule {
+            name: "unavailable-backup".into(),
+            kind: "fallback".into(),
+            source_models: vec!["claude-sonnet*".into()],
+            target_models: vec!["gpt-5.6-terra".into()],
+            ..Default::default()
+        },
+        ModelMappingRule {
+            name: "shadowed".into(),
+            source_models: vec![OPUS.into()],
+            target_models: vec!["claude-next-7".into()],
+            priority: 1,
+            ..Default::default()
+        },
+    ];
+    let mut observe = cfg.clone();
+    observe.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Observe;
+    let (pool, _) = takeover(&observe).await;
+    assert!(
+        pool.validate_policy(&cfg).is_err(),
+        "no request can use the ready default target"
+    );
+    cfg.model_mapping[2].priority = -1;
+    pool.validate_policy(&cfg).unwrap();
+    cfg.api_key[0].allowed_models = vec!["claude-next*".into(), GPT.into()];
+    assert!(
+        pool.validate_policy(&cfg).is_err(),
+        "the only viable rewrite requires access to Opus"
+    );
+}

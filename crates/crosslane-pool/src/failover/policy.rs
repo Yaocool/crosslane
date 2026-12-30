@@ -16,6 +16,8 @@ use std::sync::Arc;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Authority {
     pub proof: crate::catalog::Proof,
+    #[serde(default)]
+    pub group_status: ProofStatus,
     pub rule: String,
     pub service: String,
     pub key: String,
@@ -83,6 +85,16 @@ pub(super) struct Source {
     #[serde(default)]
     pub first_success_ms: Option<u64>,
     #[serde(default)]
+    pub last_send_ms: Option<u64>,
+    #[serde(default)]
+    pub last_success_ms: Option<u64>,
+    #[serde(default)]
+    pub first_available_ms: Option<u64>,
+    #[serde(default)]
+    pub return_send_ms: Option<u64>,
+    #[serde(default)]
+    pub return_success_ms: Option<u64>,
+    #[serde(default)]
     available_targets: usize,
     // Do not persist a second copy of the account inventory. A targeted
     // dispatch may narrow the candidate set to one account for this user.
@@ -128,11 +140,15 @@ impl TransferInput {
 
 impl Authority {
     fn sources<'a>(input: &'a TransferInput, rule: &'a FailoverConfig) -> &'a [String] {
-        if input.authorized_sources.is_empty() {
+        if input.authorized_sources.is_empty() && !rule.claude_wildcard() {
             &rule.source_models
         } else {
             &input.authorized_sources
         }
+    }
+
+    pub(super) fn retain_source(&mut self, model: &str) {
+        self.authorized_sources.retain(|m| m == model);
     }
 
     pub fn new(input: &TransferInput, rule: &FailoverConfig, now: u64) -> Self {
@@ -308,8 +324,16 @@ impl Authority {
             || !self.enabled
         {
             let epoch = self.epoch.saturating_add(1);
-            let explicit_empty_start =
-                !self.enabled && self.explicitly_disabled && rule.allow_empty_start;
+            // The last Claude identity can leave an otherwise active pool.
+            // The built-in policy may bootstrap the new membership from
+            // two complete scans *after* this change. Manual approvals
+            // still require a new positive unless explicitly re-enabled.
+            let fresh_inventory = rule.automatic
+                && self.enabled
+                && self.scope_version != input.scope_version
+                && self.target == input.target;
+            let explicit_empty_start = rule.allow_empty_start
+                && (fresh_inventory || (!self.enabled && self.explicitly_disabled));
             let earliest = self.reactivated_ms.unwrap_or(now);
             // An account/tag edit invalidates samples, but never refreshes
             // the TTL of the operator's earlier quality acceptance.
@@ -328,6 +352,7 @@ impl Authority {
             self.proof_after_ms = earliest;
         }
         self.proof.clone_from(proof);
+        self.group_status = input.group_status;
         if !rule.allow_recovery_probe {
             self.revoke_probe();
         }
@@ -387,15 +412,25 @@ impl Authority {
                     .then(|| rule.partial.clone());
                 self.recovery_stable_seconds = rule.recovery_stable_seconds;
                 self.allow_probe &= rule.allow_recovery_probe;
-                // The eligible models are frozen on the first grant.
-                self.models
-                    .retain(|name, _| self.authorized_sources.contains(name));
-                for model in self
-                    .authorized_sources
-                    .iter()
-                    .filter(|m| rule.source_models.contains(m))
-                {
-                    let state = self.models.entry(model.clone()).or_default();
+                // Wildcard permissions are checked on each concrete request.
+                // Never create a synthetic "*" incident or let an unused
+                // model hold up recovery of the rest of the group.
+                self.models.retain(|name, _| {
+                    rule.matches_source(name)
+                        && (rule.claude_wildcard() || self.authorized_sources.contains(name))
+                });
+                if rule.automatic {
+                    self.models.entry(input.attempt.model.clone()).or_default();
+                } else {
+                    for name in self
+                        .authorized_sources
+                        .iter()
+                        .filter(|m| rule.matches_source(m))
+                    {
+                        self.models.entry(name.clone()).or_default();
+                    }
+                }
+                for state in self.models.values_mut() {
                     state.baseline_demand = state.peak(now);
                     state.incident_ms.get_or_insert(now);
                     state.incident_quiet_ms = None;
@@ -442,7 +477,16 @@ impl Authority {
             }
             self.expire(now, rule);
             if !self.models.contains_key(&input.attempt.model) {
-                return Err("source_not_in_incident");
+                if !rule.automatic
+                    || (!rule.claude_wildcard()
+                        && !self.authorized_sources.contains(&input.attempt.model))
+                {
+                    return Err("source_not_in_incident");
+                }
+                self.models
+                    .entry(input.attempt.model.clone())
+                    .or_default()
+                    .incident_ms = Some(opened);
             }
         } else if input.member_loss || input.sustained_load || input.frozen || input.shared_failure
         {
@@ -514,6 +558,9 @@ impl Authority {
         }
         if self.opened_ms.is_some() {
             if model.restored_ms.is_some() {
+                if rule.automatic && input.shortage_allowed(rule) {
+                    return Ok(TransferPath::Partial);
+                }
                 return Err("already_restored");
             }
             if self.grace_until_ms.is_some_and(|end| now < end) {
@@ -553,6 +600,12 @@ impl Authority {
         let Some(source) = self.models.get_mut(&attempt.model) else {
             return;
         };
+        if outcome == Outcome::Success {
+            source.last_success_ms = Some(now);
+            if source.return_send_ms.is_some_and(|at| start >= at) {
+                source.return_success_ms.get_or_insert(now);
+            }
+        }
         if matches!(
             outcome,
             Outcome::Capacity { .. } | Outcome::Shared { .. } | Outcome::Failure
@@ -666,6 +719,17 @@ impl Source {
         d: &TransferDecision,
         approval: &str,
     ) {
+        if self
+            .incident_ms
+            .is_some_and(|t| self.first_available_ms.is_some_and(|at| at < t))
+        {
+            self.first_available_ms = None;
+            self.return_send_ms = None;
+            self.return_success_ms = None;
+        }
+        if self.incident_ms.is_some() && input.free > 0 && input.verified_source {
+            self.first_available_ms.get_or_insert(now);
+        }
         self.path = d.path;
         self.approval = approval.to_owned();
         self.approved = matches!(approval, "approved" | "limited_recovery");

@@ -753,3 +753,64 @@ fn increasing_the_ttl_cannot_extend_a_pending_identity_release() {
     assert_eq!(view.status, CatalogStatus::Pending);
     assert_eq!(view.confirmations, 1);
 }
+
+#[test]
+fn mapped_scheduling_exact_evidence_fences_interruption_restoration_and_sibling_success() {
+    let mut c = Catalog::default();
+    let status = |c: &Catalog, now| {
+        c.model_proof(
+            &["a".into()],
+            &CatalogConfig::default(),
+            &FailoverConfig::default(),
+            now,
+            OPUS,
+        )
+    };
+    observe(&mut c, "a", sample(0, 1, &[OPUS, HAIKU]));
+    let mut old = serde_json::to_value(&c).unwrap();
+    for field in ["scans", "seen_models", "positive_since"] {
+        old["entries"]["a"].as_object_mut().unwrap().remove(field);
+    }
+    let mut c: Catalog = serde_json::from_value(old).unwrap();
+    assert!(status(&c, 1).seen_claude);
+    observe(&mut c, "a", sample(10, 20, &[HAIKU]));
+    assert_eq!(status(&c, 20).status, ProofStatus::Pending);
+    issue(&mut c, "a", 25, CatalogSource::Invalid);
+    assert_eq!(status(&c, 25).status, ProofStatus::Unknown);
+    observe(&mut c, "a", sample(5020, 5030, &[HAIKU]));
+    assert_eq!(status(&c, 5030).status, ProofStatus::Pending);
+    observe(&mut c, "a", sample(10030, 10040, &[HAIKU]));
+    assert_eq!(status(&c, 10040).status, ProofStatus::Absent);
+    assert_eq!(proof(&c, &["a"], 10040).status, ProofStatus::Present);
+    assert!(c.last_claude_ids("a").contains(&OPUS.to_owned()));
+    let mut c: Catalog = serde_json::from_value(serde_json::to_value(c).unwrap()).unwrap();
+    assert_eq!(status(&c, 10040).status, ProofStatus::Absent);
+    observe(&mut c, "a", sample(10041, 10042, &[OPUS]));
+    observe(&mut c, "a", sample(10043, 10044, &[OPUS]));
+    let p = status(&c, 10044);
+    assert_eq!(p.status, ProofStatus::Present);
+    assert_eq!(p.first_positive_ms, Some(10042));
+    assert_eq!(p.last_positive_ms, Some(10044));
+    issue(&mut c, "a", 10045, CatalogSource::Unauthorized);
+    assert!(!status(&c, 10045).seen_claude);
+}
+
+#[test]
+fn mapped_scheduling_same_millisecond_positive_cannot_supply_a_negative_round() {
+    let mut c = Catalog::default();
+    let status = |c: &Catalog, now| {
+        c.model_proof(
+            &["a".into()],
+            &CatalogConfig::default(),
+            &FailoverConfig::default(),
+            now,
+            OPUS,
+        )
+        .status
+    };
+    observe(&mut c, "a", sample(1, 1, &[OPUS, HAIKU]));
+    observe(&mut c, "a", sample(5002, 5003, &[HAIKU]));
+    assert_eq!(status(&c, 5003), ProofStatus::Pending);
+    observe(&mut c, "a", sample(10004, 10005, &[HAIKU]));
+    assert_eq!(status(&c, 10005), ProofStatus::Absent);
+}

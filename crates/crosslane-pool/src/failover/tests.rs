@@ -106,6 +106,22 @@ fn full() -> TransferInput {
     }
 }
 
+#[test]
+fn wildcard_capacity_does_not_track_unknown_names_while_claude_is_present() {
+    let mut cfg = settings();
+    cfg.claude.failover[0].automatic = true;
+    cfg.claude.failover[0].source_models = vec!["claude*".into()];
+    let mut ctrl = Failover::default();
+    let mut q = full();
+    q.proof = present(START);
+    q.attempt.model = "claude-new-7".into();
+    assert!(!ctrl.evaluate(&cfg, START, &q).allowed);
+    assert!(ctrl.tracked_bindings(&q.rule).is_empty());
+    q.proof = absent(START);
+    assert!(ctrl.evaluate(&cfg, START, &q).allowed);
+    assert_eq!(ctrl.tracked_bindings(&q.rule)[0].2, [q.attempt.model]);
+}
+
 fn send(ctrl: &mut Failover, cfg: &UntaggedConfig, q: &TransferInput, id: u64, now: u64) {
     let mut q = q.clone();
     q.attempt.root = id;
@@ -1653,6 +1669,8 @@ fn aliases_and_spelling_only_reload_share_one_physical_budget() {
     send(&mut c, &cfg, &alias, 1, START);
     assert_eq!(c.outstanding(TARGET), 1);
     assert_eq!(c.outstanding(&alias.target), 1);
+    assert!(c.history(&cfg, &alias).is_some());
+    assert_eq!(c.history(&cfg, &alias), c.history(&cfg, &full()));
     assert_eq!(c.preview(&cfg, START, &full()).reason, "target_full");
     cfg.transfer_target[0].model = alias.target.clone();
     c.tick(&cfg, START);
@@ -2638,6 +2656,28 @@ fn claude_code_is_scoped_to_real_shortage_even_under_a_mixed_rule() {
 }
 
 #[test]
+fn default_capacity_tracks_only_requested_models_and_allows_safe_tools_during_loss() {
+    let mut cfg = settings();
+    let rule = &mut cfg.claude.failover[0];
+    rule.automatic = true;
+    rule.partial.triggers = vec![PartialTrigger::CapacityShortage];
+    rule.partial.request_classes.push("claude_code".into());
+    let mut ctrl = Failover::default();
+    let mut q = full();
+    q.attempt.class = "claude_code:medium".into();
+    assert!(ctrl.evaluate(&cfg, START, &q).allowed);
+    assert_eq!(ctrl.snapshot(START).scopes.len(), 1);
+    q.attempt.model = SECOND.into();
+    assert!(ctrl.evaluate(&cfg, START, &q).allowed);
+    assert_eq!(ctrl.snapshot(START).scopes.len(), 2);
+    q.burst_ready = true;
+    assert!(!ctrl.evaluate(&cfg, START, &q).allowed);
+    q.burst_ready = false;
+    q.attempt.model = "claude-other".into();
+    assert!(!ctrl.evaluate(&cfg, START, &q).allowed);
+}
+
+#[test]
 fn shortage_requires_confirmed_nonempty_positive_evidence() {
     let mut cfg = settings();
     cfg.claude.failover[0].partial.triggers = vec![PartialTrigger::CapacityShortage];
@@ -2720,4 +2760,116 @@ fn capacity_shortage_after_full_recovery_requires_both_permissions_and_real_sour
             assert!(!ctrl.evaluate(&cfg, end + 3, &q).allowed);
         }
     }
+}
+
+#[test]
+fn automatic_capacity_requires_fresh_proof_after_last_claude_leaves_the_pool() {
+    for (automatic, empty_start) in [(true, true), (false, true), (true, false)] {
+        let mut cfg = settings();
+        cfg.claude.failover[0].automatic = automatic;
+        cfg.claude.failover[0].allow_empty_start = empty_start;
+        let mut c = Failover::default();
+        let mut q = input();
+        c.evaluate(&cfg, START, &q);
+        q = full();
+        q.scope_version += 1;
+        q.proof.seen_claude = false;
+        assert!(!c.evaluate(&cfg, START + 1, &q).allowed);
+        q.proof = absent(START + 9_000);
+        q.proof.seen_claude = false;
+        assert_eq!(
+            c.evaluate(&cfg, START + 9_000, &q).allowed,
+            automatic && empty_start
+        );
+    }
+}
+
+#[test]
+fn mapped_scheduling_shares_target_tokens_across_overrides_without_mutating_previews() {
+    let mut cfg = settings();
+    cfg.transfer_target[0].start_burst = 1;
+    cfg.transfer_target[0].starts_per_second = 1;
+    cfg.claude.failover[0].automatic = true;
+    cfg.claude.failover[0].source_models = vec!["claude*".into()];
+    let mut override_rule = cfg.claude.failover[0].clone();
+    override_rule.name = "sonnet".to_owned();
+    override_rule.selector = Some(Box::new(crosslane_core::config::ModelMappingRule {
+        kind: "fallback".to_owned(),
+        name: "sonnet".to_owned(),
+        source_models: vec!["claude-sonnet*".into()],
+        target_models: vec![TARGET.to_owned()],
+        ..Default::default()
+    }));
+    cfg.claude.failover.insert(0, override_rule);
+    let mut c = Failover::default();
+    let q = full();
+    send(&mut c, &cfg, &q, 1, START);
+    let mut custom = full();
+    custom.attempt.model = SECOND.to_owned();
+    custom.attempt.root = 2;
+    custom.rule = "sonnet".to_owned();
+    custom.group_status = ProofStatus::Present;
+    let previous = serde_json::to_value(&c).unwrap();
+    for _ in 0..3 {
+        let diag = c.preview(&cfg, START + 100, &custom);
+        assert_eq!(diag.reason, "target_rate");
+        assert_eq!(diag.next_start_ms, Some(START + 1000));
+    }
+    assert_eq!(previous, serde_json::to_value(&c).unwrap());
+    assert_eq!(c.evaluate(&cfg, START + 100, &custom).reason, "target_rate");
+    assert_eq!(
+        c.evaluate(&cfg, START + 1000, &custom).reason,
+        "model_absent"
+    );
+    custom.rule = q.rule;
+    assert_eq!(
+        c.evaluate(&cfg, START + 1000, &custom).reason,
+        "rule_unavailable"
+    );
+}
+
+#[test]
+fn mapped_scheduling_splits_a_legacy_authority_on_restart_without_resetting_the_budget() {
+    let mut cfg = settings();
+    cfg.transfer_target[0].start_burst = 1;
+    cfg.transfer_target[0].starts_per_second = 1;
+    let mut c = Failover::default();
+    let mut q = full();
+    send(&mut c, &cfg, &q, 1, START);
+    complete(&mut c, &cfg, 1, START + 5);
+    assert_eq!(c.scopes.len(), 1);
+    assert_eq!(c.scopes.values().next().unwrap().models.len(), 2);
+    let mut restored: Failover = serde_json::from_value(serde_json::to_value(c).unwrap()).unwrap();
+    cfg.claude.failover[0].automatic = true;
+    restored.restart(START + 10);
+    restored.tick(&cfg, START + 11);
+    assert_eq!(restored.scopes.len(), 2);
+    q.authorized_sources = vec![SOURCE.to_owned()];
+    let history = restored.history(&cfg, &q).unwrap();
+    assert_eq!(history["first_transfer_success_ms"], START + 5);
+    assert_eq!(restored.preview(&cfg, START + 12, &q).reason, "target_rate");
+    restored.tick(&cfg, START + 13);
+    assert_eq!(restored.scopes.len(), 2);
+}
+
+#[test]
+fn primary_completion_cannot_confirm_a_different_fallback_rule_after_reload() {
+    let mut cfg = settings();
+    cfg.claude.failover[0].automatic = true;
+    let mut c = Failover::default();
+    let q = input();
+    c.evaluate(&cfg, START, &q);
+    add(&mut c, &cfg, 1, START + 1, SOURCE, "a");
+    let mut override_rule = cfg.claude.failover[0].clone();
+    override_rule.name = "new".into();
+    cfg.claude.failover.insert(0, override_rule);
+    let mut other = input();
+    other.rule = "new".into();
+    c.evaluate(&cfg, START + 1, &other);
+    complete(&mut c, &cfg, 1, START + 5);
+    assert!(c.history(&cfg, &other).unwrap()["last_primary_success_ms"].is_null());
+    assert_eq!(
+        c.history(&cfg, &q).unwrap()["last_primary_success_ms"],
+        START + 5
+    );
 }

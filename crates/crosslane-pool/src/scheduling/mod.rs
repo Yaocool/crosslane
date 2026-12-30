@@ -18,7 +18,9 @@ pub(crate) use inventory::same_identity;
 pub(crate) use inventory::Registration;
 pub(crate) use lease::{Binding, SentGrant};
 pub use reporting::ScheduleHealth;
-pub use request::{LeaseOutcome, RequestBudget, RoutePreview, RouteRequest, WaitGuard};
+pub use request::{
+    LeaseOutcome, RequestBudget, RoutePreview, RouteRequest, RouteScenario, WaitGuard,
+};
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -172,6 +174,8 @@ impl Live {
 
     fn apply(&mut self, cfg: &Config, now: u64) {
         self.drain_feedback(None);
+        let routing = Arc::new(cfg.clone().into_kiro_routing());
+        let cfg = routing.as_ref();
         // Never serialize the application Config (it includes secrets).
         let previous = self.configured().cloned();
         let formerly_enforced = self.persistent.last_enforced.is_some();
@@ -232,7 +236,7 @@ impl Live {
                 }
             }
         }
-        self.policy = Arc::new(cfg.clone());
+        self.policy = Arc::clone(&routing);
         self.policy_generation = self.policy_generation.wrapping_add(1);
         // Capacity gates new tickets. Waiting times can only shrink, even
         // during the gap between releasing a slot and retrying.
@@ -701,8 +705,11 @@ impl AccountPool {
             live.validate_transition(cfg)?;
             live.revision
         };
+        // The checkpoint must see the same conditional rules as Live::apply.
+        // Ticking a raw file view here revokes active built-in grants.
+        let routing = Arc::new(cfg.clone().into_kiro_routing());
         self.scheduler
-            .persist(required, true, Some(Arc::new(cfg.clone())), false)
+            .persist(required, true, Some(routing), false)
             .await
     }
 

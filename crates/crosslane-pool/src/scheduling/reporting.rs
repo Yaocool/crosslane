@@ -3,11 +3,197 @@
 use super::policy::{PlanMode, Request};
 use super::*;
 use crate::ScoreExplanation;
-use crosslane_core::config::AccountGroup;
+use crosslane_core::config::{AccountGroup, ProxyServiceConfig, SchedulingScope};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 
+impl policy::Plan {
+    /// Change only the primary in this disposable plan. Never mint a target
+    /// identity, relax a payload check, or change a shared target budget.
+    fn simulate(&mut self, scenario: RouteScenario, now: u64) -> bool {
+        use crate::catalog::ProofStatus::{Absent, Present};
+        let Some(input) = &mut self.transfer else {
+            return false;
+        };
+        if !input.valid_scope || input.proof.scope_size == 0 {
+            return false;
+        }
+        let known_for_group = || {
+            input.known_model
+                || crosslane_kiro::catalog::static_claude_ids()
+                    .iter()
+                    .any(|m| policy::equivalent(m, &input.attempt.model))
+        };
+        match scenario {
+            RouteScenario::Current => return false,
+            RouteScenario::Shortage if !input.verified_source => return false,
+            RouteScenario::Shortage => {
+                input.capacity_shortage = true;
+                // Simulate one excess request without erasing the observed
+                // roster or converting a real approval into a zero-seat case.
+                input.demand = input.demand.max(
+                    input
+                        .capacity
+                        .saturating_add(input.temporary)
+                        .saturating_add(1),
+                );
+            }
+            RouteScenario::ModelAbsent | RouteScenario::GroupAbsent => {
+                if !input.known_model
+                    && !(scenario == RouteScenario::GroupAbsent && known_for_group())
+                {
+                    return false;
+                }
+                input.model_status = Absent;
+                input.group_status = if scenario == RouteScenario::GroupAbsent {
+                    Absent
+                } else {
+                    Present
+                };
+                input.proof.status = Absent;
+                input.proof.confirmed = input.proof.scope_size;
+                input.proof.started_ms = Some(now);
+                input.proof.finished_ms = Some(now);
+                input.proof.valid_until_ms = Some(now.saturating_add(1));
+                input.proof.first_positive_ms = None;
+                input.proof.pending_since_ms = None;
+                input.capacity_shortage = false;
+                input.capacity = 0;
+                self.preview.absent = true;
+            }
+            RouteScenario::Recovered => {
+                if !input.verified_source && !known_for_group() {
+                    return false;
+                }
+                input.capacity_shortage = false;
+                input.capacity = input.capacity.max(input.demand.max(1));
+                input.free = 1;
+                input.source_wait_ms = Some(0);
+                input.proof.status = Present;
+                input.proof.confirmed = input.proof.scope_size;
+                input.group_status = Present;
+                input.model_status = Present;
+                input.proof.started_ms = None;
+                input.proof.finished_ms = None;
+                input.proof.pending_since_ms = None;
+                input.proof.renewal_due = false;
+                input.proof.first_positive_ms = Some(now);
+                input.proof.last_positive_ms = Some(now);
+                input.proof.valid_until_ms = None;
+                input.member_loss = false;
+                input.sustained_load = false;
+                self.preview.absent = false;
+                self.preview.eligible = 1;
+                self.preview.visible = true;
+                self.preview.reason = "available".into();
+                self.preview.capacity = input.capacity;
+                self.preview.group = Some(AccountGroup::Claude);
+                // Keep the source and history visible, with no transfer.
+                self.targets.clear();
+                return true;
+            }
+        }
+        input.free = 0;
+        input.source_wait_ms = None;
+        input.burst_ready = false;
+        input.burst_slots = 0;
+        input.stable_capacity = 0;
+        input.stable_identities.clear();
+        self.normal.clear();
+        self.preview.capacity = input.capacity;
+        self.preview.eligible = 0;
+        self.preview.reason = "at_capacity".into();
+        if let Some(reasons) = &mut self.reasons {
+            for reason in reasons.values_mut() {
+                if *reason == "available" {
+                    *reason = "at_capacity"
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn diagnosis(
+        &self,
+        req: &Request,
+        now: u64,
+        generation: u64,
+        decision: Option<&crate::failover::TransferDecision>,
+    ) -> Value {
+        use crate::catalog::ProofStatus::Absent;
+        let input = self.transfer.as_ref();
+        let transfer = decision.is_some_and(|d| d.allowed) && !self.targets.is_empty();
+        let primary = !transfer && (!self.normal.is_empty() || self.preview.reason == "available");
+        let trigger = input.and_then(|i| {
+            if i.proof.status == Absent {
+                Some(if i.group_status == Absent {
+                    "claude_group_empty"
+                } else {
+                    "model_absent"
+                })
+            } else if i.capacity_shortage && i.free == 0 && !i.burst_ready {
+                Some("capacity_shortage")
+            } else if i.member_loss {
+                Some("member_loss")
+            } else {
+                None
+            }
+        });
+        let blocked = (!transfer && (!primary || trigger.is_some())).then(|| {
+            req.route
+                .transfer_blocked
+                .unwrap_or_else(|| decision.map_or(self.preview.reason.as_str(), |d| d.reason))
+        });
+        let mut value = json!({
+            "sampled_at_ms":now,"policy_generation":generation,
+            "input_model":req.route.source, "mapping_rule":req.route.legacy_mapping.as_ref().or(req.route.mapping.as_ref()),
+            "scheduled_model":req.model, "fallback_model":req.route.target, "fallback_rule":req.route.failover,
+            "trigger":trigger, "blocked_by":blocked, "sent_model":null,
+            "decision":if transfer {"transfer"} else if primary {"primary"} else {"blocked"},
+            "reason":decision.map_or(self.preview.reason.as_str(),|d|d.reason)
+        });
+        if let Some(i) = input {
+            value["evidence"] = json!({"model_status":i.model_status,"group_status":i.group_status,
+                "proof":i.proof, "rounds":if i.proof.status==Absent {2} else {u8::from(i.proof.pending_since_ms.is_some())},
+                "next_check_ms":i.next_catalog_check_ms,"catalog_valid_until_ms":i.catalog_valid_until_ms, "valid_scope":i.valid_scope,"verified_source":i.verified_source,"known_model":i.known_model});
+            value["capacity"] = json!({"ordinary":i.capacity,"free":i.free,"burst_ready":i.burst_ready,
+                "active":i.primary_sent,"reserved":i.primary_reserved,"burst_slots":i.burst_slots,
+                "queued":i.queued,"demand":i.demand,"gap":decision.map(|d|d.gap),
+                "transfer_sent":i.transfer_sent,"transfer_reserved":i.transfer_reserved,
+                "transferred":decision.map(|d|d.transferred),"remaining":decision.map(|d|d.remaining),
+                "next_start_ms":decision.and_then(|d|d.next_start_ms)});
+        }
+        value
+    }
+}
+
 impl Live {
+    /// An automatic rule may supersede a service's static mapping only
+    /// when all its enabled Kiro accounts participate in the schedule.
+    pub(super) fn service_fully_scheduled(&self, service: &ProxyServiceConfig) -> bool {
+        let Some(policy) = self.configured() else {
+            return false;
+        };
+        if policy.scope == SchedulingScope::All
+            || (policy.scope == SchedulingScope::Untagged
+                && service.uses_global_account_pool()
+                && service.account_ids.is_empty())
+        {
+            return true;
+        }
+        let mut any = false;
+        for (id, row) in &self.inventory {
+            let account = &row.info;
+            if account.enabled && service.includes_provider_account("kiro", id, &account.tags) {
+                if !policy.includes(&account.tags) {
+                    return false;
+                }
+                any = true;
+            }
+        }
+        any
+    }
+
     /// Count physical sends, excluding reversible reservations and queue
     /// entries. This is instance-wide, independent of the requested model.
     fn managed_inflight(&self) -> Value {
@@ -36,6 +222,16 @@ impl Live {
         req: &Request,
         now: u64,
     ) -> (RoutePreview, HashMap<String, &'static str>) {
+        self.preview_scenario(req, now, RouteScenario::Current, false)
+    }
+
+    fn preview_scenario(
+        &self,
+        req: &Request,
+        now: u64,
+        scenario: RouteScenario,
+        detail: bool,
+    ) -> (RoutePreview, HashMap<String, &'static str>) {
         let rows = self.inventory(now, false);
         let mut plan = match self.plan(req, &rows, now, PlanMode::Explain) {
             Ok(plan) => plan,
@@ -50,6 +246,14 @@ impl Live {
                 )
             }
         };
+        if detail {
+            let had_primary = !plan.normal.is_empty();
+            self.protect_waiters(req, &mut plan, &rows, now);
+            if had_primary && plan.normal.is_empty() {
+                plan.preview.reason = "at_capacity".into();
+            }
+        }
+        let applied = plan.simulate(scenario, now);
         let decision = self.configured().and_then(|cfg| {
             plan.transfer.as_ref().map(|input| {
                 let controller = if cfg.executing() {
@@ -57,16 +261,70 @@ impl Live {
                 } else {
                     &self.shadow_failover
                 };
-                controller.preview(cfg, now, input)
+                if applied && scenario == RouteScenario::Recovered {
+                    crate::failover::TransferDecision {
+                        reason: "primary_available",
+                        ..Default::default()
+                    }
+                } else {
+                    let mut d = controller.preview(cfg, now, input);
+                    if d.allowed
+                        && (d.remaining <= plan.prior_scope
+                            || d.rule_remaining <= plan.prior_rule
+                            || d.shared_remaining <= plan.prior_transfers)
+                    {
+                        d.allowed = false;
+                        d.remaining = 0;
+                        d.reason = "earlier_waiter";
+                    }
+                    d
+                }
             })
         });
+        if detail {
+            let mut routing = plan.diagnosis(req, now, self.policy_generation, decision.as_ref());
+            routing["scenario"] = json!(scenario);
+            routing["scenario_applied"] = applied.into();
+            if applied
+                && matches!(
+                    scenario,
+                    RouteScenario::ModelAbsent
+                        | RouteScenario::GroupAbsent
+                        | RouteScenario::Recovered
+                )
+            {
+                // A projected deadline permits evaluation on the clone only.
+                routing["evidence"]["proof"]["valid_until_ms"] = Value::Null;
+                routing["evidence"]["next_check_ms"] = Value::Null;
+                routing["evidence"]["catalog_valid_until_ms"] = Value::Null;
+            }
+            if applied && scenario == RouteScenario::Recovered {
+                routing["capacity"]["remaining"] = Value::Null;
+            }
+            if let (Some(input), Some(cfg)) = (&plan.transfer, self.configured()) {
+                let controller = if cfg.executing() {
+                    &self.persistent.failover
+                } else {
+                    &self.shadow_failover
+                };
+                routing["history"] = json!(controller.history(cfg, input));
+            }
+            plan.preview.diagnostics = Some(routing);
+        }
         let mut reasons = plan.reasons.take().unwrap_or_default();
         if decision.as_ref().is_some_and(|d| d.allowed) {
             for c in &plan.targets {
                 reasons.insert(c.id.clone(), "transfer_available");
             }
         }
-        (plan.project(decision.as_ref()), reasons)
+        (
+            if applied && scenario == RouteScenario::Recovered {
+                plan.preview
+            } else {
+                plan.project(decision.as_ref())
+            },
+            reasons,
+        )
     }
 }
 
@@ -78,6 +336,22 @@ impl AccountPool {
         legacy.saturating_add(lock(&self.scheduler.live).waiting_requests().count())
     }
 
+    /// The legacy queue has no service/key attribution. Expose only
+    /// matching managed work on scoped admin requests.
+    pub fn scoped_queued(&self, service: &str, key: &str) -> usize {
+        lock(&self.scheduler.live)
+            .waiting_requests()
+            .filter(|req| {
+                (service.is_empty() || req.route.service == service)
+                    && (key.is_empty() || req.route.key == key)
+            })
+            .count()
+    }
+
+    pub fn policy_generation(&self) -> u64 {
+        lock(&self.scheduler.live).policy_generation
+    }
+
     pub fn scheduling_enabled(&self) -> bool {
         self.scheduler.enabled()
     }
@@ -86,11 +360,39 @@ impl AccountPool {
         self.scheduler.enabled() && lock(&self.scheduler.live).enforcing()
     }
 
+    /// Preserve discovered names when a service temporarily loses Claude.
+    /// The serving layer still checks visibility and the key's model ACL.
+    pub fn claude_source_ids(&self, ids: &HashSet<String>) -> Vec<String> {
+        let live = lock(&self.scheduler.live);
+        let mut sources = std::collections::BTreeSet::new();
+        for row in ids.iter().filter_map(|id| live.inventory.get(id)) {
+            if row.info.enabled && live.manages(&row.info.tags) {
+                sources.extend(live.persistent.catalog.last_claude_ids(&row.key));
+            }
+        }
+        sources.into_iter().cloned().collect()
+    }
+
+    pub fn service_fully_scheduled(&self, service: &ProxyServiceConfig) -> bool {
+        lock(&self.scheduler.live).service_fully_scheduled(service)
+    }
+
     pub async fn explain_route(
         &self,
         model: &str,
         ids: &HashSet<String>,
         route: &RouteRequest,
+    ) -> (RoutePreview, Vec<ScoreExplanation>) {
+        self.explain_scenario(model, ids, route, RouteScenario::Current)
+            .await
+    }
+
+    pub async fn explain_scenario(
+        &self,
+        model: &str,
+        ids: &HashSet<String>,
+        route: &RouteRequest,
+        scenario: RouteScenario,
     ) -> (RoutePreview, Vec<ScoreExplanation>) {
         let mut scores = self.explain_legacy(model).await;
         scores.retain(|s| ids.contains(&s.account_id));
@@ -99,7 +401,7 @@ impl AccountPool {
         }
         let live = lock(&self.scheduler.live);
         let req = Request::new(&live, model, route, Some(ids), &HashSet::new());
-        let (preview, reasons) = live.preview(&req, scheduling_time_ms());
+        let (preview, reasons) = live.preview_scenario(&req, scheduling_time_ms(), scenario, true);
         if live.enforcing()
             || live.retiring()
             || route.group.is_some()
@@ -229,12 +531,18 @@ impl AccountPool {
         }
         let metrics = live.metrics.clone();
         let policy = live.configured().or(live.persistent.last_enforced.as_ref());
+        let capacity = live
+            .configured()
+            .and_then(|cfg| cfg.claude.failover.iter().find(|r| r.automatic));
         let mut result = json!({
             "pending_accounts":pending,
             "refresh_seconds":policy.map(|cfg| cfg.catalog.refresh_seconds),
             "confirmation_interval_seconds":policy.map(|cfg| cfg.catalog.confirmation_interval_seconds),
             "absence_confirmations":policy.map(|cfg| cfg.catalog.absence_confirmations),
             "failover_preset":policy.and_then(|cfg| cfg.failover_preset),
+            "capacity_fallback_model":capacity.map(|_| &live.policy.pool.capacity_failover.target_model),
+            "capacity_fallback_when":capacity.map(|r| r.when),
+            "capacity_fallback_triggers":capacity.filter(|r| r.partial.mode.executing()).map(|r| &r.partial.triggers),
             "scope":policy.map(|cfg| cfg.scope), "tags":policy.map(|cfg| &cfg.tags),
             "mode":mode,"claude_accounts":claude,"non_claude_accounts":other,"unknown_accounts":unknown,
             "on_duty":report.on_duty,"resting":report.resting,"draining":report.draining,

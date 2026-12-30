@@ -71,6 +71,19 @@ pub struct TransferInput {
     /// Stable across unrelated reloads. Changes with authority, not health.
     pub scope_version: u64,
     pub proof: Proof,
+    pub group_status: ProofStatus,
+    pub model_status: ProofStatus,
+    pub verified_source: bool,
+    pub valid_scope: bool,
+    pub known_model: bool,
+    pub queued: usize,
+    pub primary_sent: usize,
+    pub primary_reserved: usize,
+    pub transfer_sent: usize,
+    pub transfer_reserved: usize,
+    pub burst_slots: usize,
+    pub next_catalog_check_ms: Option<u64>,
+    pub catalog_valid_until_ms: Option<u64>,
     /// Verified scope, compatible payload, source + target authorized,
     /// allowed cost and quota. False for strict or background work.
     pub eligible: bool,
@@ -173,6 +186,9 @@ struct Active {
     generation: u64,
     step: u64,
     healthy_primary: bool,
+    // Resolve once on the physical send. A window boundary or new selector
+    // must not turn an old success into a recovery of another policy.
+    primary_scope: Option<(String, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -209,6 +225,8 @@ pub struct FailoverScopeSnapshot {
     pub approved: bool,
     pub approval: String,
     pub proof_status: ProofStatus,
+    pub group_status: ProofStatus,
+    pub first_return_success_ms: Option<u64>,
     pub scope_size: usize,
     pub confirmed: usize,
     pub valid_until_ms: Option<u64>,
@@ -262,16 +280,31 @@ fn ms(seconds: u64) -> u64 {
     seconds.saturating_mul(1000)
 }
 
-fn scope_key(a: &Attempt, rule: &str) -> String {
-    names(&[&a.service, &a.key, rule])
+fn scope_key(cfg: &UntaggedConfig, a: &Attempt, rule: &str) -> String {
+    if cfg
+        .claude
+        .failover
+        .iter()
+        .any(|r| r.automatic && r.name == rule)
+    {
+        names(&[&a.service, &a.key, rule, &a.model])
+    } else {
+        names(&[&a.service, &a.key, rule])
+    }
 }
 
 fn matching<'a>(cfg: &'a UntaggedConfig, a: &Attempt) -> Option<&'a FailoverConfig> {
     cfg.claude.failover.iter().find(|r| {
-        r.enabled
-            && r.service_ids.contains(&a.service)
-            && r.api_key_ids.contains(&a.key)
-            && r.source_models.contains(&a.model)
+        crosslane_translate::model::failover_matches(
+            r,
+            &a.model,
+            crosslane_translate::model::ModelMappingContext {
+                provider_id: "kiro",
+                service_id: Some(&a.service),
+                api_key_id: Some(&a.key),
+                remaining_percent: None,
+            },
+        )
     })
 }
 
@@ -301,7 +334,7 @@ impl Failover {
             && (rule.when == FailoverWhen::ClaudeGroupEmpty || rule.partial.mode.executing())
             && self
                 .scopes
-                .get(&scope_key(a, &rule.name))
+                .get(&scope_key(cfg, a, &rule.name))
                 .is_none_or(|s| target(cfg, &s.target).is_some())
     }
 
@@ -309,16 +342,49 @@ impl Failover {
         self.revision
     }
 
+    /// Built-in coverage spans the whole installation. Maintain only
+    /// service/key/model combinations that actually received a request.
+    pub(crate) fn tracked_bindings(&self, rule: &str) -> Vec<(String, String, Vec<String>)> {
+        self.scopes
+            .values()
+            // Invalidation clears the model set. A newly reactivated binding
+            // needs to keep its proof boundary until a real request arrives.
+            .filter(|scope| scope.rule == rule && !scope.models.is_empty())
+            .map(|s| {
+                (
+                    s.service.clone(),
+                    s.key.clone(),
+                    s.models.keys().cloned().collect(),
+                )
+            })
+            .collect()
+    }
+
     /// A disabled service, revoked key or missing mapping can prevent the
     /// scheduler from building even a background input. Such a missing
     /// binding is not operator approval of an empty-source startup.
     pub fn invalidate_scope(&mut self, now_ms: u64, service: &str, key: &str, rule: &str) {
-        let Some(scope) = self.scopes.get_mut(&names(&[service, key, rule])) else {
-            return;
-        };
-        if scope.needs_invalidation() {
-            scope.invalidate(now_ms.max(self.last_ms), false);
-            self.revision = self.revision.saturating_add(1);
+        self.invalidate_binding(now_ms, service, key, rule, None);
+    }
+
+    pub(crate) fn invalidate_binding(
+        &mut self,
+        now_ms: u64,
+        service: &str,
+        key: &str,
+        rule: &str,
+        model: Option<&str>,
+    ) {
+        for scope in self.scopes.values_mut().filter(|s| {
+            s.service == service
+                && s.key == key
+                && s.rule == rule
+                && model.is_none_or(|m| s.models.contains_key(m))
+        }) {
+            if scope.needs_invalidation() {
+                scope.invalidate(now_ms.max(self.last_ms), false);
+                self.revision = self.revision.saturating_add(1);
+            }
         }
     }
 
@@ -358,12 +424,14 @@ impl Failover {
             used.rule += usize::from(
                 g.rule == input.rule
                     || same_source
-                    || (rule.service_ids.contains(&a.actual.service)
+                    || (!rule.automatic
+                        && rule.service_ids.contains(&a.actual.service)
                         && rule.api_key_ids.contains(&a.actual.key)
-                        && rule
-                            .source_models
-                            .iter()
-                            .any(|m| m == &g.source || model_key(m) == g.source_key)),
+                        && (rule.matches_source(&g.source)
+                            || rule
+                                .source_models
+                                .iter()
+                                .any(|m| model_key(m) == g.source_key))),
             );
             used.scope += usize::from(same_source);
         }
@@ -392,6 +460,34 @@ impl Failover {
 
     /// No state changes or side effects. In particular, a management query
     /// cannot acquire a trial slot or move the recovery clock.
+    pub(crate) fn history(
+        &self,
+        cfg: &UntaggedConfig,
+        input: &TransferInput,
+    ) -> Option<serde_json::Value> {
+        // Use the same physical target as admission, including aliases
+        // retained across spelling-only configuration changes.
+        let normalized = self.normalize(cfg, input);
+        let input = normalized.as_ref();
+        let source = self
+            .scopes
+            .get(&scope_key(cfg, &input.attempt, &input.rule))
+            .filter(|auth| {
+                auth.scope_version == input.scope_version
+                    && auth.target == input.target
+                    && auth.enabled
+            })?
+            .models
+            .get(&input.attempt.model)?;
+        Some(serde_json::json!({
+            "last_decision_ms":source.last_decision_ms, "last_decision":source.last_decision_ms.map(|_| &source.reason),
+            "incident_ms":source.incident_ms, "first_transfer_success_ms":source.first_success_ms,
+            "last_primary_send_ms":source.last_send_ms, "last_primary_success_ms":source.last_success_ms,
+            "first_available_ms":source.first_available_ms, "first_return_send_ms":source.return_send_ms,
+            "first_return_success_ms":source.return_success_ms, "restored_ms":source.restored_ms
+        }))
+    }
+
     pub fn preview(
         &self,
         cfg: &UntaggedConfig,
@@ -402,7 +498,15 @@ impl Failover {
         // holding the decision lock for an explanation request.
         let normalized = self.normalize(cfg, input);
         let input = normalized.as_ref();
-        let key = scope_key(&input.attempt, &input.rule);
+        let key = scope_key(cfg, &input.attempt, &input.rule);
+        if let Some(rule) = matching(cfg, &input.attempt) {
+            if self.exceeds_wildcard_limit(rule, input, &key) {
+                return TransferDecision {
+                    reason: "model_unavailable",
+                    ..Default::default()
+                };
+            }
+        }
         let mut projection = Self {
             scopes: self
                 .scopes
@@ -459,6 +563,30 @@ impl Failover {
         decision
     }
 
+    fn exceeds_wildcard_limit(
+        &self,
+        rule: &FailoverConfig,
+        input: &TransferInput,
+        key: &str,
+    ) -> bool {
+        let a = &input.attempt;
+        rule.claude_wildcard()
+            && input.capacity == 0
+            && !input.capacity_shortage
+            && !self
+                .scopes
+                .get(key)
+                .is_some_and(|s| s.models.contains_key(&a.model))
+            && (!input.eligible
+                || input.proof.status != ProofStatus::Absent
+                || self
+                    .scopes
+                    .values()
+                    .filter(|s| s.service == a.service && s.key == a.key && s.rule == rule.name)
+                    .count()
+                    >= quality::MAX_CLASSES)
+    }
+
     fn decide(
         &mut self,
         cfg: &UntaggedConfig,
@@ -486,7 +614,15 @@ impl Failover {
             d.reason = "rule_unavailable";
             return d;
         };
-        let key = scope_key(a, &input.rule);
+        let key = scope_key(cfg, a, &input.rule);
+        // A wildcard makes the source name client-controlled. An unknown
+        // name must not create a permanent background job on every typo.
+        // During a confirmed outage, bound new names by the quality budget.
+        // Existing incidents and sources with real capacity are unaffected.
+        if self.exceeds_wildcard_limit(rule, input, &key) {
+            d.reason = "model_unavailable";
+            return d;
+        }
         let used = self.used(input, rule, holding);
         let mut narrowed;
         let allocation = coverage::Claim::allocate(&self.scopes, &key, input, now);
@@ -625,14 +761,17 @@ impl Failover {
                 d.reason
             })
         } else if a.requires_shortage()
-            && !(matches!(d.path, Some(TransferPath::Partial | TransferPath::Resume))
-                && input.shortage_allowed(rule)
-                && d.gap > d.transferred
+            && !((match d.path {
+                Some(TransferPath::Partial | TransferPath::Resume) => input.shortage_allowed(rule),
+                Some(TransferPath::Full | TransferPath::Grace) => rule.automatic,
+                None => false,
+            }) && d.gap > d.transferred
                 && input.free == 0
                 && !input.burst_ready)
         {
-            // A mixed rule may allow full takeover or proactive relief for
-            // text. Client tool conversations only fill an actual shortage.
+            // Legacy Claude Code approvals cover partial shortages only.
+            // The built-in policy also covers confirmed loss and recovery,
+            // always after exhausting ordinary and burst slots.
             Some("request_not_transferable")
         } else if quality.source_faster {
             d.next_start_ms = wait.filter(|t| *t > 0).map(|t| now.saturating_add(t));
@@ -686,6 +825,9 @@ impl Failover {
                         "capacity_shortage"
                     }
                     Some(TransferPath::Partial) => "partial_gap",
+                    Some(TransferPath::Full) if input.group_status == ProofStatus::Present => {
+                        "model_absent"
+                    }
                     Some(TransferPath::Full) => "claude_group_empty",
                     Some(TransferPath::Grace) => "recovery_grace",
                     Some(TransferPath::Resume) => "resume_gap",
@@ -723,7 +865,7 @@ impl Failover {
         if !d.allowed {
             return d;
         }
-        let scope = scope_key(&input.attempt, &input.rule);
+        let scope = scope_key(cfg, &input.attempt, &input.rule);
         let auth = &self.scopes[&scope];
         let t = self
             .targets
@@ -750,6 +892,7 @@ impl Failover {
                 step: t.step,
                 timing: None,
                 healthy_primary: false,
+                primary_scope: None,
                 limits: None,
                 grant: Some(Grant {
                     scope,
@@ -788,7 +931,7 @@ impl Failover {
             || held.actual.root != a.root
             || grant.rule != input.rule
             || grant.source != a.model
-            || grant.scope != scope_key(a, &input.rule)
+            || grant.scope != scope_key(cfg, a, &input.rule)
             || held.actual.class != a.class
             || held.actual.retry != a.retry
             || held.actual.streaming != a.streaming
@@ -896,10 +1039,18 @@ impl Failover {
         if let Some(r) = source.filter(|r| self.retry_policy(cfg, r, &attempt)) {
             self.retries.original(now_ms, &attempt, &attempt.model, r);
         }
-        let healthy_primary = source
-            .and_then(|r| self.scopes.get(&scope_key(&attempt, &r.name)))
-            .and_then(|s| s.models.get(&attempt.model))
-            .is_some_and(|m| !m.impaired);
+        let mut healthy_primary = false;
+        let primary_scope = source.and_then(|r| {
+            let key = scope_key(cfg, &attempt, &r.name);
+            let scope = self.scopes.get_mut(&key)?;
+            let data = scope.models.get_mut(&attempt.model)?;
+            data.last_send_ms = Some(now_ms);
+            if data.first_available_ms.is_some_and(|t| t <= now_ms) {
+                data.return_send_ms.get_or_insert(now_ms);
+            }
+            healthy_primary = !data.impaired;
+            Some((key, scope.binding))
+        });
         let limits = if native && !attempt.class.is_empty() {
             self.native_limits(cfg, &attempt)
         } else {
@@ -916,6 +1067,7 @@ impl Failover {
             Active {
                 actual: attempt,
                 grant: None,
+                primary_scope,
                 healthy_primary,
                 timing: Some(Timing::new(now_ms)),
                 limits,
@@ -1015,20 +1167,20 @@ impl Failover {
             {
                 self.revision = self.revision.saturating_add(1);
             }
-        } else if let Some(rule) = matching(cfg, attempt) {
-            let scope = scope_key(attempt, &rule.name);
-            if let Some(s) = self.scopes.get_mut(&scope) {
+        } else if let Some((scope, binding)) = &a.primary_scope {
+            if let Some(s) = self
+                .scopes
+                .get_mut(scope)
+                .filter(|s| s.enabled && s.binding == *binding)
+            {
                 let epoch = s.epoch;
                 s.source_result(attempt, outcome, timing.start, now);
                 if s.epoch != epoch {
                     self.revision = self.revision.saturating_add(1);
                 }
-                if s.models.get(&attempt.model).is_some_and(|m| m.impaired) {
-                    return;
+                if a.healthy_primary && !s.models.get(&attempt.model).is_some_and(|m| m.impaired) {
+                    self.quality.record(attempt, &timing, outcome, now, false);
                 }
-            }
-            if a.healthy_primary {
-                self.quality.record(attempt, &timing, outcome, now, false);
             }
         }
     }
@@ -1048,7 +1200,7 @@ impl Failover {
                 && r.enabled
                 && r.service_ids.contains(&attempt.service)
                 && r.api_key_ids.contains(&attempt.key)
-                && r.source_models.iter().any(|m| m == source)
+                && r.matches_source(source)
         }) else {
             return false;
         };
@@ -1071,7 +1223,7 @@ impl Failover {
                 .any(|a| a.timing.is_some() && a.actual.root == attempt.root)
             || self
                 .scopes
-                .get(&scope_key(attempt, name))
+                .get(&scope_key(cfg, attempt, name))
                 .and_then(|s| s.models.get(source))
                 .is_some_and(|m| m.retry_at_ms > now_ms)
             || (source != actual && !reserved && !self.target_accepting(cfg, now_ms, actual))
@@ -1103,6 +1255,34 @@ impl Failover {
             return;
         }
         self.last_ms = now_ms;
+        // Before schema 9 automatic rules shared outage evidence between
+        // models. Split restored authorities once, preserving their clocks,
+        // target budgets, quality decisions and per-model recovery state.
+        let old = self
+            .scopes
+            .iter()
+            .filter(|(key, s)| {
+                !s.models.is_empty()
+                    && cfg
+                        .claude
+                        .failover
+                        .iter()
+                        .any(|r| r.automatic && r.name == s.rule)
+                    && **key == names(&[&s.service, &s.key, &s.rule])
+            })
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in old {
+            let mut old = self.scopes.remove(&key).unwrap();
+            for (model, source) in std::mem::take(&mut old.models) {
+                let mut split = old.clone();
+                let key = names(&[&split.service, &split.key, &split.rule, &model]);
+                split.retain_source(&model);
+                split.models.insert(model, source);
+                self.scopes.entry(key).or_insert(split);
+            }
+            self.revision = self.revision.saturating_add(1);
+        }
         for auth in self.scopes.values_mut() {
             let epoch = auth.epoch;
             auth.reload(cfg, now_ms);
@@ -1207,6 +1387,8 @@ impl Failover {
                         current_verified: m.covered,
                         available_targets,
                         first_success_ms: m.first_success_ms,
+                        group_status: s.group_status,
+                        first_return_success_ms: m.return_success_ms,
                         incident_ms: m.incident_ms,
                         opened_ms: s.opened_ms,
                         grace_until_ms: s.grace_until_ms,

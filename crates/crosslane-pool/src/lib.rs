@@ -17,6 +17,6 @@ pub use refresh::{
 };
 pub use scheduling::{
     identity_key, scheduling_time_ms, LeaseOutcome, RequestBudget, RoutePreview, RouteRequest,
-    ScheduleHealth, WaitGuard,
+    RouteScenario, ScheduleHealth, WaitGuard,
 };
 pub use state::{AccountHealth, AccountModels, AccountState};
