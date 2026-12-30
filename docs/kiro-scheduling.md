@@ -1,10 +1,70 @@
 # Kiro 账号轮换与模型分流
 
-这套调度适合希望控制单账号并发、同时保留下一班账号的 Kiro 实例。本文按**总计约 120 个账号、实际在途约 50 个请求**给出起点。先确认其中有多少请求需要 Claude、有多少独立身份真的能提供所需型号，再决定是否启用。
+升级 CLI 和运行中的 daemon 后，执行一条命令即可开启动态调度。
 
-**未配置调度时，原有选号方式保持不变。** 首次配置可使用[当前默认轮换示例](examples/kiro-scheduling-default.toml)观察无标签账号。启用后，Claude 账号常规当班 60 分钟、轮休 30 分钟，每 10 分钟交接一批。库存不足时默认优先连续服务，无合格替补时可有限延期。启用轮换不会自动把 Claude 请求转到 GPT。
+```sh
+crosslane pool scheduling enable
+```
+
+默认优先使用普通映射选出的 Claude 型号，未命中时沿用请求型号。普通名额和可借名额用完后，符合条件的新增请求转给非 Claude 组的 `gpt-5.6-terra`。多次可信目录确认该型号或整组 Claude 消失后，Terra 可接管符合条件的请求。Claude 恢复可用名额后，新请求优先回到实际调度型号。已发送的请求继续在原账号执行。
+
+- 首次默认只调度无标签账号，已有范围会保留。覆盖所有标签可用 `crosslane pool scheduling enable --scope all`。如果原来设了单账号并发上限 1，首次开启会自动将目标并发设为 1。
+- 首次目录未就绪时，命令会自动观察并等待确认。等待期间执行 `disable` 或改写配置会取消本次开启。90 秒内仍未就绪时保留观察模式，查看 `crosslane pool scheduling status` 排查。
+- `crosslane config show pool` 可查看实际写入的 [`[pool.capacity_failover]` 默认配置](../crates/crosslane-core/src/config/capacity_failover.toml)。旧文件在 `enable` 时自动补齐。只想轮换可将该表的 `enabled` 设为 `false`。未开启、`observe`、`hold` 和 `disable` 时，默认分流均不生效。
+- 默认 `source_models = ["claude*"]`，新 Claude 型号自动参与调度和分流。每个型号按自己的目录和容量判断，通配符不会作为型号发送给上游。再次运行 `enable` 会把与上一版完整默认配置一致的旧列表升级为通配符。自定义列表保持原样。
+- 已有普通 `claude* → gpt-5.6-terra` 或 `claude-* → gpt-5.6-terra` 映射可以保留。当默认策略生效且服务获准使用的已启用 Kiro 账号全在调度范围内时，先跳过直转到当前备用型号的这类无条件映射，再按原优先级和配置顺序匹配其余规则。普通 Claude 内部映射按映射后的型号调度。显式直转、固定账号组、跨提供源和混合权重规则保留原约束。
+- 限定生效时间、目标账号组的映射和 `loadbalance` 规则仍按原条件匹配。按剩余额度触发的映射需要先选出 Claude 账号，再用该账号的实际余额判断，命中后在同一账号上重新检查目标型号。严格原型号请求和已分流的请求跳过这一步。
+- 多提供源服务需要显式指定 `kiro/` 前缀才能参与默认分流。预览时保留与客户端相同的前缀，并指定服务和 Key，例如 `crosslane model-map test kiro/claude-opus-5 --service svc_example --api-key ak_example`。
+- 关闭调度或服务内有未纳管的账号时，原映射按原优先级生效。显式分流规则、目标预算或 `failover` 简写优先于默认策略。
+- 服务和 Key 仍需有权使用源和目标，目标账号必须有可信的 Terra 目录。默认接收无状态短文本和可转换的 Claude Code 工具及历史请求。严格原型号请求、无法安全转换的请求不会经此策略转到 GPT。费用倍率上限为 2.5，覆盖 Terra 相对 Haiku 4.5 的目录价格。目标并发和启动速率由所有服务共享。
+- 常规当班 60 分钟、轮休 30 分钟，每 10 分钟交接一批。可用[默认示例](examples/kiro-scheduling-default.toml)先做观察。下文以约 120 个账号、50 个在途请求说明容量估算和自定义策略。
 
 [完整 TOML 示例](examples/kiro-scheduling.toml) 展示分组路由、授权分流和飞书告警，显式保留旧版严格轮换参数。示例服务、Key、飞书机器人及自动分流都处于关闭状态。两份示例均以观察模式启动，可以离线校验。数值用于本地演练，未经生产压测。**请勿用示例覆盖已有配置。**
+
+### Opus 映射到 Sonnet 后如何分流
+
+如果已有 `claude-opus* → claude-sonnet-5.5` 和 `claude* → gpt-5.6-terra`，保留两条规则即可。先升级 CLI 和 daemon，再执行 `crosslane pool scheduling enable`。
+
+| 状态 | Opus 请求的去向 |
+| --- | --- |
+| Sonnet 有可用名额 | Sonnet，与直接请求 Sonnet 共用队列和容量 |
+| 普通和可借名额耗尽 | 只有缺口内的合格请求转到 Terra |
+| 仍有 Opus，Sonnet 已确认消失 | 按 Sonnet 的缺失证据分流，不再套一遍普通映射 |
+| Sonnet 恢复 | 新请求优先用 Sonnet，已发送的请求继续执行 |
+| 观察、冻结、关闭或自动策略未接管 | 两条普通映射按原优先级执行，数值越小越优先，同值按配置顺序 |
+
+执行 `crosslane config validate` 可查看规则名、位置、优先级遮挡和处理建议。如果希望关闭调度后仍优先走 Sonnet，应让 Opus 规则排在通配前。更换默认备用型号时，如果现有通配规则会在直转和自动分流之间改变用途，CLI 和 daemon 在应用前会拒绝该变更。请同步修改通配目标，或明确指定规则类型。
+
+需要覆盖默认行为时可单独选择下列规则。命令中的 `--kind` 对应配置里的 `type`。
+
+```sh
+# Sonnet 满载或缺失时用 Sol。其他型号仍用默认 Terra。
+crosslane model-map add --name sonnet-sol --kind fallback --source 'claude-sonnet*' --target gpt-5.6-sol
+
+# 让一类请求直接使用 GPT。优先级仍与普通映射一起比较。
+crosslane model-map add --name haiku-direct --kind direct --source 'claude-haiku*' --target gpt-5.6-terra --priority 0
+```
+
+- `fallback` 按实际调度型号独立排序。仅支持当前 Kiro 实例的单个 GPT 目标，使用非 Claude 账号组。同一目标共用并发和速率预算。命中后遇到权限、成本、健康或预算限制时，继续等主模型或返回受限原因，不再尝试 Terra。手写策略、观察、冻结和关闭时这类规则休眠。
+- `direct` 在关闭调度时也会检查原始模型和目标模型权限。请求要求原型号时不能换型号。跨提供源时需要在来源端开启 `allow_cross_provider_fallback`。余额条件命中后仍会在同一账号复核目标。
+- 普通纯 Claude 加权映射只选一次，重试沿用该结果。同一 Kiro 实例内，Sonnet 权重为 1、GPT 权重为 0 时，仍按 Sonnet 调度。含跨提供源目标的规则即使暂时将远端权重设为 0，也会锁定提供源，避免批次中途改权重导致后续请求改道。映射后的型号也用于成本倍率检查。
+- 如保留了具体的 `source_models` 列表，原始型号不在列表时，只有跳过旧通配直转后优先级最高的普通规则将请求映射到列表内的 Claude 型号，才会接管旧通配规则。加权映射要求所有可选目标都在列表内。
+- 单型号消失需要可信历史或明确授权及两轮完整目录确认。仅匹配 `claude*`、扫描失败、权限被拒或过期缓存均无法证明新型号消失。只有 GPT 账号时，启用检查会按服务和 Key 的权限、普通映射优先级和映射后的备用规则确认可用路径。被覆盖的规则和无权请求的来源不能作为启用依据。
+
+### 预览、状态与历史请求
+
+```sh
+crosslane model-map test claude-opus-5 --service svc_example --api-key ak_example --explain
+crosslane --json model-map test claude-opus-5 --service svc_example --api-key ak_example --scenario shortage
+crosslane pool scheduling status --model claude-sonnet-5.5 --service svc_example --api-key ak_example
+crosslane logs trace trace_0123456789abcdef0123456789abcdef
+```
+
+`--scenario` 支持 `current`、`shortage`、`model_absent`、`group_absent`、`recovered`。预览假定无状态短文本，只修改本次假设，不发推理、不刷新目录、不占用名额或启动令牌。用 `scenario_applied` 判断假设是否适用。加权映射列出各分支，账号余额条件待选定账号后确认。请提供服务和 Key ID 或名称，避免使用密钥。只指定 Key 时，账号列表限于该 Key 能通过已启用的 Kiro 服务访问的账号。缺少完整范围时，诊断显示 `missing_scope`。
+
+在 `diagnostics.routing` 中，`mapping_rule` 和 `scheduled_model` 描述普通映射，`fallback_rule` 和 `fallback_model` 描述备用策略。`trigger` 与 `blocked_by` 分别说明触发和阻止原因。预览只给 `predicted_model`。历史请求以 `sent_model` 和 `attempts` 为准，未发出的预约不算发送。旧日志没有诊断字段时，无法还原当时的选择。
+
+限定服务和 Key 查看状态时，`evidence` 给出单型号和整组证据，`capacity` 给出当前缺口和可用名额，`history` 分开记录决定、实际发送及成功时间。时间戳以 Unix 毫秒表示。下次复核时间不保证恢复。主模型已空闲但尚未发出新请求时，不能据此确认已回切。
 
 ## 1. 先确认版本和作用范围
 
@@ -18,7 +78,7 @@ crosslane --json config validate docs/examples/kiro-scheduling-default.toml
 crosslane --json config validate docs/examples/kiro-scheduling.toml
 ```
 
-- CLI 和所有服务进程都要支持该配置。旧版 `[pool.untagged]` 需要 `scheduling_schema >= 1`。使用简写或调整标签范围需要 `scheduling_schema >= 2`。应急轮换或按容量缺口分流需要 `scheduling_schema >= 3`。动态应急轮休和延期交班需要 `scheduling_schema >= 4`。目录限速配置需要 `scheduling_schema >= 5`。Claude Code 工具和历史消息分流需要 `scheduling_schema >= 6`。v2.5.6 不支持这套策略，旧进程可能忽略组约束，将别名当成普通映射处理。使用新语法前先升级程序。
+- CLI 和所有服务进程都要支持该配置。旧版 `[pool.untagged]` 需要 `scheduling_schema >= 1`。使用简写或调整标签范围需要 `scheduling_schema >= 2`。应急轮换或按容量缺口分流需要 `scheduling_schema >= 3`。动态应急轮休和延期交班需要 `scheduling_schema >= 4`。目录限速配置需要 `scheduling_schema >= 5`。Claude Code 工具和历史消息分流需要 `scheduling_schema >= 6`。按具体型号配置的 Claude 容量分流预设需要 `scheduling_schema >= 7`。当前默认的 `source_models = ["claude*"]` 需要 `scheduling_schema >= 8`。映射后调度、`direct` 和 `fallback` 需要 `scheduling_schema >= 9`。已有 Claude 内部映射时，若运行中的 daemon 只支持版本 8，CLI 会在写入配置前阻止开启默认分流。详细预览另需 daemon 返回 `route_diagnostics = true`。回滚到旧程序前，先恢复其支持的配置备份，避免旧程序拒绝新规则。v2.5.6 不支持这套策略，旧进程可能忽略组约束，将别名当成普通映射处理。使用新语法前先升级程序。
 - 按实例计算容量。同一上游身份只能由一个调度实例管理，多个实例须使用互不重叠的身份集合。本地数据目录锁无法防止不同目录重复导入同一个账号。
 - 默认只调度无标签的 Kiro 账号。调整范围不会改变服务的账号授权、Key、模型允许列表、额度或健康检查。Copilot 不参与。
 - 以账号的可信上游目录区分 `claude`、`non_claude` 和待确认。能用 Sonnet 不代表能用 Opus。曾经有 Claude 的账号不会因一次目录缩减立即进入非 Claude 组。静态目录、上游查询失败、目录过期、权限不明、排队或余额不足，都不能单独作为整组 Claude 消失的证据。
@@ -26,14 +86,13 @@ crosslane --json config validate docs/examples/kiro-scheduling.toml
 
 ### 升级后补齐配置
 
-升级不会自动改写已有配置。迁移命令需要同时升级 `crosslane` 和运行中的 `crosslaned`。命令操作 daemon 正在使用的配置文件，路径须指向普通文件，不能是符号链接。先执行 `crosslane config migrate --dry-run` 查看待补齐的字段路径。预览不显示配置值，不写盘、不备份、不重载。
+升级不会自动改写已有配置。迁移命令需要同时升级 `crosslane` 和运行中的 `crosslaned`。命令操作 daemon 正在使用的配置文件，路径须指向普通文件，不能是符号链接。先执行 `crosslane config migrate --dry-run` 查看待补齐的字段路径。预览的 `routing_notices` 按规则序号提示模式切换的影响。预览不显示配置值，不写盘、不备份、不重载。
 
-新安装的 `config.toml` 包含默认关闭的[容量分流模板](../crates/crosslane-core/src/config/capacity_failover.toml)。升级时，`config migrate` 分别检查调度和容量分流。
+新安装的 `config.toml` 已包含 `[pool.capacity_failover]`。可选的 `config migrate` 会补齐缺失字段并保留现有值。JSON 预览中的 `capacity_reference_added` 表示补入默认容量配置，字段路径见 `added`。已有 `capacity_shortage` 规则沿用原有请求类型和授权范围。
 
-- 没有容量分流规则或模板时，追加完整的注释模板。即使 v2.6.0 配置已有调度示例，也会补上这部分。JSON 预览用 `capacity_reference_added = true` 标识，注释不计入 `added` 字段列表。
-- 已有 `capacity_shortage` 规则时，按原有效值补齐规则、已有质量设置及对应目标预算中的缺项。整块质量设置或目标预算缺失时，只在注释模板中提供示例。保留显式开关、触发条件和请求类型。原来省略 `request_classes` 的规则仍只允许 `stateless_text`，不会自动授权 Claude Code。其他分流规则保持原样。
+已有具体型号列表时，`config migrate` 保留该列表。升级运行中的 daemon 后，执行 `crosslane pool scheduling enable` 才会把上一版未改动的完整默认配置升级为 `["claude*"]`。修改过来源列表、并发上限等参数的配置保留原值。如果仅手写了部分字段，补齐后恰好会和 V7 完整默认配置相同，迁移和启用会保留这张表的原有字段，缺项使用运行时默认值，避免下次启用误改手写列表。若希望这些自定义配置也覆盖后续新型号，可在 `crosslane config edit pool` 中将 `[pool.capacity_failover]` 下的 `source_models` 改为 `["claude*"]`。
 
-确认后执行 `crosslane config migrate`。daemon 按当前有效配置补齐缺项，保留已有值和注释。未配置调度时，调度部分只添加注释示例，不启用调度。迁移不会开启 GPT 分流，也不会替换已有的服务、Key 或分流授权。随安装位置变化的 `admin.socket` 若已省略，迁移后仍由运行环境决定。已有简写及其隐含值会保留，之后请直接修改对应字段，避免用简写和完整写法重复定义同一项。
+迁移保留原调度模式。已处于 `enforce` 或 `auto` 且没有手写分流策略的实例，升级后同样使用默认分流。随安装位置变化的 `admin.socket` 若已省略，迁移后仍由运行环境决定。已有简写及其隐含值会保留，之后请直接修改对应字段，避免用简写和完整写法重复定义同一项。
 
 校验通过且有变更时，daemon 先将原文件备份为同目录的 `config.toml.bak`，重名时依次使用 `.bak.1`、`.bak.2`。随后原子写入并更新配置快照，保留当前班表，不重启服务。若有尚未生效的热更新，先核对并单独处理，再执行迁移。只能通过重启生效的改动会单独提示。再次运行 `crosslane --json config migrate --dry-run` 可核实 `changed` 已为 `false`，重复迁移不会再创建备份。
 
@@ -41,7 +100,7 @@ crosslane --json config validate docs/examples/kiro-scheduling.toml
 
 两种兼容情况值得注意。显式使用 `strict` 时，省略的 `prefer_continuity` 和 `allow_shift_extension` 会按关闭处理。省略当班时长时，如果原有的错峰间隔或准备、临班窗口只适配旧版 180 分钟而无法适配 60 分钟，则保留 180 分钟。例如显式设置每 45 分钟错峰交接且未填当班时长，仍按 180 分钟当班。明确填入的值不会被改写。
 
-## 2. 从观察开始
+## 2. 可选的观察和范围调整
 
 首次可直接用命令开启观察。已有执行中的策略需要保留执行状态时，请用 `config edit pool` 修改范围，或用 `pool scheduling enable --scope all` 直接调整执行范围。`observe` 会退出执行。先确认 `models.dynamic_discovery = true`。
 
@@ -50,10 +109,14 @@ crosslane pool scheduling observe --tag prod --tag team-a
 crosslane pool scheduling status
 crosslane account list --provider kiro
 crosslane pool list --group claude --phase on-duty
-crosslane pool list --group non-claude --service svc_example
+crosslane pool list --group non-claude --service svc_example --api-key ak_example
 crosslane pool list --group pending
 crosslane pool list --abnormal
 ```
+
+`pool scheduling status` 显示汇总，`pool list` 列出账号名称、完整 ID 和轮换明细。自定义名称为空时使用邮箱。
+`--group unknown` 包含待复核账号，`--group pending` 只看待复核账号。`--abnormal` 选出健康异常、未分组、高负载或冻结的账号。多个条件同时生效。
+按服务筛选时，如果服务绑定多把 Key，需要同时传入 `--api-key` 和对应的 ID 或名称。只指定 Key 时，查询范围是绑定该 Key 的所有已启用 Kiro 服务所允许的账号并集。要验证某个服务上的映射和容量分流，请同时指定服务和 Key。旧版 daemon 无法确认仅按 Key 筛选时，CLI 会停止展示，请补传 `--service` 或升级 `crosslaned`。更多筛选示例见 `crosslane pool list --help`。
 
 | 调度范围 | 哪些账号进入轮换与分组策略 |
 |---|---|
@@ -140,7 +203,7 @@ target_utilization = 0.80
 |---|---|
 |省略调度配置|首次运行保持原有调度。尚有历史班次、排空或轮休时会拒绝直接移除。恢复原块并先切到观察模式。|
 |`observe`|模拟轮换并采集目录。正常请求继续原调度，组映射和自动转入不接管流量。|
-|`enforce` / `auto`|启用轮换、按组筛选、等待预算及明确获批的分流。|
+|`enforce` / `auto`|启用轮换、按组筛选、等待预算及默认或手写分流。|
 |`hold`|保留已批准的人数边界，继续换班、补位、轮休和健康保护。按手动上限控制，暂停自动升档和新增借用。已独立授权的整组切换仍需单独关闭。|
 
 ```sh
@@ -335,9 +398,9 @@ crosslane --json model-map test claude-opus-5 --provider kiro --service svc_exam
 
 `model-map test` 使用当前目录和权限做只读预览，不发起推理。带条件规则的预览假设请求符合无状态短文本条件，不能保证实际请求也会转入。对有服务或 Key 条件的规则，请带上这两个参数。直接路由也支持 `loadbalance`，只在可用且权重大于零的目标中抽取。**只有这个别名时，Claude 请求不会自动改走 GPT。**
 
-## 5. 按需启用自动分流
+## 5. 自定义分流规则与预算
 
-完整示例将目标转入预算、命名映射和条件规则分开配置。条件规则的 `source_models` 只接受逐一批准的具体 Claude ID，不接受 `claude-*`。每条规则引用同一实例内单目标、非 Claude 组的 GPT 别名或替换规则。避免用其它映射覆盖源型号或目标。原有的 `untagged_only = true` 始终限制来源和目标，使用 `scope = "all"` 也不会解除。若要让有标签账号参与你批准的分流，需使服务授权范围与调度范围匹配，并核对规则中的 `untagged_only`。仅选有标签账号时，`untagged_only = true` 与所选范围没有交集。若服务混入未调度的账号，不会根据部分范围的目录推断整组缺失。
+需要限制具体服务和 Key、改用其他触发条件时，再配置本节的手写规则。完整示例将目标转入预算、命名映射和条件规则分开配置。手写的 `claude.failover` 规则只接受逐一批准的具体 Claude ID。`source_models = ["claude*"]` 用于上面的 `[pool.capacity_failover]` 默认策略。每条手写规则引用同一实例内单目标、非 Claude 组的 GPT 别名或替换规则。避免用其它映射覆盖源型号或目标。原有的 `untagged_only = true` 始终限制来源和目标，使用 `scope = "all"` 也不会解除。若要让有标签账号参与你批准的分流，需使服务授权范围与调度范围匹配，并核对规则中的 `untagged_only`。仅选有标签账号时，`untagged_only = true` 与所选范围没有交集。若服务混入未调度的账号，不会根据部分范围的目录推断整组缺失。
 
 短格式下，`fallback_model = "gpt-5.6-sol"` 相当于为这个 GPT 型号设置一份默认转入预算。`failover = "adaptive"` 或 `"overflow"` 设置已授权规则的部分分流策略，未单独填写触发条件时使用成员损失与持续高负载。只有预设和预算时不发生改模，`config validate` 和 `pool scheduling status` 会提示缺少分流规则。还需按完整示例配置命名映射、服务、Key、具体源模型与质量验收。`failover = "off"` 关闭包括整组缺失在内的自动分流。`failover = "observe"` 不能与整组自动切换同时使用。
 
@@ -408,9 +471,7 @@ max_requests_per_second = 12
 
 `capacity_shortage` 是独立的可选触发条件，需要 `scheduling_schema >= 3`。它适用于账号额度不足、正在轮休、其它服务占满共享账号或当前在途超出可用名额的情况。仅配置 `claude_group_empty` 不会在额度耗尽时接管。应急轮换与此触发条件可以分别启用。
 
-首次配置可用 `crosslane config edit` 编辑完整文件，搜索“Claude 容量分流”。模板包含共享目标预算、分流规则、质量标准、部分分流参数和目标映射。规则与映射的 `enabled` 均为 `false`，`when = "never"`、`quality.accepted = false`、`partial.mode = "off"`。模板列出 `stateless_text` 和 `claude_code` 两类请求，未验收的类型请移除。
-
-首次执行 `pool scheduling observe` 时，CLI 会沿用完整容量模板中的调度表名。已有调度配置时，以实际使用的 `pool.scheduling` 或 `pool.untagged` 为准。复用已有的映射和预算。如果已有 `model_mapping = []`，请先移除空数组再使用 `[[model_mapping]]`。非空内联数组应在原处合并，避免重复定义。按实际服务、Key ID 和模型填写，核验目标和质量后按上节步骤分阶段启用。
+内置策略已经使用 `capacity_shortage`。手写规则可参考[完整示例](examples/kiro-scheduling.toml)，沿用文件已有的 `pool.scheduling` 或 `pool.untagged` 表名。按实际服务和 Key 填写 ID，复用已配置的目标预算及映射。已有非空内联数组时在原处合并，避免重复定义。
 
 在**已有且获批**的具体 Claude → GPT 规则的 `partial` 表内合并这些字段。若已有其它触发条件，按需保留它们。使用顶层 `failover = "overflow"` 或 `"adaptive"` 简写时省略下面的 `mode`。
 
@@ -441,9 +502,9 @@ triggers = ["capacity_shortage"]
 request_classes = ["stateless_text", "claude_code"]
 ```
 
-- 默认 `["stateless_text"]` 保持原行为。只写 `["claude_code"]` 时，仅允许下面的 Claude Code 请求补缺。启用前请在目标模型上验证真实工具调用、长上下文、流式返回和费用，再核准 `quality`。历史和工具定义会随请求发送到目标账号。该类型按请求大小及是否流式单独统计质量，低流量时注意上文的质量窗口和试放条件。
+- 手写规则默认只允许 `["stateless_text"]`。只写 `["claude_code"]` 时，仅允许下面的 Claude Code 请求补缺。启用前请在目标模型上验证真实工具调用、长上下文、流式返回和费用，再核准 `quality`。历史和工具定义会随请求发送到目标账号。该类型按请求大小及是否流式单独统计质量，低流量时注意上文的质量窗口和试放条件。
 - 适用于 Kiro 的 `/v1/messages`。通过 Claude Code 客户端标识或 `metadata.user_id` 中的设备或会话信息识别客户端。请求可声明客户端工具，或自带含有 `assistant` 消息的多轮历史。连续的 `user` 消息按一轮处理。支持配对的 `tool_use` 和 `tool_result`、并行工具结果、客户端 ToolSearch 引用和会话标识。工具仍由客户端执行。
-- 只有授权范围内同型号 Claude 的普通名额和可用突发名额都用尽、存在实际缺口时才转入。其它触发条件、整组消失或主动减压不会单独触发此类分流。Claude 恢复后，下一次请求可直接回到 Claude。发送后的故障不会导致网关重放这次调用。
+- 只有授权范围内同型号 Claude 的普通名额和可用突发名额都用尽、存在实际缺口时才转入。手写规则中，整组消失或主动减压不会单独触发此类分流。内置策略也允许在确认整组缺失后接管符合条件的 Claude Code 请求。Claude 恢复后，下一次请求可直接回到 Claude。发送后的故障不会导致网关重放这次调用。
 - 请求指定原模型、引用服务端状态、包含托管工具、由服务端代码执行发起的工具调用、图片、文档、未配对的调用或需要压缩历史时，保留原模型路径。目标容纳不下上下文、请求的 `max_tokens` 超限，或仅在转换到目标模型后超过请求体字节上限时，发送前退回原模型。仍无名额时适用原有排队和超时规则。
 - `/v1/messages/count_tokens` 按当时的可用容量预览模型，在本地估算输入，不预占账号。若备用模型的输入窗口、输出上限或请求体字节预算不足，则按原模型重新计数。实际生成时重新检查容量和上下文窗口。
 

@@ -26,7 +26,7 @@ OpenAI Chat Completions、OpenAI Responses 和模型列表接口。使用 `cross
 
 ## 架构
 
-[![Crosslane 架构与功能开关](docs/assets/crosslane-architecture.zh-CN.png)](docs/assets/crosslane-architecture.zh-CN.png)
+[![Crosslane 将请求路由到 Kiro 或 GitHub Copilot。Kiro 动态调度优先使用普通映射后的 Claude 型号，容量不足、确认该型号或整组缺失时将符合条件的请求分流到 gpt-5.6-terra，恢复后新请求回切。Claude Code Auto Mode 通过独立的 Kiro 请求审核工具调用，客户端执行工具并回传结果。](docs/assets/crosslane-architecture.zh-CN.png)](docs/assets/crosslane-architecture.zh-CN.png)
 
 ## 快速开始
 
@@ -106,19 +106,16 @@ Claude Code 的 `ANTHROPIC_BASE_URL` 指向服务地址，例如 `http://127.0.0
 
 ## Kiro 调度与配置升级
 
-Kiro 轮换需主动启用。[默认示例](docs/examples/kiro-scheduling-default.toml)先观察无标签账号。
-启用后，Claude 账号常规当班 60 分钟、轮休 30 分钟，每 10 分钟错峰交接一批。
-库存不足时默认优先保持服务，按需调整在岗人数和新轮休时长。没有合格替补时，
-符合条件的账号可延期一次，最长 15 分钟。
+升级 `crosslane` 和 `crosslaned` 后，用 `crosslane pool scheduling enable` 开启 Kiro 动态调度。
+默认 `source_models = ["claude*"]`，新增 Claude 型号自动参与。优先使用普通映射后的 Claude 型号，容量不足、确认该型号或整组缺失时将符合条件的请求转给 `gpt-5.6-terra`，
+恢复后自动回切。首次默认调度无标签账号。使用 `crosslane pool scheduling status` 查看状态。
+原有 `claude* → gpt-5.6-terra` 直转映射可以保留。默认策略生效时跳过该映射，其他映射按原优先级匹配。关闭调度后原映射恢复。
+例如 Opus 映射到 Sonnet 后，与直接请求 Sonnet 共用名额。用 `crosslane model-map test claude-opus-5 --service SERVICE --api-key KEY_ID --explain` 检查预计路径。
 
-升级 `crosslane` 和 `crosslaned` 后，先用 `crosslane config migrate --dry-run` 预览缺少的字段名，预览不写盘。
-执行 `crosslane config migrate` 时，校验通过且有变更才会备份原文件、补齐缺项并更新配置快照，保留已有值和注释。
-未配置调度时，调度部分只添加注释示例。
-
-新配置自带默认关闭的[容量分流模板](crates/crosslane-core/src/config/capacity_failover.toml)，涵盖 `stateless_text` 和 `claude_code` 两类请求。
-如果没有容量分流规则或模板，迁移会追加这份注释模板。已有 `capacity_shortage` 规则只补缺项，保留原有请求类型和授权范围。
-迁移不会开启 GPT 分流。容量估算和授权范围见
-[Kiro 调度指南](docs/kiro-scheduling.md)。
+新配置包含 [`[pool.capacity_failover]` 默认值](crates/crosslane-core/src/config/capacity_failover.toml)。
+旧配置在开启时自动补齐缺项。手写策略优先。使用 `crosslane config migrate --dry-run` 可预览全量迁移，
+`crosslane config migrate` 会备份并补齐缺项，保留原值和调度模式。
+详见 [Kiro 调度指南](docs/kiro-scheduling.md)。
 
 ## 日常命令
 
@@ -126,6 +123,8 @@ Kiro 轮换需主动启用。[默认示例](docs/examples/kiro-scheduling-defaul
 crosslane status
 crosslane service list
 crosslane models list
+crosslane pool list --abnormal
+crosslane guide pool
 crosslane stats --since 1h
 crosslane logs show --tail 100
 crosslane logs trace TRACE_ID

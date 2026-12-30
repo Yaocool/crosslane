@@ -86,6 +86,8 @@ crosslane help account --all
 | --- | --- |
 | `provider` | 上游实例、驱动设置、默认模型和回退策略 |
 | `account` | 上游登录账号、凭证、健康状态与标签 |
+| `pool` | 账号池、Kiro 模型评分、账号轮换与容量分流 |
+| `claude-code` | Kiro Messages 的服务端工具审核 |
 | `service` | 业务监听、允许来源、客户端 Key 绑定和账号池 |
 | `apikey` | 客户端访问凭据、来源/模型权限、限额与用量 |
 | `models` / `model-map` | 模型目录与全局禁用 / 客户端模型名映射规则 |
@@ -151,6 +153,19 @@ Kiro 批量添加使用独立的 `email,password` 两列 CSV；支持带引号�
 完成后，再使用当前登录密码重试。Crosslane 不会自动修改组织密码；`add-sso --headful`
 仍可用于手工处理浏览器中的验证步骤。
 
+SSO 和 Device Flow 批量添加时，按 Ctrl+C 会停止提交后续行，取消本批次中
+尚未开始保存的登录，并等待对应浏览器清理完成。并发 SSO 请求和排队等写入锁
+的登录也会取消。已保存的账号会保留，已开始的写入会报告最终结果。两个批次
+同时登录同一邮箱时，后来的请求会在启动浏览器前被拒绝。
+
+批量命令的 JSON 汇总中，`cancelled` 表示批次已停止，`skipped` 只统计未启动的行。
+已确认取消的行不计入 `errors`。如果保存失败或无法确认取消，请查看错误信息。
+
+CLI 和 daemon 都需更新，才能在 CLI 异常断开时清理对应登录。
+Docker 部署需同时更新镜像和宿主机的 `crosslane` 包装脚本。使用项目提供的脚本时，
+在新版源码目录中运行 `sudo sh deploy/install-crosslane-wrapper.sh` 更新默认安装。
+直接运行 `docker exec -i` 会绕过包装脚本的中断处理。
+
 Kiro 上游端点与协议说明见[客户端兼容](client-compatibility.zh-CN.md#kiro-端点与上游拒绝)。
 
 #### 设备码登录
@@ -185,7 +200,7 @@ Kiro 只返回用户 ID 或显示名时，自动用 CSV 当前行的邮箱或 `-
 `[sso].login_timeout_secs` 秒，设备码到期也会结束登录。需要 MFA、验证码或选择
 Profile 时，请单独用 `--auth device-flow --email user@example.com` 手动登录。
 
-单行失败后继续下一行，按 Ctrl+C 会取消当前登录并停止后续账号。
+单行失败后继续下一行。按 Ctrl+C 会停止本批次。
 `--json` 输出一份汇总，包含 `accounts`、`errors`、
 `complete`、`cancelled` 和 `skipped`。有失败或取消时命令以非零状态退出。
 
@@ -397,6 +412,21 @@ crosslane model-map test claude-sonnet-4.6 --service team-api
 省略白名单时，新增服务也适用该规则。测试绑定多个 Key 的服务时，另加 `--api-key KEY_ID`。
 
 用 `crosslane model-map edit to-terra --clear-excluded-services` 清空排除名单。
+
+### 排查映射后的 Kiro 调度
+
+```sh
+crosslane model-map test claude-opus-5 --service team-api --api-key KEY_ID --explain
+crosslane --json model-map test claude-opus-5 --service team-api --api-key KEY_ID --scenario model_absent
+crosslane pool scheduling status --model claude-sonnet-5.5 --service team-api --api-key KEY_ID
+crosslane logs trace TRACE_ID
+```
+
+用 Key ID 或名称查询，多提供源服务需保留实际调用的 `kiro/` 前缀。Opus 映射到 Sonnet 后，查看 Sonnet 的容量和目录。普通映射按原始模型匹配一次，`--kind fallback` 只在需要分流时使用映射后的型号匹配，`--kind direct` 直接使用命中的目标。见[调度指南](kiro-scheduling.md)。
+
+预览不会占用名额。`diagnostics.routing.trigger` 记录触发原因，`blocked_by` 记录阻止原因。例如 `capacity_shortage` 和 `target_rate` 同时出现时，主模型已满且备用目标启动受限。用响应头的 `x-trace-id` 或 `request-id` 查实际发送和最终结果。预览的 `predicted_model` 无法证明历史请求已经发送。
+
+用 `crosslane --json stats --detail --recent 50` 查看 `routing_recent`。该统计只覆盖本次返回的近期请求中带路由诊断的记录。按首次实际发送区分主模型、显式直转和分流，另列未发送、阻止原因及尝试次数。每次实际向上游发送计一次，含重试。本地拒绝不计入尝试次数。加权预览按分支分别采样，并发时各分支的可用名额可能变化。
 `--clear-services` 只清空白名单。请先升级 `crosslaned`，旧版可能忽略排除名单。
 
 ### 客户端鉴权
@@ -409,6 +439,30 @@ crosslane model-map test claude-sonnet-4.6 --service team-api
 crosslane help service edit
 crosslane help apikey edit
 ```
+
+## 核对账号池与轮换
+
+| 要查什么 | 命令 |
+| --- | --- |
+| 各来源的账号、认证和模型目录 | `crosslane pool` |
+| 哪些账号能接收某个模型的请求，以及其余账号被跳过的原因 | `crosslane pool -p kiro --model claude-opus-5 --explain` |
+| 指定服务和 Key 可用的调度成员 | `crosslane pool list --service team-api --api-key KEY_ID` |
+| 哪些账号在岗、轮休或等待复核 | `crosslane pool list --help` 列出筛选条件，`crosslane pool list` 显示明细 |
+| 调度模式、整体容量与排队情况 | `crosslane pool scheduling status` |
+
+请求模型和预览目标不同时，表头会同时标出两者。全局预览可能命中不同的模型映射，
+核对某个服务的实际路径时请同时指定 `--service` 和 `--api-key`。Key 使用名称或 ID。
+
+只指定 Key 时，账号范围是绑定该 Key 的所有已启用 Kiro 服务允许的账号并集。
+旧版 daemon 无法确认该范围时，CLI 会停止展示。请补传 `--service` 或升级 `crosslaned`。
+
+汇总中的目录匹配只表示模型已收录，轮休、并发限制等仍可能阻止接单。
+终端表格并排列出账号名称和完整 ID。Kiro 优先显示自定义名称，未设置时显示邮箱。Copilot 同时显示登录名和备注。
+同名账号可用 `crosslane account show ACCOUNT_ID -p kiro` 查看详情。旧版 daemon 未返回名称时显示 `-`。
+调度和限定服务范围的 JSON 保留原有脱敏规则。请在共享终端输出前检查名称与邮箱。
+
+`pool list` 只显示调度成员和仍受轮休约束的账号。未开启调度时，可用 `crosslane account list -p kiro`
+查看全部 Kiro 账号。更多示例见 `crosslane guide pool` 和 [Kiro 调度指南](kiro-scheduling.md)。
 
 ## 模型与额度
 

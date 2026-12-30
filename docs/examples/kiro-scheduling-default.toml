@@ -1,6 +1,6 @@
 # 当前轮换默认值。先观察无标签 Kiro 账号，核对目录和交接计划。
 # 合并到已有配置时保留原作用范围、服务、Key 和授权规则。
-# 此示例没有 GPT 分流规则。
+# 运行 crosslane pool scheduling enable 后才执行下方的 Claude 容量分流。
 [models]
 dynamic_discovery = true
 
@@ -20,3 +20,30 @@ prefer_continuity = true
 min_emergency_rest_minutes = 5
 allow_shift_extension = true
 max_shift_extension_minutes = 15
+
+# Kiro Claude 容量分流。仅在 pool scheduling enable 后生效。
+# 仅使用服务已绑定的 Key 及其允许的模型和账号。手写分流策略优先。
+[pool.capacity_failover]
+enabled = true
+target_model = "gpt-5.6-terra"
+source_models = ["claude*"]
+request_classes = ["stateless_text", "claude_code"]
+when = "claude_group_empty"
+partial_mode = "overflow"
+triggers = ["capacity_shortage"]
+allow_zero_on_duty = true
+allow_empty_start = true
+allow_recovery_probe = true
+absence_recheck_seconds = 5
+recovery_stable_seconds = 120
+recovery_grace_seconds = 300
+# 所有服务共享的转入预算。正常名额和可借名额优先给原 Claude 型号。
+max_inflight = 50
+starts_per_second = 5
+start_burst = 50
+# 目标质量保护与最高费用倍率。Terra 相对 Haiku 4.5 的目录倍率为 2.5。
+max_ttft_ms = 60000
+max_idle_ms = 120000
+max_duration_ms = 600000
+min_success_rate = 0.95
+max_cost_ratio = 2.5

@@ -33,7 +33,7 @@ project.
 
 ## Architecture
 
-[![Crosslane architecture and feature flags](docs/assets/crosslane-architecture.png)](docs/assets/crosslane-architecture.png)
+[![Crosslane routes requests to Kiro or GitHub Copilot. Kiro dynamic scheduling prefers the Claude model selected by ordinary mappings. Eligible requests can use gpt-5.6-terra when capacity runs out or the model or Claude group is confirmed absent. New requests return to Claude on recovery. Claude Code Auto Mode reviews tool calls through a separate Kiro request. The client runs the tools and returns results.](docs/assets/crosslane-architecture.png)](docs/assets/crosslane-architecture.png)
 
 ## Quick start
 
@@ -119,25 +119,24 @@ Use TLS and restrict network access when exposing a service beyond the local hos
 
 ## Kiro scheduling and upgrades
 
-Kiro rotation is opt-in. The [default example](docs/examples/kiro-scheduling-default.toml)
-starts in observation mode for untagged accounts. Once enabled, Claude accounts
-normally work for 60 minutes, rest for 30 minutes, and hand off in batches every
-10 minutes. If the pool runs short, the scheduler adjusts staffing and rest
-periods to keep serving requests. An eligible account without a replacement can
-extend its shift once by up to 15 minutes.
+After upgrading both `crosslane` and `crosslaned`, run `crosslane pool scheduling enable`.
+The default `source_models = ["claude*"]` includes new Claude models automatically.
+Kiro schedules the Claude model selected by the ordinary mapping. For example,
+Opus mapped to Sonnet shares slots with requests for Sonnet. Eligible requests
+spill over to `gpt-5.6-terra` when capacity runs out or trusted catalogs confirm
+that the selected model or the entire Claude group is gone.
+New requests return to Claude as slots recover. The initial scope covers untagged accounts.
+Use `crosslane pool scheduling status` to check the active policy.
+You can keep an existing `claude* → gpt-5.6-terra` mapping. The default policy skips
+that direct mapping while active. Other mappings retain their priority. Disabling
+scheduling restores the original mapping order.
+Inspect the predicted path with `crosslane model-map test claude-opus-5 --service SERVICE --api-key KEY_ID --explain`.
 
-After upgrading both `crosslane` and `crosslaned`, run
-`crosslane config migrate --dry-run` to preview missing field names without
-writing files. Run `crosslane config migrate` to validate the proposed changes.
-If changes are needed, the daemon backs up the file, fills missing settings and
-updates its snapshot without restarting services. Existing values and comments are preserved.
-If scheduling is absent, its settings appear only in a commented example.
-
-New configurations include a disabled [capacity failover template](crates/crosslane-core/src/config/capacity_failover.toml)
-for `stateless_text` and `claude_code` requests. Migration adds the commented
-template when no capacity rule or template exists. For existing `capacity_shortage`
-rules it fills missing defaults without expanding the approved request classes.
-Migration never enables GPT failover. See the
+New configurations include [capacity failover settings](crates/crosslane-core/src/config/capacity_failover.toml).
+Enabling scheduling fills missing settings in older files. Explicit policies take precedence.
+For a broader upgrade, preview `crosslane config migrate --dry-run` and run
+`crosslane config migrate` to back up the file and add missing fields.
+Migration preserves existing values and scheduling mode. See the
 [scheduling guide](docs/kiro-scheduling.md) for capacity planning and permissions.
 
 ## Daily commands
@@ -146,6 +145,8 @@ Migration never enables GPT failover. See the
 crosslane status
 crosslane service list
 crosslane models list
+crosslane pool list --abnormal
+crosslane guide pool
 crosslane stats --since 1h
 crosslane logs show --tail 100
 crosslane logs trace TRACE_ID

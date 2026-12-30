@@ -94,6 +94,8 @@ specific action, use its path with `help`, such as `crosslane help service edit`
 | --- | --- |
 | `provider` | Upstream instances, driver settings, default models, and fallback policy |
 | `account` | Upstream logins, credentials, health, and tags |
+| `pool` | Account availability, Kiro scores, rotation, and capacity fallback |
+| `claude-code` | Tool review for Claude Code requests to Kiro Messages |
 | `service` | Business listeners, allowed providers, client key bindings, and account pools |
 | `apikey` | Client credentials, provider/model permissions, limits, and usage |
 | `models` / `model-map` | Model discovery and global disabling / client model mapping rules |
@@ -171,6 +173,23 @@ the specific blocker immediately. Complete that organization sign-in step, then
 retry with the current login password. Crosslane does not change organization
 passwords; `add-sso --headful` remains available for manual browser verification.
 
+During a Kiro SSO or Device Flow import, Ctrl+C stops new rows, cancels pending
+logins in that batch and waits for browser cleanup. This includes concurrent SSO
+requests and logins waiting for a write lock. Saved accounts remain in place.
+Writes already in progress report their final outcome. A second login for an
+email already in progress is rejected before another browser starts.
+
+In the JSON summary, `cancelled` indicates that the batch was interrupted and
+`skipped` counts only rows that never started. Confirmed cancellations are
+excluded from `errors`. Check this field for failed writes or missing cancellation
+acknowledgements.
+
+Update both the CLI and daemon to enable cleanup on unexpected CLI disconnects.
+For Docker deployments, update both the image and the host's `crosslane`
+wrapper. For the default wrapper installation, run
+`sudo sh deploy/install-crosslane-wrapper.sh` from the updated checkout.
+Calling `docker exec -i` directly bypasses the wrapper's interrupt handling.
+
 For Kiro endpoint and protocol details, see [client compatibility](client-compatibility.md#kiro-endpoints-and-upstream-refusals).
 
 #### Device code login
@@ -212,8 +231,8 @@ login waits up to `[sso].login_timeout_secs` seconds or until the device code
 expires. If an account requires MFA, a CAPTCHA or a profile choice, sign in
 separately with `--auth device-flow --email user@example.com`.
 
-The batch continues after individual failures. Ctrl+C cancels the current
-login and stops the batch. With `--json`, stdout contains one summary with `accounts`, `errors`,
+The batch continues after individual failures. Ctrl+C stops the batch.
+With `--json`, stdout contains one summary with `accounts`, `errors`,
 `complete`, `cancelled` and `skipped`. Failures and cancellation produce a
 nonzero exit status.
 
@@ -459,6 +478,36 @@ Explicit cross-provider mappings still require the source provider's
 allowed by the service and key. Correlate `upstream.provider.selected` and
 `upstream.provider.failover` log events with `trace_id` to inspect decisions.
 
+### Diagnose Kiro routing after a model mapping
+
+```sh
+crosslane model-map test claude-opus-5 --service team-api --api-key KEY_ID --explain
+crosslane --json model-map test claude-opus-5 --service team-api --api-key KEY_ID --scenario model_absent
+crosslane pool scheduling status --model claude-sonnet-5.5 --service team-api --api-key KEY_ID
+crosslane logs trace TRACE_ID
+```
+
+Pass a key ID or name. Keep the client's `kiro/` prefix on multi-provider services.
+If Opus maps to Sonnet, check the slots and catalog for Sonnet. Ordinary mappings
+run once on the original input. A `--kind fallback` rule selects a single Kiro GPT
+backup for the scheduled model. A `--kind direct` rule routes directly to its target.
+Both require scheduling schema 9. During observation, hold or disable, fallback
+rules stay dormant and the original static mapping order applies.
+
+Use `current`, `shortage`, `model_absent`, `group_absent` or `recovered` to preview a
+short stateless request without consuming a slot. Check `diagnostics.routing.trigger`
+and `blocked_by` separately. For example, `capacity_shortage` and `target_rate` mean
+the primary is full and the backup cannot start another request yet. The preview
+reports `predicted_model`. Use the response's `x-trace-id` or `request-id` to look up
+`sent_model`, attempts and the terminal outcome. Older traces may lack these fields.
+
+Use `crosslane --json stats --detail --recent 50` to inspect `routing_recent`.
+It covers the returned recent requests with routing data. The first send determines
+the primary, direct or transfer count. Unsent requests, blocking reasons and
+attempts are counted separately. Attempts count actual upstream sends, including
+retries. A local rejection adds no attempts. Weighted previews sample each branch in turn.
+Availability can change between samples under concurrent traffic.
+
 ### View and edit model mappings by service name
 
 Find service names with `crosslane service list`. This example excludes `team-api`
@@ -502,6 +551,38 @@ before changing access:
 crosslane help service edit
 crosslane help apikey edit
 ```
+
+## Checking account availability and rotation
+
+| Question | Command |
+| --- | --- |
+| Which accounts and models has each provider discovered? | `crosslane pool` |
+| Which Kiro accounts can serve a model, and why are others skipped? | `crosslane pool -p kiro --model claude-opus-5 --explain` |
+| Which scheduled accounts are in scope for a service and key? | `crosslane pool list --service team-api --api-key KEY_ID` |
+| Who is on duty, resting, or waiting for verification? | `crosslane pool list` shows members. `crosslane pool list --help` explains the filters. |
+| What is the current mode, capacity, and queue depth? | `crosslane pool scheduling status` |
+
+When the preview targets a different model, the heading shows both model IDs.
+A global preview may match different rules. To check a specific route, provide
+both `--service` and `--api-key`. Use the key name or ID.
+
+A key-only query includes accounts allowed by any enabled Kiro service bound
+to that key. If an older daemon cannot confirm this scope, the CLI stops before
+displaying accounts. Supply `--service` as well or upgrade `crosslaned`.
+
+A catalog match in the overview means the model is listed. Rotation and
+concurrency limits can still prevent dispatch. The terminal shows the full
+account ID next to the display name. Kiro uses the account label when set and
+the email address otherwise. Copilot shows the login and any label. Use
+`crosslane account show ACCOUNT_ID -p kiro` to distinguish accounts with the
+same name. A dash indicates a missing name, which can occur with older daemons.
+Review names and email addresses before sharing terminal output. Scheduled and
+scoped JSON responses retain their existing redaction rules.
+
+`pool list` includes scheduled members and accounts completing a previous
+rotation. Use `crosslane account list -p kiro` for the full inventory even when
+scheduling is off. See `crosslane guide pool` and the
+[Kiro scheduling guide](kiro-scheduling.md) for examples.
 
 ## Models and quotas
 
