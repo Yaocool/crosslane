@@ -383,15 +383,9 @@ fn commented_rotation_example_matches_the_opt_in_defaults() {
 }
 
 #[test]
-fn capacity_template_is_complete_and_disabled_even_with_valid_bindings() {
-    assert!(DEFAULT_CONFIG_TOML.contains(CAPACITY_FAILOVER_TEMPLATE));
-    let template = CAPACITY_FAILOVER_TEMPLATE
-        .lines()
-        .map(|line| line.strip_prefix("# ").unwrap_or(line))
-        .collect::<Vec<_>>()
-        .join("\n");
+fn capacity_defaults_are_real_settings_but_only_execution_builds_routes() {
     let raw = format!(
-        r#"{template}
+        r#"{DEFAULT_CONFIG_TOML}
 [[api_key]]
 id = "ak_example"
 name = "test"
@@ -404,26 +398,101 @@ port = 6201
 api_key_ids = ["ak_example"]
 "#
     );
-    let config: Config = toml::from_str(&raw).unwrap();
-    config.validate().unwrap();
-    let policy = config.pool.untagged.unwrap();
-    assert_eq!(policy.transfer_target.len(), 1);
-    assert_eq!(policy.claude.failover.len(), 1);
-    let rule = &policy.claude.failover[0];
-    assert!(!rule.enabled);
-    assert_eq!(rule.when, FailoverWhen::Never);
-    assert!(!rule.quality.as_ref().unwrap().accepted);
-    assert_eq!(rule.partial.mode, PartialMode::Off);
-    assert_eq!(rule.partial.triggers, [PartialTrigger::CapacityShortage]);
+    let doc = raw.parse::<toml::Value>().unwrap();
     assert_eq!(
-        rule.partial.request_classes,
-        ["stateless_text", "claude_code"]
+        doc["pool"]["capacity_failover"],
+        toml::Value::try_from(CapacityFailoverConfig::default()).unwrap()
     );
-    assert_eq!(config.model_mapping.len(), 1);
-    let mapping = &config.model_mapping[0];
-    assert!(!mapping.enabled);
-    assert_eq!(mapping.name, rule.target_mapping);
-    assert_eq!(mapping.target_models[0], policy.transfer_target[0].model);
+    for mode in [None, Some("observe"), Some("hold"), Some("enforce")] {
+        let extra = mode.map_or_else(String::new, |m| {
+            format!("\n[pool.scheduling]\nmode = '{m}'")
+        });
+        let config: Config = toml::from_str(&format!("{raw}{extra}")).unwrap();
+        config.validate().unwrap();
+        let routing = config.clone().into_kiro_routing();
+        assert!(config.model_mapping.is_empty());
+        if mode != Some("enforce") {
+            assert!(routing.model_mapping.is_empty());
+            continue;
+        }
+        let policy = routing.pool.untagged.unwrap();
+        assert_eq!(policy.transfer_target.len(), 1);
+        assert_eq!(policy.claude.failover.len(), 1);
+        let rule = &policy.claude.failover[0];
+        assert!(rule.automatic && rule.enabled && rule.approved_quality().is_some());
+        assert_eq!(rule.service_ids, ["svc_example"]);
+        assert_eq!(rule.api_key_ids, ["ak_example"]);
+        assert_eq!(rule.source_models, ["claude*"]);
+        for name in [
+            "claude-opus-5.1",
+            "anthropic.claude-future-7",
+            "claude-next-10",
+        ] {
+            assert!(rule.matches_source(name));
+        }
+        for name in [
+            "claude*",
+            "auto",
+            "gpt-5.6-terra",
+            "copilot/claude-opus-5",
+            "claude-",
+        ] {
+            assert!(!rule.matches_source(name));
+        }
+        assert_eq!(rule.when, FailoverWhen::ClaudeGroupEmpty);
+        assert_eq!(rule.partial.mode, PartialMode::Overflow);
+        assert_eq!(rule.partial.triggers, [PartialTrigger::CapacityShortage]);
+        assert_eq!(
+            rule.partial.request_classes,
+            ["stateless_text", "claude_code"]
+        );
+        assert_eq!(routing.model_mapping[0].target_models, ["gpt-5.6-terra"]);
+        assert!(routing.model_mapping[0].source_models.is_empty());
+        assert_eq!(routing.model_mapping[0].name, rule.target_mapping);
+    }
+}
+
+#[test]
+fn capacity_defaults_yield_to_operator_settings_and_validate_limits() {
+    for mode in ["off", "observe"] {
+        let raw = format!(
+            "[pool.capacity_failover]\nwhen = 'never'\npartial_mode = '{mode}'\n[pool.scheduling]\nmode = 'enforce'"
+        );
+        let config: Config = toml::from_str(&raw).unwrap();
+        config.validate().unwrap();
+        assert!(!config.uses_capacity_defaults());
+    }
+    for value in ["enabled = false", "enabled = true"] {
+        for manual in [
+            "failover = 'off'",
+            "fallback_model = 'gpt-5.6-sol'",
+            "failover = 'observe'",
+        ] {
+            let raw = format!(
+                "[pool.capacity_failover]\n{value}\n[pool.scheduling]\nmode = 'enforce'\n{manual}"
+            );
+            let config: Config = toml::from_str(&raw).unwrap();
+            config.validate().unwrap();
+            assert!(!config.uses_capacity_defaults());
+        }
+    }
+    for value in [
+        "source_models = ['*']",
+        "source_models = ['claude*', 'claude-opus-5']",
+        "source_models = ['gpt-*']",
+        "source_models = []",
+        "target_model = 'copilot/gpt-5'",
+        "max_inflight = 0",
+        "starts_per_second = 0",
+        "request_classes = []",
+        "max_ttft_ms = 0",
+    ] {
+        let raw = format!("[pool.capacity_failover]\n{value}");
+        assert!(
+            toml::from_str::<Config>(&raw).unwrap().validate().is_err(),
+            "{value}"
+        );
+    }
 }
 
 #[test]
@@ -600,8 +669,24 @@ fn overage_is_disabled_by_default_and_can_be_enabled_for_the_pool() {
 
 #[test]
 fn documented_default_covers_every_config_field() {
-    let documented: toml::Value = toml::from_str(&uncomment_documented_settings())
+    let mut documented: toml::Value = toml::from_str(&uncomment_documented_settings())
         .expect("all documented settings must form valid TOML");
+    // The advanced per-key rules are documented separately so that a fresh
+    // config contains only the runnable built-in policy.
+    let manual: toml::Value = toml::from_str(include_str!(
+        "../../../../docs/examples/kiro-scheduling.toml"
+    ))
+    .unwrap();
+    let policy = &mut documented["pool"]["untagged"];
+    let example = &manual["pool"]["untagged"];
+    policy
+        .as_table_mut()
+        .unwrap()
+        .insert("transfer_target".into(), example["transfer_target"].clone());
+    policy["claude"]
+        .as_table_mut()
+        .unwrap()
+        .insert("failover".into(), example["claude"]["failover"].clone());
     assert_eq!(
         documented["features"]["request_redaction_notice_text"].as_str(),
         Some(DEFAULT_REQUEST_REDACTION_NOTICE_TEXT)

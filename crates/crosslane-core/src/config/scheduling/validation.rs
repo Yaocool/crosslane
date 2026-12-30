@@ -40,7 +40,98 @@ fn unique_ids(values: &[String]) -> bool {
 }
 
 pub(super) fn validate(config: &Config) -> Check {
+    let preset = &config.pool.capacity_failover;
+    let field = "pool.capacity_failover";
+    let mut sources = HashSet::new();
+    if preset.source_models != ["claude*"]
+        && (preset.source_models.is_empty()
+            || !preset
+                .source_models
+                .iter()
+                .all(|m| claude_id(m) && sources.insert(model_key(m))))
+    {
+        return invalid_config(
+            "pool.capacity_failover.source_models",
+            "use ['claude*'] or a list of distinct concrete Claude IDs",
+        );
+    }
+    if !gpt_id(&preset.target_model)
+        || preset.starts_per_second == 0
+        || preset.starts_per_second.checked_mul(1_000).is_none()
+        || preset.start_burst == 0
+        || (preset.start_burst as u64).checked_mul(1_000).is_none()
+        || !seconds(&[
+            preset.absence_recheck_seconds,
+            preset.recovery_stable_seconds,
+        ])
+        || preset.recovery_grace_seconds > MAX_SECONDS
+    {
+        return invalid_config(
+            field,
+            "require a concrete GPT model, positive transfer limits and valid recovery intervals",
+        );
+    }
+    let rule = preset.rule();
+    let default_load = SustainedLoadConfig::default();
+    let load = config
+        .pool
+        .untagged
+        .as_ref()
+        .filter(|_| config.uses_capacity_defaults())
+        .map_or(&default_load, |p| &p.claude.sustained_load);
+    validate_partial(field, &rule, load)?;
+    if rule.approved_quality().is_none() {
+        return invalid_config(field, "require positive timeouts, a duration covering both deadlines, a success rate in (0, 1] and a positive cost ratio");
+    }
     for (index, mapping) in config.model_mapping.iter().enumerate() {
+        if matches!(mapping.kind.as_str(), "direct" | "fallback") {
+            if !valid_id(&mapping.name)
+                || config
+                    .model_mapping
+                    .iter()
+                    .filter(|other| other.name == mapping.name)
+                    .count()
+                    != 1
+                || mapping.target_models.len() != 1
+                || mapping.weights.is_some()
+                || mapping.target_models[0].trim().is_empty()
+                || mapping.target_models[0].contains('*')
+            {
+                return invalid_config(format!("model_mapping.{index}"), "direct and fallback require a unique name and one concrete target without weights");
+            }
+            if let Some(schedule) = &mapping.schedule {
+                validate_schedule(&format!("model_mapping.{index}.schedule"), schedule)?;
+            }
+        }
+        if mapping.kind == "fallback" {
+            let target = &mapping.target_models[0];
+            if !gpt_id(target.strip_prefix("kiro/").unwrap_or(target))
+                || mapping.target_account_group.is_some()
+                || mapping.max_remaining_credit_percent.is_some()
+                || mapping.providers.iter().any(|p| p != "kiro")
+                || !unique_ids(&mapping.service_ids)
+                || !unique_ids(&mapping.excluded_service_ids)
+                || !unique_ids(mapping.api_key_ids.as_deref().unwrap_or_default())
+                || mapping
+                    .api_key_ids
+                    .iter()
+                    .flatten()
+                    .any(|id| !config.api_key.iter().any(|k| k.id.as_ref() == Some(id)))
+                || mapping.source_models.iter().any(|s| {
+                    let id = s.strip_prefix("anthropic.").unwrap_or(s);
+                    !id.starts_with("claude")
+                        || id.len() > 256
+                        || !(id == "claude*" || id[6..].starts_with(['-', '_', '.']))
+                        || !id
+                            .strip_suffix('*')
+                            .unwrap_or(id)
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+                })
+            {
+                return invalid_config(format!("model_mapping.{index}"), "fallback requires Kiro Claude sources and a single Kiro GPT target, without group or credit conditions");
+            }
+        }
         if let Some(group) = mapping.target_account_group {
             validate_mapping(config, index, mapping, group)?;
         }
@@ -180,6 +271,15 @@ pub(super) fn validate(config: &Config) -> Check {
         return invalid_config("pool.untagged.catalog", "require at least two independent confirmations inside max_stale_seconds and positive refresh intervals");
     }
     validate_claude(policy, config.pool.max_concurrent_per_account)?;
+    if config.uses_capacity_defaults()
+        && preset.when == FailoverWhen::ClaudeGroupEmpty
+        && preset.absence_recheck_seconds >= catalog.max_stale_seconds
+    {
+        return invalid_config(
+            "pool.capacity_failover.absence_recheck_seconds",
+            "must be shorter than catalog.max_stale_seconds",
+        );
+    }
     validate_transfers(config, policy)
 }
 
@@ -684,6 +784,7 @@ fn validate_transfers(config: &Config, policy: &UntaggedConfig) -> Check {
                     }
                     let shadow = config.model_mapping.iter().find(|rule| {
                         rule.enabled
+                            && rule.kind != "fallback"
                             && mapping_covers(rule, sid, kid)
                             && rule.source_models.iter().any(|pattern| {
                                 pattern_matches(pattern, source)

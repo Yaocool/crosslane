@@ -3,6 +3,10 @@
 use super::{Config, ConfigError};
 use serde::{Deserialize, Serialize};
 
+mod capacity;
+mod routing;
+pub use capacity::CapacityFailoverConfig;
+pub use routing::{RoutingNotice, RoutingNoticeKind};
 mod shorthand;
 mod validation;
 pub use shorthand::expanded_scheduling_fields;
@@ -50,7 +54,8 @@ where
     let mut rules = Vec::with_capacity(mappings.len());
     for (index, input) in mappings.into_iter().enumerate() {
         let mut rule = input.value;
-        let grouped = rule.target_account_group.is_some();
+        let grouped = rule.target_account_group.is_some()
+            || matches!(rule.kind.as_str(), "direct" | "fallback");
         if let Some(key) = input.extra.keys().find(|key| {
             let normalized = key.to_ascii_lowercase().replace(['-', '_'], "");
             grouped
@@ -682,6 +687,12 @@ impl Default for TransferTargetConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FailoverConfig {
+    /// Only the derived runtime policy can authorize Claude Code full takeover.
+    #[serde(skip)]
+    pub automatic: bool,
+    /// Original selector of a generated fallback. Never accepted from disk.
+    #[serde(skip)]
+    pub selector: Option<Box<crate::config::ModelMappingRule>>,
     pub name: String,
     pub enabled: bool,
     pub service_ids: Vec<String>,
@@ -707,6 +718,8 @@ pub struct FailoverConfig {
 impl Default for FailoverConfig {
     fn default() -> Self {
         Self {
+            automatic: false,
+            selector: None,
             name: String::new(),
             enabled: false,
             service_ids: Vec::new(),

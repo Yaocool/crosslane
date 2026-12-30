@@ -1,84 +1,26 @@
-## Kiro Claude 容量分流（默认关闭）
-## 用 crosslane config edit 编辑完整配置。仅移除配置行的首个 #，替换服务、Key ID 和模型。
-## 统一使用现有表名 pool.scheduling 或 pool.untagged。已定义为空数组的同名项需先移除，非空内联数组请在原处合并。
-## 复用已有映射和目标预算。使用 fallback_model 简写时省略 transfer_target，使用 failover 简写时省略 partial.mode。
-## 调度处于 observe 时只观察。执行补缺需切换至 enforce，启用映射和规则，验收通过后填写质量指标、
-## 将 accepted 改为 true，并将部分分流模式改为 overflow。
-## 每个实际目标共享一份转入上限。
-# [[pool.untagged.transfer_target]]
-# provider = "kiro"
-# model = "gpt-5.6-sol"
-# max_inflight = 50
-# starts_per_second = 5
-# start_burst = 50
-# fast_window_seconds = 10
-# fast_failure_count = 3
-# fast_failure_identities = 2
-# slow_count = 3
-# slow_fraction = 0.25
-# slow_windows = 2
-# healthy_windows = 3
-
-## 仅在 Claude 容量不足时补缺，不授权整组接管。
-# [[pool.untagged.claude.failover]]
-# name = "claude-to-sol"
-# enabled = false
-# untagged_only = false
-# service_ids = ["svc_example"]
-# api_key_ids = ["ak_example"]
-# source_models = ["claude-opus-5", "claude-sonnet-5"]
-# when = "never"
-# target_mapping = "sol-non-claude"
-# absence_recheck_seconds = 5
-# max_round_seconds = 60
-# recovery_stable_seconds = 120
-# recovery_grace_seconds = 300
-# allow_empty_start = false          # 纯备用启动需显式批准
-# allow_recovery_probe = false       # 无可比实时样本时，是否允许受限的真实业务验证
-
-## 启用前需核验两类请求的质量、费用和工具能力。
-## cost_ratio 是已核准的目标与源价格比上界，时限和比例须按实测填写。
-# [pool.untagged.claude.failover.quality]
-# accepted = false
-# max_ttft_ms = 0
-# max_idle_ms = 0
-# max_duration_ms = 0
-# min_success_rate = 0.0
-# cost_ratio = 0.0
-
-# [pool.untagged.claude.failover.partial]
-# safe_on_hold = false
-# mode = "off"                 # off / observe / overflow / adaptive
-# triggers = ["capacity_shortage"]
-# allow_zero_on_duty = false         # 仅有可信同型号大池资格的局部缺班
-# resume_after_full = false         # 预先明确批准后才可接续同型号的实际缺口
-## claude_code 包括符合条件的客户端工具调用和多轮历史。只允许纯文本时移除该项。
-# request_classes = ["stateless_text", "claude_code"]
-# max_share = 1.0                   # 部分分流占源需求的准入比例上限
-# max_inflight = 50                 # 规则合计的部分分流上限，非 GPT 单号上限
-# target_utilization = 0.80
-# hold_seconds = 15
-# increase_every_seconds = 5
-# increase_by = 2
-# recover_seconds = 60
-# decrease_every_seconds = 5
-# decrease_by = 2
-# max_extra_ttft_ms = 200
-# max_extra_cost_ratio = 0.0        # 同等预算，不接受预计溢价
-# min_quality_samples = 100
-# quality_window_seconds = 300
-# retry_ratio = 0.05
-# retry_window_seconds = 60
-# max_retries_per_request = 1
-
-## 映射别名不能匹配上方 Claude 源模型。服务和 Key 范围应与分流规则一致。
-# [[model_mapping]]
-# name = "sol-non-claude"
-# enabled = false
-# type = "alias"
-# providers = ["kiro"]
-# service_ids = ["svc_example"]
-# api_key_ids = ["ak_example"]
-# source_models = ["kiro-fast"]
-# target_models = ["gpt-5.6-sol"]
-# target_account_group = "non_claude"
+# Kiro Claude 容量分流。仅在 pool scheduling enable 后生效。
+# 仅使用服务已绑定的 Key 及其允许的模型和账号。手写分流策略优先。
+[pool.capacity_failover]
+enabled = true
+target_model = "gpt-5.6-terra"
+source_models = ["claude*"]
+request_classes = ["stateless_text", "claude_code"]
+when = "claude_group_empty"
+partial_mode = "overflow"
+triggers = ["capacity_shortage"]
+allow_zero_on_duty = true
+allow_empty_start = true
+allow_recovery_probe = true
+absence_recheck_seconds = 5
+recovery_stable_seconds = 120
+recovery_grace_seconds = 300
+# 所有服务共享的转入预算。正常名额和可借名额优先给原 Claude 型号。
+max_inflight = 50
+starts_per_second = 5
+start_burst = 50
+# 目标质量保护与最高费用倍率。Terra 相对 Haiku 4.5 的目录倍率为 2.5。
+max_ttft_ms = 60000
+max_idle_ms = 120000
+max_duration_ms = 600000
+min_success_rate = 0.95
+max_cost_ratio = 2.5

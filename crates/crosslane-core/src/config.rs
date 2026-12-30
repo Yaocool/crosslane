@@ -395,6 +395,8 @@ pub struct PoolConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub untagged: Option<UntaggedConfig>,
+    /// Dormant until scheduling is enabled. Independent of both scheduling table spellings.
+    pub capacity_failover: CapacityFailoverConfig,
     /// 单账号并发上限。
     pub max_concurrent_per_account: usize,
     /// 排队容量。
@@ -435,6 +437,7 @@ impl Default for PoolConfig {
     fn default() -> Self {
         Self {
             untagged: None,
+            capacity_failover: CapacityFailoverConfig::default(),
             max_concurrent_per_account: 50,
             max_queue_size: 10,
             max_queue_wait_ms: 30_000,
@@ -1074,14 +1077,14 @@ impl Default for ProviderRoutingConfig {
 }
 
 /// 模型映射规则。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelMappingRule {
     /// 规则名。
     pub name: String,
     /// 是否启用。
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// `replace`、`alias` 或 `loadbalance`。
+    /// `replace`、`alias` 、loadbalance、direct 或 fallback。
     #[serde(rename = "type")]
     pub kind: String,
     /// 源模型 glob。
@@ -1156,7 +1159,7 @@ impl Default for ModelMappingRule {
 }
 
 /// 模型映射生效时间窗口。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelMappingSchedule {
     /// always/daily/range。
     #[serde(default = "default_schedule_mode")]
@@ -2292,10 +2295,13 @@ impl Config {
             }
         }
         for (index, rule) in self.model_mapping.iter().enumerate() {
-            if !matches!(rule.kind.as_str(), "replace" | "alias" | "loadbalance") {
+            if !matches!(
+                rule.kind.as_str(),
+                "replace" | "alias" | "loadbalance" | "fallback" | "direct"
+            ) {
                 return invalid_config(
                     format!("model_mapping.{index}.type"),
-                    "expected replace, alias, or loadbalance",
+                    "expected replace, alias, loadbalance, fallback or direct",
                 );
             }
             if rule.enabled && (rule.source_models.is_empty() || rule.target_models.is_empty()) {
@@ -2522,7 +2528,7 @@ fn validate_provider_scope(
     Ok(())
 }
 
-/// 新安装与升级共用的容量分流模板。占位 ID 只能用于注释，不能写入有效规则。
+/// 新安装与升级共用的容量分流默认值。
 pub const CAPACITY_FAILOVER_TEMPLATE: &str = include_str!("config/capacity_failover.toml");
 
 /// 首次运行写入的默认配置，每个字段附说明。
@@ -2764,7 +2770,7 @@ quota_error_threshold = 50
 # 可选 Kiro 调度。省略本节沿用原逻辑。完整格式与 [pool.scheduling] 简写二选一。
 # scope 默认 untagged。all 覆盖全部账号，selected 需在 tags 中填写一个或多个标签。
 # 调度范围不改变服务授权，同一身份跨标签共享并发与轮休。
-# 先用 observe 检查 crosslane pool --provider kiro --explain。
+# 运行 crosslane pool scheduling enable 开启动态调度。可先用 observe 观察目录和班表。
 # enforce 开始轮换，hold 停止自动调整但保留轮休约束。
 # [pool.untagged]
 # strategy = "rotating"
@@ -2891,7 +2897,9 @@ quota_error_threshold = 50
 # backoff_max_seconds = 120
 # recovery_reset_seconds = 120
 
-# 可选的 Claude 容量分流配置见下方模型映射后的完整模板，默认关闭。
+"#,
+    include_str!("config/capacity_failover.toml"),
+    r#"
 
 # ----------------------------------------------------------------------------
 # Kiro 协议转换与工具功能
@@ -3191,7 +3199,7 @@ login_timeout_secs = 120
 # name = "opus 降级到 sonnet"
 # 是否启用该规则。
 # enabled = true
-# 规则类型："replace"、"alias" 或 "loadbalance"。
+# 规则类型："replace"、"alias" 、"loadbalance"、"direct" 或 "fallback"。
 # type = "replace"
 # 要匹配的客户端模型 glob 列表。
 # source_models = ["claude-opus-4*"]
@@ -3236,9 +3244,7 @@ login_timeout_secs = 120
 # range 的结束时间（Unix 毫秒）。
 # end_at = 1787673600000
 
-"#,
-    include_str!("config/capacity_failover.toml"),
-    r#"
+
 # ----------------------------------------------------------------------------
 # Webhook 告警目标（可重复数组，默认为空）
 # ----------------------------------------------------------------------------

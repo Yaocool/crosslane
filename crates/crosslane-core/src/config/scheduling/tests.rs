@@ -1046,3 +1046,96 @@ emergency_rest_minutes = 12"#,
         }
     }
 }
+
+#[test]
+fn mapped_scheduling_preserves_rules_and_requires_an_explicit_target_transition() {
+    use crate::config::ModelMappingRule;
+    let mut cfg = config();
+    cfg.pool.untagged = None;
+    let make = |name: &str, kind: &str, from: &str, to: &str| ModelMappingRule {
+        name: name.into(),
+        kind: kind.into(),
+        source_models: vec![from.into()],
+        target_models: vec![to.into()],
+        ..Default::default()
+    };
+    cfg.model_mapping = vec![
+        make("legacy", "replace", "claude*", "gpt-5.6-terra"),
+        make("ordinary", "replace", "claude-opus*", "claude-sonnet-5.5"),
+        make("custom", "fallback", "claude-sonnet*", "gpt-5.6-sol"),
+        make("custom2", "fallback", "claude-haiku*", "gpt-5.6-sol"),
+        make("pass", "direct", "claude-fast", "gpt-5.6-terra"),
+    ];
+    cfg.validate().unwrap();
+    let old = cfg.clone();
+    assert!(cfg
+        .routing_notices()
+        .iter()
+        .any(|n| n.code == RoutingNoticeKind::Shadowed && n.index == 1 && n.earlier == Some(0)));
+    let policy = cfg.pool.untagged.get_or_insert_default();
+    policy.mode = UntaggedMode::Enforce;
+    let routing = cfg.clone().into_kiro_routing();
+    let runtime = routing.pool.untagged.unwrap();
+    assert_eq!(runtime.transfer_target.len(), 2);
+    assert_eq!(runtime.claude.failover.len(), 3);
+    assert_eq!(runtime.claude.failover[0].name, "custom");
+    assert!(runtime.claude.failover.last().unwrap().selector.is_none());
+    assert_eq!(cfg.model_mapping, old.model_mapping);
+    cfg.pool.capacity_failover.target_model = "gpt-5.6-sol".into();
+    assert!(cfg
+        .validate_capacity_transition(&old)
+        .unwrap_err()
+        .contains("legacy"));
+    cfg.model_mapping[0].name = "renamed".into();
+    assert!(
+        cfg.validate_capacity_transition(&old).is_err(),
+        "a rename cannot change a wildcard from automatic to static"
+    );
+    cfg.model_mapping[0].kind = "direct".into();
+    cfg.validate_capacity_transition(&old).unwrap();
+    for mode in [UntaggedMode::Observe, UntaggedMode::Hold] {
+        cfg.pool.untagged.as_mut().unwrap().mode = mode;
+        assert!(cfg
+            .clone()
+            .into_kiro_routing()
+            .pool
+            .untagged
+            .unwrap()
+            .claude
+            .failover
+            .is_empty());
+    }
+}
+
+#[test]
+fn mapped_scheduling_rejects_ambiguous_targets_and_typos() {
+    let raw = r#"[[model_mapping]]
+name = "sol"
+type = "fallback"
+source_models = ["claude-sonnet*"]
+target_models = ["gpt-5.6-sol"]
+"#;
+    let valid = |raw: &str| toml::from_str::<Config>(raw).is_ok_and(|c| c.validate().is_ok());
+    assert!(valid(raw));
+    for bad in [
+        "claude-haiku-5",
+        "other/gpt-5.6-sol",
+        "gpt-*",
+        "auto",
+        "gpt-5.6-sol/other",
+    ] {
+        assert!(!valid(&raw.replace("gpt-5.6-sol", bad)), "{bad}");
+    }
+    for extra in [
+        "weights=[1]",
+        "service_id=['svc']",
+        "max_remaining_credit_percent=10",
+        "target_account_group='non_claude'",
+        "providers=['copilot']",
+        "[model_mapping.schedule]\nstar='01:00'",
+    ] {
+        assert!(!valid(&format!("{raw}{extra}")), "{extra}");
+    }
+    assert!(!valid(&raw.replace("claude-sonnet*", "claude-*-x")));
+    assert!(!valid(&format!("{raw}{raw}")));
+}
