@@ -50,6 +50,7 @@ async fn migrate(state: &AppState, dry_run: bool) -> Result<ConfigMigrateResult>
     let running = state.runtime_config_snapshot();
     let (next, restart) = merge_hot_reload(&running, migration.config);
     let mut result = ConfigMigrateResult {
+        routing_notices: next.routing_notices(),
         config_file: path.display().to_string(),
         dry_run,
         changed: migration.text != raw,

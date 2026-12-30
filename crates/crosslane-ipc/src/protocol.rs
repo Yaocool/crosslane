@@ -1141,6 +1141,8 @@ pub struct ConfigMigrateParams {
 /// `config.migrate` 返回文件路径和变更摘要，不包含配置内容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigMigrateResult {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routing_notices: Vec<crosslane_core::config::RoutingNotice>,
     pub config_file: String,
     pub dry_run: bool,
     /// 预览时表示有待写入的变更，执行时表示已写入变更。
@@ -1150,7 +1152,7 @@ pub struct ConfigMigrateResult {
     pub added: Vec<String>,
     /// 调度参考仅以注释形式追加，不启用调度。
     pub scheduling_reference_added: bool,
-    /// 容量分流模板仅以注释形式追加，不启用分流。旧版服务不返回此字段。
+    /// 已补齐容量分流配置。旧版服务可能仅追加说明或不返回此字段。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub capacity_reference_added: bool,
     pub needs_restart: Vec<String>,

@@ -49,7 +49,7 @@ fn backups(daemon: &Daemon) -> usize {
 #[tokio::test]
 async fn migration_previews_without_writing_and_concurrent_commits_back_up_once() {
     let daemon = Daemon::start().await;
-    // A fresh daemon has already installed a complete commented reference.
+    // A fresh daemon has already installed the real capacity defaults.
     let fresh = migrate(&daemon, true).await;
     assert!(!fresh.changed && !fresh.scheduling_reference_added && !fresh.capacity_reference_added);
     let raw = format!(
@@ -103,11 +103,7 @@ async fn migration_previews_without_writing_and_concurrent_commits_back_up_once(
     let text = fs::read_to_string(file).unwrap();
     assert!(text.contains("# operator notes") && text.contains("# local limit"));
     assert_eq!(text.matches("# [pool.scheduling]").count(), 1);
-    assert_eq!(
-        text.matches("# [pool.scheduling.claude.failover.partial]")
-            .count(),
-        1
-    );
+    assert_eq!(text.matches("[pool.capacity_failover]").count(), 1);
     let config: Config = toml::from_str(&text).unwrap();
     assert!(config.pool.untagged.is_none());
     assert_eq!(config.pool.max_concurrent_per_account, 9);
@@ -126,14 +122,21 @@ async fn migration_can_add_only_the_capacity_template_to_an_older_reference() {
     assert_eq!(install(&daemon, &raw).await["applied"], true);
     let preview = migrate(&daemon, true).await;
     assert!(preview.changed && preview.capacity_reference_added);
-    assert!(!preview.scheduling_reference_added && preview.added.is_empty());
+    assert!(
+        !preview.scheduling_reference_added
+            && preview
+                .added
+                .iter()
+                .all(|s| s.starts_with("pool.capacity_failover."))
+    );
     assert_eq!(fs::read_to_string(&path).unwrap(), raw);
     assert_eq!(backups(&daemon), 0);
     let write = migrate(&daemon, false).await;
     assert!(write.capacity_reference_added && write.needs_restart.is_empty());
     assert_eq!(fs::read_to_string(write.backup_file.unwrap()).unwrap(), raw);
     let updated = fs::read_to_string(&path).unwrap();
-    assert_eq!(updated, format!("{raw}\n{CAPACITY_FAILOVER_TEMPLATE}"));
+    assert!(updated.contains("[pool.capacity_failover]"));
+    assert!(updated.contains("# triggers = ['member_loss']"));
     let config: Config = toml::from_str(&updated).unwrap();
     assert!(config.pool.untagged.is_none() && config.model_mapping.is_empty());
     assert!(!migrate(&daemon, false).await.changed);

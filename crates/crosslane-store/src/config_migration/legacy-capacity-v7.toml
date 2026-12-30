@@ -1,0 +1,25 @@
+# Frozen migration input only. Never use this snapshot to select a live model.
+enabled = true
+target_model = "gpt-5.6-terra"
+source_models = [
+    "claude-opus-5", "claude-opus-4.8", "claude-opus-4.7", "claude-opus-4.6", "claude-opus-4.5",
+    "claude-sonnet-5", "claude-sonnet-4.6", "claude-sonnet-4.5", "claude-sonnet-4", "claude-haiku-4.5",
+]
+request_classes = ["stateless_text", "claude_code"]
+when = "claude_group_empty"
+partial_mode = "overflow"
+triggers = ["capacity_shortage"]
+allow_zero_on_duty = true
+allow_empty_start = true
+allow_recovery_probe = true
+absence_recheck_seconds = 5
+recovery_stable_seconds = 120
+recovery_grace_seconds = 300
+max_inflight = 50
+starts_per_second = 5
+start_burst = 50
+max_ttft_ms = 60000
+max_idle_ms = 120000
+max_duration_ms = 600000
+min_success_rate = 0.95
+max_cost_ratio = 2.5

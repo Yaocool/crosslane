@@ -119,7 +119,7 @@ async fn migrate_distinguishes_comment_only_preview_applied_fields_and_no_change
         "迁移预览",
         "未写入",
         "将追加账号调度示例，仅为注释，不启用调度",
-        "将追加容量分流模板，仅为注释，不启用分流",
+        "将追加容量分流默认配置，仅在动态调度执行时生效",
     ] {
         assert!(text.contains(hint), "{text}");
     }
@@ -141,7 +141,7 @@ async fn migrate_distinguishes_comment_only_preview_applied_fields_and_no_change
     let text = String::from_utf8(output.stdout).unwrap();
     for hint in [
         "配置已迁移",
-        "已追加容量分流模板，仅为注释，不启用分流",
+        "已追加容量分流默认配置，仅在动态调度执行时生效",
         "已补齐 2 个字段",
         "sso.login_timeout_secs",
         "pool.scheduling.rotation.shortage_policy",

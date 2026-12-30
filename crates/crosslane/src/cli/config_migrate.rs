@@ -44,12 +44,15 @@ pub(crate) async fn run(client: &mut AdminClient, dry_run: bool, json: bool) -> 
             println!("  {field}");
         }
     }
+    for notice in &result.routing_notices {
+        println!("model_mapping.{}  {}", notice.index, notice.message());
+    }
     let append = if dry_run { "将追加" } else { "已追加" };
     if result.scheduling_reference_added {
         println!("{append}账号调度示例，仅为注释，不启用调度");
     }
     if result.capacity_reference_added {
-        println!("{append}容量分流模板，仅为注释，不启用分流");
+        println!("{append}容量分流默认配置，仅在动态调度执行时生效");
     }
     if let Some(path) = &result.backup_file {
         println!("原配置备份  {path}");

@@ -1,5 +1,6 @@
 use super::*;
 use crate::bootstrap::render_default_config;
+use crosslane_core::config::CAPACITY_FAILOVER_TEMPLATE;
 
 const SCHEDULING: &str = include_str!("../../../crosslane/tests/fixtures/scheduling.toml");
 
@@ -35,58 +36,78 @@ fn old_scheduling_example_gets_only_the_missing_capacity_reference() {
 "#;
     let raw = DEFAULT_CONFIG_TOML.replace(CAPACITY_FAILOVER_TEMPLATE, old);
     let result = migrate(&raw);
-    assert!(result.added.is_empty());
+    assert!(result
+        .added
+        .iter()
+        .all(|path| path.starts_with("pool.capacity_failover.")));
     assert!(!result.scheduling_reference_added);
     assert!(result.capacity_reference_added);
-    assert_eq!(result.text, format!("{raw}\n{CAPACITY_FAILOVER_TEMPLATE}"));
+    assert!(result.text.contains(old));
+    let doc = result.text.parse::<Value>().unwrap();
+    assert_eq!(
+        result.config.pool.capacity_failover.source_models,
+        ["claude*"]
+    );
+    assert_eq!(
+        doc["pool"]["capacity_failover"]["target_model"].as_str(),
+        Some("gpt-5.6-terra")
+    );
     assert!(result.config.pool.untagged.is_none());
     assert!(result.config.model_mapping.is_empty());
 }
 
 #[test]
-fn edited_template_is_preserved_and_a_truncated_template_is_supplemented() {
-    let edited = DEFAULT_CONFIG_TOML.replace("# max_share = 1.0", "# max_share = 0.25");
-    assert_eq!(migrate(&edited).text, edited);
-    let truncated = edited.replace(
-        "# request_classes = [\"stateless_text\", \"claude_code\"]\n",
-        "",
-    );
-    let result = migrate(&truncated);
-    assert!(result.capacity_reference_added);
-    assert!(result.text.starts_with(&truncated));
-    assert!(result.text.ends_with(CAPACITY_FAILOVER_TEMPLATE));
+fn capacity_migration_preserves_legacy_mappings_and_operator_choices() {
+    let maps = r#"[[model_mapping]]
+name = "legacy"
+type = "replace"
+source_models = ["claude*"]
+target_models = ["gpt-5.6-terra"]
+priority = -10
+
+[[model_mapping]]
+name = "override"
+type = "replace"
+source_models = ["claude-opus-5"]
+target_models = ["gpt-5.6-sol"]
+"#;
+    for (policy, enabled) in [
+        ("", false),
+        ("[pool.scheduling]\nmode='observe'", false),
+        ("[pool.untagged]\nmode='hold'", false),
+        ("[pool.scheduling]\nmode='auto'\nfailover='off'", false),
+        ("[pool.untagged]\nmode='enforce'", true),
+    ] {
+        let raw = format!("{maps}\n{policy}\n");
+        let result = migrate(&raw);
+        assert!(result.text.contains(maps));
+        assert_eq!(
+            result.config.pool.capacity_failover.source_models,
+            ["claude*"]
+        );
+        assert_eq!(result.config.uses_capacity_defaults(), enabled);
+        assert_eq!(result.config.model_mapping.len(), 2);
+        assert!(!result.text.contains("kiro-capacity-target"));
+    }
 }
 
 #[test]
-fn template_detection_uses_tables_and_the_trigger_instead_of_the_heading() {
-    for name in ["untagged", "scheduling"] {
-        let raw = capacity_template(name)
-            .replace(
-                r#"triggers = ["capacity_shortage"]"#,
-                "triggers = [ # keep both\n#    'member_loss',\n#    'capacity_shortage',\n# ]",
-            )
-            .lines()
-            .skip(1)
-            .map(|line| format!("  {line}\r\n"))
-            .collect::<String>();
-        let result = migrate(&raw);
-        assert!(!result.capacity_reference_added);
-        assert!(result.scheduling_reference_added);
-        assert!(result.text.contains(&format!("# [pool.{name}]\r\n")));
-        assert_eq!(result.text.matches("capacity_shortage").count(), 1);
-    }
-    for incomplete in [
-        CAPACITY_FAILOVER_TEMPLATE.replace(
-            r#"triggers = ["capacity_shortage"]"#,
-            "triggers = ['member_loss'] # capacity_shortage",
-        ),
-        CAPACITY_FAILOVER_TEMPLATE.replace("[[model_mapping]]", "[model_mapping]"),
-        CAPACITY_FAILOVER_TEMPLATE.replace("pool.untagged.claude", "pool.scheduling.claude"),
-    ] {
-        let result = migrate(&incomplete);
-        assert!(result.capacity_reference_added);
-        assert!(result.text.ends_with(&capacity_template("scheduling")));
-    }
+fn partial_capacity_settings_keep_explicit_opt_out_classes_and_budget() {
+    let raw = "[pool.capacity_failover]\nenabled = false # operator choice\nmax_inflight = 9\nrequest_classes = ['stateless_text']\n";
+    let result = migrate(raw);
+    assert!(result.capacity_reference_added);
+    assert!(result.text.contains("enabled = false # operator choice"));
+    assert_eq!(result.config.pool.capacity_failover.max_inflight, 9);
+    assert_eq!(
+        result.config.pool.capacity_failover.request_classes,
+        ["stateless_text"]
+    );
+    assert!(result
+        .added
+        .contains(&"pool.capacity_failover.source_models".to_owned()));
+    assert!(!result
+        .added
+        .contains(&"pool.capacity_failover.request_classes".to_owned()));
 }
 
 #[test]
@@ -121,9 +142,7 @@ key = 'private-value' # key note
     assert!(result.config.model_mapping.is_empty());
     assert!(result.scheduling_reference_added);
     assert!(result.capacity_reference_added);
-    assert!(result
-        .text
-        .contains(&CAPACITY_FAILOVER_TEMPLATE.replace("pool.untagged.", "pool.scheduling.")));
+    assert!(result.text.contains("[pool.capacity_failover]"));
     assert!(!result.added.iter().any(|p| p == "admin.socket"));
     assert!(result.text.contains("# [pool.scheduling]\n"));
     for line in raw.lines() {
@@ -174,7 +193,7 @@ fn old_and_new_spelling_keep_shorthand_and_never_double_apply_it() {
             assert!(result.config.model_mapping.is_empty());
             assert!(!result.scheduling_reference_added);
             assert!(result.capacity_reference_added);
-            assert!(result.text.contains(&format!("# [pool.{name}.claude.failover.partial]")));
+            assert!(result.text.contains("[pool.capacity_failover]"));
         }
     }
 }
@@ -246,7 +265,7 @@ fn fill_only_capacity_rules_and_their_budgets_without_extending_permissions() {
             r#"target_models = ["kiro/gpt-5.6-sol"]"#,
         );
     let result = migrate(&raw);
-    assert!(!result.capacity_reference_added);
+    assert!(result.capacity_reference_added);
     assert!(result
         .text
         .contains(r#"triggers = ["capacity_shortage"] # keep"#));
@@ -298,7 +317,7 @@ failover = [
 [[model_mapping]]{resources}"#
     );
     let result = migrate(&raw);
-    // No quality approval was configured. Supply it only in the example.
+    // The independent preset must not grant this manual rule quality approval.
     assert!(result.capacity_reference_added);
     let off = migrate(&raw.replace("failover = \"overflow\"", "failover = \"off\""));
     let restored = off
@@ -338,7 +357,7 @@ fn capacity_budget_is_never_created_or_duplicated_from_shorthand() {
     for fallback in ["", "fallback_model = 'gpt-5.6-sol'"] {
         let raw = format!("[pool.untagged]\n{fallback}\n[[pool.untagged.claude.failover]]{rules}");
         let result = migrate(&raw);
-        assert_eq!(result.capacity_reference_added, fallback.is_empty());
+        assert!(result.capacity_reference_added);
         let doc: Value = result.text.parse().unwrap();
         assert!(doc["pool"]["untagged"].get("transfer_target").is_none());
     }
