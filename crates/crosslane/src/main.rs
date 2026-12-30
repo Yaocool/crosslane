@@ -178,29 +178,43 @@ enum Command {
         #[command(subcommand)]
         command: Option<crate::commands::account::AccountCommand>,
     },
-    /// Kiro 查看调度评分；Copilot 查看账号及模型支持。
-    #[command(
-        after_help = "Kiro 显示排队、额度与选号评分；Copilot 显示账号认证和模型支持，--explain 的评分明细不适用于 Copilot。省略来源显示全部账号，省略模型展示已发现模型；按单个模型检查时使用 --model。--json 与 --watch 同时使用时，每次刷新输出一行 JSON（NDJSON）。\n\n示例：\n  crosslane pool scheduling status\n  crosslane pool list --group claude\n  crosslane pool --provider kiro --model claude-sonnet-4 --explain\n  crosslane pool --provider copilot --model MODEL_ID --watch"
-    )]
+    /// 查看账号池、模型可用性和 Kiro 轮换，管理动态调度。
+    #[command(after_help = r#"选择视图
+  pool                     查看各来源的账号名称、ID、认证状态和已发现模型。
+  pool -p kiro             按模型查看排队与可调度账号。加 --explain 展开不可用原因和轮换明细。
+  pool list                查看 Kiro 调度成员。按能力组、轮换阶段或异常状态筛选。
+  pool scheduling status   查看调度模式、容量和分流状态。修改策略请看 pool scheduling --help。
+
+未设置 --provider 和 CROSSLANE_PROVIDER 时汇总全部来源。--explain、--service 或 --api-key 会将汇总切换到 Kiro 预览。
+Kiro 评分默认检查 minimax-m2.5。汇总和 Copilot 视图只反映模型目录和账号状态，目录命中不保证当前能接单。
+--explain 的评分明细不适用于 Copilot。--watch 与 --json 一起使用时每次输出一行 JSON。
+
+示例：
+  crosslane pool
+  crosslane pool --provider kiro --model claude-sonnet-5.5 --explain
+  crosslane pool --model claude-opus-5 --service prod --api-key team --explain
+  crosslane pool list --group claude --phase on-duty
+  crosslane pool scheduling status
+  crosslane pool --provider copilot --model MODEL_ID --watch"#)]
     Pool {
         #[command(subcommand)]
         command: Option<crate::commands::runtime::scheduling::PoolCommand>,
-        /// 查看指定提供源的账号池；默认全部来源。
+        /// 选择提供源实例，all 汇总全部来源。
         #[arg(long, default_value = "all")]
         provider: String,
-        /// 按该模型检查账号是否可调度。
-        #[arg(long, global = true, default_value = "")]
+        /// 汇总和 Copilot 视图按模型 ID 匹配目录。Kiro 预览调度，list 和 scheduling status 默认使用 claude-opus-5。
+        #[arg(long, global = true, default_value = "", hide_default_value = true)]
         model: String,
-        /// 按 Kiro 代理服务的账号范围和映射规则预览。
+        /// 限定 Kiro 服务的账号范围。服务绑定多把 Key 时，查询账号需同时指定 --api-key，--explain 可预览服务范围。
         #[arg(long, global = true, alias = "service-id", value_name = "ID_OR_NAME")]
         service: Option<String>,
         /// API Key 的 ID 或名称，请勿传入密钥。
         #[arg(long, global = true, alias = "api-key-id", value_name = "ID_OR_NAME")]
         api_key: Option<String>,
-        /// 每 2 秒刷新；交互终端中原地更新。
+        /// 每 2 秒刷新当前视图，按 Ctrl+C 停止。仅用于不带子命令的 pool。
         #[arg(long)]
         watch: bool,
-        /// 显示 Kiro 账号不可调度原因和三因子评分；Copilot 不提供评分明细。
+        /// 展开 Kiro 路由、不可调度原因和三因子评分。仅用于不带子命令的 pool。
         #[arg(long)]
         explain: bool,
     },
@@ -690,7 +704,7 @@ enum AdminLogsCommand {
 enum ModelMapCommand {
     /// 列出 Kiro/Copilot 模型映射规则。
     #[command(
-        after_help = "示例：\n  crosslane model-map list\n  crosslane model-map list --service team-api\n  crosslane model-map list --exclude-service team-api\n  crosslane model-map list --provider copilot\n  crosslane --json model-map list"
+        after_help = "查看规则顺序、来源、目标与适用范围。优先级数字越小越先匹配，同值按配置顺序。查看具体请求的路由用 model-map test。\n\n示例：\n  crosslane model-map list\n  crosslane model-map list --service team-api\n  crosslane model-map list --exclude-service team-api\n  crosslane model-map list --provider copilot\n  crosslane --json model-map list"
     )]
     List {
         /// 仅显示会作用于该提供源的规则；未指定时显示全部。
@@ -710,17 +724,17 @@ enum ModelMapCommand {
     },
     /// 添加模型映射规则。
     #[command(
-        after_help = "省略 --provider 时仅作用于 Kiro；--below-credits-percent 只支持 Kiro，不能用于 Copilot。Copilot 目标模型请从 `models list --provider copilot` 的结果选择。\n\n示例：\n  crosslane model-map add --name kiro-low-credit --source 'claude-opus-*' --target claude-sonnet-4 --provider kiro --below-credits-percent 10\n  crosslane model-map add --name copilot-fast --source team-fast --target MODEL_ID_FROM_COPILOT_LIST --provider copilot"
+        after_help = "未设置 --provider 和 CROSSLANE_PROVIDER 时仅作用于 Kiro；--below-credits-percent 只支持 Kiro，不能用于 Copilot。Copilot 目标模型请从 `models list --provider copilot` 的结果选择。\n\n示例：\n  crosslane model-map add --name kiro-low-credit --source 'claude-opus-*' --target claude-sonnet-4 --provider kiro --below-credits-percent 10\n  crosslane model-map add --name copilot-fast --source team-fast --target MODEL_ID_FROM_COPILOT_LIST --provider copilot"
     )]
     Add {
         /// 规则唯一名称，后续 edit/delete 使用此值。
         #[arg(long)]
         name: String,
-        /// replace 替换模型，alias 增加模型别名，loadbalance 按权重选择目标。
+        /// replace 替换模型，alias 增加模型别名，loadbalance 按权重选择目标，direct 强制直转，fallback 仅在自动分流时使用。
         #[arg(
             long,
             default_value = "replace",
-            value_parser = ["replace", "alias", "loadbalance"]
+            value_parser = ["replace", "alias", "loadbalance", "direct", "fallback"]
         )]
         kind: String,
         /// 客户端模型 ID 或 glob；可重复或逗号分隔，glob 请加引号。
@@ -772,7 +786,7 @@ enum ModelMapCommand {
         #[arg(long)]
         rename: Option<String>,
         /// 修改规则类型。
-        #[arg(long, value_parser = ["replace", "alias", "loadbalance"])]
+        #[arg(long, value_parser = ["replace", "alias", "loadbalance", "direct", "fallback"])]
         kind: Option<String>,
         /// 整体替换源模型 ID/glob 列表。
         #[arg(long = "source", value_delimiter = ',')]
@@ -863,9 +877,9 @@ enum ModelMapCommand {
         #[arg(short = 'y', long)]
         yes: bool,
     },
-    /// 测试客户端模型名会命中的规则。
+    /// 预览模型命中的规则，模拟 Kiro 容量不足、模型缺失或恢复后的路由。
     #[command(
-        after_help = "默认测试 Kiro 规则；Copilot 必须显式传入 --provider copilot，额度百分比条件仅适用于 Kiro。\n\n示例：\n  crosslane model-map test claude-opus-4 --provider kiro --remaining-credits-percent 8\n  crosslane model-map test team-fast --provider copilot"
+        after_help = "未设置 --provider 和 CROSSLANE_PROVIDER 时测试 Kiro 规则。Copilot 请指定实例 ID。额度条件、--explain 和 --scenario 仅适用于 Kiro。\n指定 --service 和 --api-key 可核对授权与分流路径。--scenario 隐含 --explain，只模拟本次查询。\n\n示例：\n  crosslane model-map test claude-opus-5 --service prod --api-key team --explain\n  crosslane model-map test claude-opus-5 --service prod --api-key team --scenario shortage\n  crosslane model-map test claude-opus-4 --provider kiro --remaining-credits-percent 8\n  crosslane model-map test team-fast --provider copilot"
     )]
     Test {
         /// 客户端传入的模型 ID。
@@ -873,10 +887,16 @@ enum ModelMapCommand {
         /// 模拟 Kiro 剩余额度百分比（0..=100）。
         #[arg(long, value_parser = parse_percent)]
         remaining_credits_percent: Option<f64>,
+        /// 只读解释映射、调度和备用目标，不发出推理请求。
+        #[arg(long)]
+        explain: bool,
+        /// current 当前状态，shortage 容量不足，model_absent 型号缺失，group_absent 整组缺失，recovered 已恢复。
+        #[arg(long,value_parser=["current","shortage","model_absent","group_absent","recovered"])]
+        scenario: Option<String>,
         /// API Key 的 ID 或名称，请勿传入密钥。
         #[arg(long, alias = "api-key-id", value_name = "ID_OR_NAME")]
         api_key: Option<String>,
-        /// 按该提供源测试；默认保持旧版 Kiro 语义。
+        /// 按该提供源测试，可通过 CROSSLANE_PROVIDER 设置默认值。
         #[arg(long, default_value = "kiro")]
         provider: String,
         /// 按代理服务名称或 ID 测试规则。
@@ -2030,13 +2050,9 @@ async fn show_provider_model_resolution(
     refresh: bool,
     json: bool,
 ) -> Result<()> {
-    let show: crosslane_ipc::protocol::ConfigShowResult = client
-        .call(method::CONFIG_SHOW, serde_json::json!({}))
-        .await?;
-    let config: crosslane_core::config::Config =
-        serde_json::from_value(show.effective_json).context("daemon 返回的生效配置无效")?;
     use commands::runtime::scheduling;
-    let context = scheduling::inspection_context(&config, provider, service, api_key, None)?;
+    let config = scheduling::inspection_config(client).await?;
+    let context = scheduling::inspection_context(&config, provider, service, api_key, None, false)?;
     let providers = config.effective_providers();
     let provider_config = providers
         .iter()
@@ -2050,18 +2066,11 @@ async fn show_provider_model_resolution(
         context,
         &provider_config.routing.default_model_id,
         active,
+        model,
     );
-    let failover = if active && route.rule_index.is_none() {
-        scheduling::conditional(&config, model, context.service_id, context.api_key_id).map(
-            |(rule, canonical)| {
-                route.mapped = canonical;
-                route.original = model.into();
-                rule
-            },
-        )
-    } else {
-        None
-    };
+    let failover = active
+        .then(|| scheduling::route_condition(&config, model, context, &mut route))
+        .flatten();
     let (resolved_provider, target) = mapped_provider_target(&providers, provider, &route.mapped);
     let resolved_provider_config = providers
         .iter()
@@ -2088,46 +2097,99 @@ async fn show_provider_model_resolution(
         active && resolved_provider == "kiro",
     )
     .await?;
+    let (matched_rule, failover) = scheduling::preview_rules(&route, failover, preview.as_ref());
+    let direct = rule.is_some_and(|r| r.kind == "direct");
+    let permitted = scheduling::mapping_allowed(&config, context, &providers, model, &route);
+    // Without an executing policy the pool preview is not a dispatch
+    // decision. Use the scoped per-account resolver after any refresh.
+    let scoped_resolution: Option<crosslane_ipc::protocol::ModelResolutionResult> = if !active
+        && provider == "kiro"
+        && resolved_provider == "kiro"
+        && (context.service_id.is_some() || context.api_key_id.is_some())
+    {
+        let response = commands::runtime::fetch_model_resolution(
+            client,
+            model,
+            context.service_id,
+            context.api_key_id,
+            false,
+        )
+        .await?;
+        Some(serde_json::from_value(response)?)
+    } else {
+        None
+    };
     for error in catalog.errors.values_mut() {
         *error = "catalog_unavailable".into();
     }
     let target = preview
         .as_ref()
         .map_or(target, |p| p["model"].as_str().unwrap_or_default());
-    let mapped = preview
-        .as_ref()
-        .map_or(Some(route.mapped.as_str()), |p| p["model"].as_str());
-    let resolved_model = match resolved_provider_config.kind.as_str() {
-        // The daemon made the decision against the selected accounts. A
-        // global discovery cache can be older, or contain other services.
-        "kiro" if preview.is_some() => mapped.map(str::to_owned),
-        "kiro" => crosslane_translate::model::resolve_dynamic_model(target, &available_models),
-        "copilot" => crosslane_translate::model::resolve_model_with_family_fallback(
-            target,
-            &available_models,
-            resolved_provider_config.routing.enable_model_fallback,
-        ),
-        _ => catalog
-            .models
-            .iter()
-            .find(|candidate| candidate.id == target)
-            .map(|candidate| candidate.id.clone()),
+    let (mapped, matched_rule) = if let Some(response) = &scoped_resolution {
+        (
+            Some(response.mapped_model.as_str()),
+            response.mapping_rule.clone(),
+        )
+    } else {
+        (
+            preview
+                .as_ref()
+                .map_or(Some(route.mapped.as_str()), |p| p["model"].as_str()),
+            matched_rule,
+        )
     };
+    let resolved_model = if let Some(response) = &scoped_resolution {
+        response.resolved_model.clone()
+    } else {
+        match resolved_provider_config.kind.as_str() {
+            // The daemon made the decision against the selected accounts. A
+            // global discovery cache can be older, or contain other services.
+            "kiro" if preview.is_some() => mapped.map(str::to_owned),
+            "kiro" | "copilot" if direct => {
+                crosslane_translate::model::resolve_model_alias(target, &available_models)
+            }
+            "kiro" => crosslane_translate::model::resolve_dynamic_model(target, &available_models),
+            "copilot" => crosslane_translate::model::resolve_model_with_family_fallback(
+                target,
+                &available_models,
+                resolved_provider_config.routing.enable_model_fallback,
+            ),
+            _ => catalog
+                .models
+                .iter()
+                .find(|candidate| candidate.id == target)
+                .map(|candidate| candidate.id.clone()),
+        }
+    };
+    // A rejected route may retain the input as a placeholder. Never
+    // interpret it as an enabled replacement for a disabled fixed target.
     let disabled = [Some(model), mapped, resolved_model.as_deref()]
         .into_iter()
         .flatten()
-        .any(|model| config.is_model_disabled(model));
+        .any(|model| config.is_model_disabled(model))
+        || preview
+            .as_ref()
+            .is_some_and(|p| p["reason"] == "model_disabled")
+        || (scoped_resolution.is_some()
+            && rule.is_some_and(|r| r.target_models.len() == 1)
+            && config.is_model_disabled(&route.mapped));
+    // Per-account credit mappings can legitimately yield multiple wire
+    // models. Report the candidates without choosing an arbitrary account.
+    let candidates = scoped_resolution
+        .as_ref()
+        .filter(|r| r.resolved_model.is_none() && r.possible_models.len() > 1)
+        .map_or(&[][..], |r| r.possible_models.as_slice());
     let available = !disabled
-        && provider_config.enabled
-        && resolved_provider_config.enabled
+        && scoped_resolution
+            .as_ref()
+            .is_none_or(|r| r.matched_accounts > 0)
+        && permitted
         && preview.as_ref().is_none_or(scheduling::ready)
-        && scheduling::authorized(
-            &config,
-            context,
-            resolved_provider,
-            resolved_model.as_deref().unwrap_or(target),
-        )
-        && resolved_model.is_some();
+        && (resolved_model.is_some() || !candidates.is_empty())
+        && resolved_model
+            .iter()
+            .chain(candidates)
+            .all(|id| scheduling::authorized(&config, context, resolved_provider, id));
     let used_family_fallback = available
         && resolved_provider_config.kind == "copilot"
         && crosslane_translate::model::resolve_model_alias(target, &available_models).is_none();
@@ -2135,7 +2197,7 @@ async fn show_provider_model_resolution(
         "provider_id":provider,
         "input_model":model,
         "mapped_model":mapped,
-        "mapping_rule":route.rule,
+        "mapping_rule":matched_rule,
         "resolved_provider_id":resolved_provider,
         "resolved_model":available.then_some(resolved_model).flatten(),
         "available":available,
@@ -2147,16 +2209,22 @@ async fn show_provider_model_resolution(
         "catalog_complete":catalog.complete,
         "errors":catalog.errors,
     });
+    if available && !candidates.is_empty() {
+        value["possible_models"] = serde_json::json!(candidates);
+    }
     if context.service_id.is_some() || context.api_key_id.is_some() {
         value["service_id"] = serde_json::json!(context.service_id);
         value["api_key_id"] = serde_json::json!(context.api_key_id);
     }
-    if let Some(preview) = preview {
+    if let Some(mut preview) = preview {
+        if let Some(routing) = preview.as_object_mut().and_then(|p| p.remove("routing")) {
+            value["diagnostics"] = serde_json::json!({"routing":routing});
+        }
         value["target_account_group"] = preview
             .get("group")
             .cloned()
             .unwrap_or_else(|| serde_json::json!(rule.and_then(|r| r.target_account_group)));
-        value["failover"] = serde_json::json!(failover.map(|rule| &rule.name));
+        value["failover"] = serde_json::json!(failover);
         if preview["transferred"] == true {
             value["mapping_rule"] = value["failover"].clone();
         }
@@ -2179,10 +2247,14 @@ async fn show_provider_model_resolution(
             "实际源    {}",
             value["resolved_provider_id"].as_str().unwrap_or("-")
         );
-        println!(
-            "实际模型  {}",
-            value["resolved_model"].as_str().unwrap_or("不可用")
-        );
+        if available && !candidates.is_empty() {
+            println!("候选模型  {}", candidates.join(", "));
+        } else {
+            println!(
+                "实际模型  {}",
+                value["resolved_model"].as_str().unwrap_or("不可用")
+            );
+        }
         if value["preview"].is_object() {
             print!("{}", scheduling::render_route_scope(&value));
         }

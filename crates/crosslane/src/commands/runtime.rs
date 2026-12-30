@@ -694,6 +694,8 @@ pub fn print_diagnose_all(
 struct PoolOutput {
     model: String,
     #[serde(default)]
+    preview: serde_json::Value,
+    #[serde(default)]
     queued: usize,
     #[serde(default)]
     accounts: Vec<PoolAccountOutput>,
@@ -752,7 +754,7 @@ pub async fn show_pool(
         let value: serde_json::Value = client
             .call(
                 method::V2_ACCOUNT_LIST,
-                serde_json::json!({"provider":provider}),
+                serde_json::json!({"provider":provider, "model_view":!json}),
             )
             .await?;
         let accounts = value["accounts"]
@@ -784,34 +786,46 @@ pub async fn show_pool(
                         .flatten()
                         .filter_map(serde_json::Value::as_str)
                         .collect::<Vec<_>>();
-                    let enabled = account["enabled"].as_bool().unwrap_or(false);
-                    let supports = if model.is_empty() {
-                        !models.is_empty()
-                    } else {
-                        models.contains(&model)
+                    let health = match account["health"].as_str() {
+                        _ if account["enabled"] == false => "停用".into(),
+                        Some("available") => "正常".into(),
+                        Some(status) => super::account::display_provider_health(status),
+                        None => "-".into(),
                     };
-                    let healthy = account["health"] == "available";
-                    vec![
+                    let mut row = vec![
                         account["provider_id"].as_str().unwrap_or("-").into(),
                         crate::cli::scope::kind_name(
                             account["provider_kind"].as_str().unwrap_or("-"),
                         )
                         .into(),
+                        provider_pool_name(account),
                         account["id"].as_str().unwrap_or("-").into(),
-                        account["display_name"].as_str().unwrap_or("-").into(),
-                        if enabled && supports && healthy {
-                            "可调度"
-                        } else {
-                            "不可调度"
-                        }
-                        .into(),
+                        health,
                         account["auth_state"].as_str().unwrap_or("unknown").into(),
-                        if models.is_empty() {
-                            "-".into()
-                        } else {
-                            models.join(",")
-                        },
-                    ]
+                    ];
+                    let source = account["details"]["model_source"].as_str();
+                    let unknown =
+                        source == Some("unknown") || (source.is_none() && models.is_empty());
+                    if !model.is_empty() {
+                        row.push(
+                            if unknown {
+                                "未知"
+                            } else if models.contains(&model) {
+                                "已收录"
+                            } else {
+                                "未收录"
+                            }
+                            .into(),
+                        );
+                    }
+                    row.push(if unknown {
+                        "未获取".into()
+                    } else if models.is_empty() {
+                        "空目录".into()
+                    } else {
+                        models.join(",")
+                    });
+                    row
                 })
                 .collect::<Vec<_>>();
             println!(
@@ -819,21 +833,22 @@ pub async fn show_pool(
                 if model.is_empty() { "全部" } else { model },
                 rows.len()
             );
-            println!(
-                "{}",
-                render_table(
-                    &[
-                        "实例 ID",
-                        "类型 (kind)",
-                        "账号",
-                        "名称",
-                        "状态",
-                        "认证",
-                        "已发现模型"
-                    ],
-                    &rows
-                )
-            );
+            let mut headers = vec![
+                "实例 ID",
+                "类型 (kind)",
+                "账号名称",
+                "账号 ID",
+                "健康",
+                "认证",
+            ];
+            if !model.is_empty() {
+                headers.push("目录匹配");
+            }
+            headers.push("已发现模型");
+            print!("{}", render_table(&headers, &rows));
+            if provider == "all" {
+                println!("模型目录仅表示账号的模型支持情况。用 crosslane pool -p kiro --model MODEL_ID --explain 核对实时调度。");
+            }
             for (provider, error) in errors.into_iter().flatten() {
                 eprintln!("{provider}: {}", error.as_str().unwrap_or("查询失败"));
             }
@@ -848,13 +863,22 @@ pub async fn show_pool(
     } else {
         model
     };
-    let value: serde_json::Value = client
+    let mut value: serde_json::Value = client
         .call(
             method::POOL,
-            serde_json::json!({"model":model, "service_id":service, "api_key_id":api_key}),
+            serde_json::json!({
+                "model":model, "service_id":service, "api_key_id":api_key,
+                "explain":explain && scoped, "include_account_names": !json,
+            }),
         )
         .await?;
-    if scoped && !value["api_key_id"].is_string() {
+    scheduling::check_key_scope(&mut value, service, api_key)?;
+    if scoped
+        && (!value["api_key_id"].is_string()
+            || (service.is_some() && value["service_id"].as_str().is_none_or(str::is_empty))
+            || (api_key.is_some() && value["api_key_id"] == "")
+            || (!value["schedule"].is_null() && value["schedule"]["scoped"] != true))
+    {
         anyhow::bail!("当前 daemon 不支持按服务或 Key 范围预览，请升级 crosslaned");
     }
     if json {
@@ -866,6 +890,17 @@ pub async fn show_pool(
     }
     if explain && value["preview"].is_object() {
         print!("{}", scheduling::render_route_scope(&value));
+        if scoped {
+            print!(
+                "{}",
+                scheduling::render_routing(&value["diagnostics"]["routing"])
+            );
+        }
+    } else {
+        print!(
+            "{}",
+            scheduling::preview_scope_hint(&value["diagnostics"]["routing"])
+        );
     }
     let output =
         serde_json::from_value::<PoolOutput>(value).context("daemon 返回的账号池评分无效")?;
@@ -885,7 +920,7 @@ fn render_pool_output(pool: &PoolOutput, explain: bool) -> String {
     let unavailable = pool.accounts.len().saturating_sub(eligible);
     let mut output = format!(
         "模型 {}  排队 {}  可调度 {}/{}\n",
-        pool.model,
+        scheduling::preview_model_label(&pool.model, &pool.preview),
         pool.queued,
         eligible,
         pool.accounts.len()
@@ -913,77 +948,63 @@ fn render_pool_output(pool: &PoolOutput, explain: bool) -> String {
     }
     output.push('\n');
 
-    let has_names = pool
+    let mut rank = 0;
+    let rows = pool
         .accounts
         .iter()
-        .any(|account| !account.account_name.trim().is_empty());
-    if explain {
-        let rows = pool
-            .accounts
-            .iter()
-            .enumerate()
-            .map(|(index, account)| {
-                let mut row = vec![
-                    if ready(account) {
-                        (index + 1).to_string()
-                    } else {
-                        "-".into()
-                    },
-                    account.account_id.clone(),
-                ];
-                if has_names {
-                    row.push(short_pool_name(&account.account_name));
-                }
+        .filter(|account| explain || ready(account))
+        .map(|account| {
+            let mut row = vec![
+                if ready(account) {
+                    rank += 1;
+                    rank.to_string()
+                } else {
+                    "-".into()
+                },
+                pool_account_name(&account.account_name),
+                account.account_id.clone(),
+            ];
+            if explain {
+                row.push(if ready(account) {
+                    "可调度".into()
+                } else {
+                    pool_reason_label(&account.reason).into()
+                });
+            }
+            row.push(format_pool_score(account.score));
+            if explain {
                 row.extend([
-                    if ready(account) {
-                        "可调度".into()
-                    } else {
-                        pool_reason_label(&account.reason).into()
-                    },
-                    format_pool_score(account.score),
                     format_pool_factor(account.active_factor, account.eligible),
                     format_pool_factor(account.credit_factor, account.eligible),
                     format_pool_factor(account.idle_factor, account.eligible),
                 ]);
-                row
-            })
-            .collect::<Vec<_>>();
-        let mut headers = vec!["排名", "账号"];
-        if has_names {
-            headers.push("名称");
-        }
-        headers.extend(["状态", "评分", "并发", "额度", "近期使用"]);
-        output.push_str(&render_table(&headers, &rows));
-    } else {
-        let rows = pool
-            .accounts
-            .iter()
-            .filter(|account| ready(account))
-            .enumerate()
-            .map(|(index, account)| {
-                let mut row = vec![(index + 1).to_string(), account.account_id.clone()];
-                if has_names {
-                    row.push(short_pool_name(&account.account_name));
-                }
-                row.push(format_pool_score(account.score));
-                row
-            })
-            .collect::<Vec<_>>();
-        if rows.is_empty() {
-            output.push_str("暂无可调度账号。\n");
-        } else {
-            let mut headers = vec!["排名", "账号"];
-            if has_names {
-                headers.push("名称");
             }
-            headers.push("评分");
-            output.push_str(&render_table(&headers, &rows));
-        }
-        if unavailable > 0 {
-            output.push_str(&format!(
-                "提示：已折叠 {unavailable} 个不可调度账号；使用 --explain 查看详情。\n"
-            ));
-        }
+            row
+        })
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        output.push_str("暂无可调度账号。\n");
+    } else {
+        let headers: &[&str] = if explain {
+            &[
+                "排名",
+                "账号名称",
+                "账号 ID",
+                "状态",
+                "评分",
+                "并发",
+                "额度",
+                "近期使用",
+            ]
+        } else {
+            &["排名", "账号名称", "账号 ID", "评分"]
+        };
+        output.push_str(&render_table(headers, &rows));
+    }
+    if !explain && unavailable > 0 {
+        output.push_str(&format!(
+            "提示：已折叠 {unavailable} 个不可调度账号，可用 --explain 查看详情。\n"
+        ));
     }
     if let Some(schedule) = &pool.schedule {
         if explain {
@@ -1087,20 +1108,43 @@ fn pool_reason_label(reason: &str) -> &str {
         "updating" => "更新中",
         "schedule_state_unavailable" => "调度状态不可用",
         "available" | "" => "不可调度",
+        "legacy" => "常规调度",
+        "policy_changed" => "策略已变更",
+        "transfer_available" => "可接收分流",
+        "primary_available" => "主模型可用",
+        "primary_not_selected" => "已选用备用模型",
         _ => reason,
     }
 }
 
-fn short_pool_name(name: &str) -> String {
-    const MAX_CHARS: usize = 28;
-    let mut characters = name.chars();
-    let prefix = characters.by_ref().take(MAX_CHARS).collect::<String>();
-    if characters.next().is_some() {
-        format!("{prefix}…")
-    } else if prefix.is_empty() {
+fn provider_pool_name(account: &serde_json::Value) -> String {
+    let field = |key: &str| {
+        account[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let name = field("display_name").or_else(|| field("email"));
+    let label = field("label");
+    // A Copilot label is an optional note. Keep the actual login visible.
+    if account["provider_kind"] == "copilot" {
+        if let (Some(login), Some(note)) = (name, label) {
+            if login != note {
+                return pool_account_name(&format!("{login}（{note}）"));
+            }
+        }
+    }
+    pool_account_name(label.or(name).unwrap_or_default())
+}
+
+// Keep distinguishing suffixes on long labels and email addresses. A label
+// cannot introduce another table row or terminal control sequence.
+fn pool_account_name(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
         "-".into()
     } else {
-        prefix
+        name.replace(char::is_control, " ")
     }
 }
 
@@ -1596,7 +1640,7 @@ fn print_service_accounts(result: &ProxyServiceAccountsResult, json: bool) -> Re
             .collect::<Vec<_>>();
         println!(
             "{}",
-            render_table(&["PROVIDER", "ID", "账号", "标签", "状态"], &rows)
+            render_table(&["实例 ID", "账号 ID", "账号名称", "标签", "状态"], &rows)
         );
         return Ok(());
     }
@@ -2266,6 +2310,41 @@ async fn mutate_config_with(
     force: bool,
     mutate: impl FnOnce(&mut toml::Table, &str) -> Result<()>,
 ) -> Result<()> {
+    mutate_config_guarded(client, force, None, mutate).await
+}
+
+/// Retain the file revision between the two locked writes of a cold start.
+/// Even a second "disable" producing identical TOML supersedes that start.
+#[derive(Default)]
+struct ConfigRevision {
+    written: Option<(PathBuf, std::fs::Metadata, String)>,
+}
+
+impl ConfigRevision {
+    async fn check(&self, path: &Path, raw: &str) -> Result<()> {
+        if let Some((previous, before, expected)) = &self.written {
+            let now = tokio::fs::metadata(path).await?;
+            let changed =
+                previous != path || raw != expected || before.modified()? != now.modified()?;
+            #[cfg(unix)]
+            let changed = {
+                use std::os::unix::fs::MetadataExt;
+                changed || (before.dev(), before.ino()) != (now.dev(), now.ino())
+            };
+            if changed {
+                return Err(anyhow!("观察期间配置已被其他进程修改，停止开启调度"));
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn mutate_config_guarded(
+    client: &mut AdminClient,
+    force: bool,
+    revision: Option<&mut ConfigRevision>,
+    mutate: impl FnOnce(&mut toml::Table, &str) -> Result<()>,
+) -> Result<()> {
     let paths: ConfigPathResult = client
         .call(method::CONFIG_PATH, serde_json::json!({}))
         .await?;
@@ -2276,6 +2355,9 @@ async fn mutate_config_with(
     let raw = tokio::fs::read_to_string(&path)
         .await
         .with_context(|| format!("读取 {} 失败", path.display()))?;
+    if let Some(revision) = revision.as_ref() {
+        revision.check(&path, &raw).await?;
+    }
     let before = raw.parse::<toml::Value>().context("配置文件 TOML 无效")?;
     let mut root = before.clone();
     let table = root
@@ -2288,9 +2370,13 @@ async fn mutate_config_with(
     let config: crosslane_core::config::Config =
         toml::from_str(&output).context("修改后的配置无法解析")?;
     config.validate().context("修改后的配置校验失败")?;
-    scheduling::ensure_supported(client, &config, &output).await?;
+    scheduling::ensure_supported(client, &config, &root, Some(&before)).await?;
     crosslane_store::atomic::write_bytes_atomically(&path, output.as_bytes(), Some(0o600)).await?;
     reload_edited_config(client, &path, raw.as_bytes(), force).await?;
+    if let Some(revision) = revision.filter(|r| r.written.is_none()) {
+        let metadata = tokio::fs::metadata(&path).await?;
+        revision.written = Some((path, metadata, output));
+    }
     Ok(())
 }
 
@@ -2998,7 +3084,8 @@ pub async fn reload_config(client: &mut AdminClient, force: bool) -> Result<Conf
     scheduling::ensure_supported(
         client,
         &configured,
-        &tokio::fs::read_to_string(&path).await?,
+        &tokio::fs::read_to_string(&path).await?.parse()?,
+        None,
     )
     .await?;
     reload_forced_while_locked(client, force).await
@@ -3030,17 +3117,32 @@ pub async fn validate_config(file: Option<&str>, json: bool) -> Result<()> {
         .unwrap_or_else(|| Paths::from_env().config_file);
     let configured = validate_config_path(&path, file.is_some()).await?;
     let preview = scheduling::preview_config(&configured);
+    let notices:Vec<_>=configured.routing_notices().into_iter().map(|n|serde_json::json!({
+        "rule":configured.model_mapping[n.index].name, "field":format!("model_mapping.{}",n.index),
+        "severity":if matches!(n.code,crosslane_core::config::RoutingNoticeKind::Shadowed|crosslane_core::config::RoutingNoticeKind::StaticWildcard){"warning"}else{"info"},
+        "code":n.code,"suggestion":n.message()
+    })).collect();
     if json {
         let mut result = serde_json::json!({
             "valid": true,
             "config_file": path
         });
+        if !notices.is_empty() {
+            result["routing_notices"] = serde_json::json!(notices);
+        }
         if let Some(preview) = preview {
             result["schedule"] = preview;
         }
         print_json(&result)
     } else {
         println!("配置有效：{}", path.display());
+        for row in &notices {
+            println!(
+                "{}  {}  {}  {}",
+                row["severity"], row["field"], row["rule"], row["suggestion"]
+            );
+        }
+
         if let Some(preview) = preview {
             print!("{}", scheduling::render_preview_config(&preview));
         }
@@ -3098,16 +3200,16 @@ async fn edit_full_config(client: &mut AdminClient, json: bool, force: bool) -> 
     config
         .validate()
         .context("修改后的配置校验失败，未写入磁盘")?;
-    scheduling::ensure_supported(client, &config, &edited).await?;
+    let before = std::str::from_utf8(&original)
+        .ok()
+        .and_then(|s| s.parse::<toml::Value>().ok());
+    scheduling::ensure_supported(client, &config, &edited.parse()?, before.as_ref()).await?;
     let changed = edited.as_bytes() != original;
     if changed {
         // An older daemon may silently ignore new settings. Still let users
         // edit unrelated modules or remove an unsupported table.
         let after = toml::from_str::<toml::Value>(&edited)?;
         if let Some(settings) = after.get("claude_code") {
-            let before = std::str::from_utf8(&original)
-                .ok()
-                .and_then(|raw| raw.parse::<toml::Value>().ok());
             if before.as_ref().and_then(|v| v.get("claude_code")) != Some(settings) {
                 claude_code::ensure_supported(client).await?;
             }
@@ -3178,7 +3280,7 @@ async fn edit_config_module(
         return Ok(());
     }
 
-    scheduling::check_document(client, &output).await?;
+    scheduling::check_document(client, &output, &original).await?;
     crosslane_store::atomic::write_bytes_atomically(&path, output.as_bytes(), Some(0o600)).await?;
     let result = reload_edited_config(client, &path, original.as_bytes(), force).await?;
     if json {
@@ -3282,6 +3384,18 @@ async fn run_editor(path: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Only a rejected candidate followed by a successful rollback is safe to retry.
+#[derive(Debug)]
+struct RolledBackReload(String);
+
+impl std::fmt::Display for RolledBackReload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "配置重载失败，磁盘文件已回滚：{}", self.0)
+    }
+}
+
+impl std::error::Error for RolledBackReload {}
+
 async fn reload_edited_config(
     client: &mut AdminClient,
     path: &Path,
@@ -3296,10 +3410,9 @@ async fn reload_edited_config(
     crosslane_store::atomic::write_bytes_atomically(path, original, Some(0o600)).await?;
     let rollback = reload_rollback_while_locked(client).await;
     match (reload, rollback) {
-        (Ok(result), Ok(rollback)) if rollback.applied => Err(anyhow!(
-            "配置重载失败，磁盘文件已回滚：{}",
-            result.error.unwrap_or_else(|| "未知错误".into())
-        )),
+        (Ok(result), Ok(rollback)) if rollback.applied => {
+            Err(RolledBackReload(result.error.unwrap_or_else(|| "未知错误".into())).into())
+        }
         (Err(error), Ok(rollback)) if rollback.applied => {
             Err(error.context("配置重载请求失败，磁盘文件已回滚"))
         }
@@ -3406,7 +3519,7 @@ pub async fn reset_config(
         )?,
     };
 
-    scheduling::check_document(client, &reset).await?;
+    scheduling::check_document(client, &reset, raw).await?;
     let backup_file = write_config_backup(&path, &original).await?;
     crosslane_store::atomic::write_bytes_atomically(&path, reset.as_bytes(), Some(0o600)).await?;
     let result: ConfigReloadResult = match reload_config_while_locked(client).await {
@@ -3926,21 +4039,38 @@ fn format_scaled_token_count(tokens: u32, scale: u32, suffix: &str) -> String {
     )
 }
 
+pub(crate) async fn fetch_model_resolution(
+    client: &mut AdminClient,
+    model: &str,
+    service: Option<&str>,
+    api_key: Option<&str>,
+    include_account_names: bool,
+) -> Result<serde_json::Value> {
+    let mut value: serde_json::Value = client
+        .call(
+            method::MODEL_RESOLVE,
+            serde_json::json!({
+                "model":model, "service_id":service, "api_key_id":api_key,
+                "include_account_names":include_account_names,
+            }),
+        )
+        .await?;
+    scheduling::check_key_scope(&mut value, service, api_key)?;
+    if (service.is_some() && value["service_id"].as_str().is_none_or(str::is_empty))
+        || (api_key.is_some() && value["api_key_id"].as_str().is_none_or(str::is_empty))
+    {
+        anyhow::bail!("当前 daemon 不支持按服务或 Key 范围预览，请升级 crosslaned");
+    }
+    Ok(value)
+}
+
 pub async fn show_model_resolution(
     client: &mut AdminClient,
     model: &str,
     (service, api_key): (Option<&str>, Option<&str>),
     json: bool,
 ) -> Result<()> {
-    let value: serde_json::Value = client
-        .call(
-            method::MODEL_RESOLVE,
-            serde_json::json!({"model":model,"service_id":service,"api_key":api_key}),
-        )
-        .await?;
-    if service.is_some() && !value["service_id"].is_string() {
-        anyhow::bail!("当前 daemon 不支持按服务范围预览，请升级 crosslaned");
-    }
+    let value = fetch_model_resolution(client, model, service, api_key, !json).await?;
     if json {
         return print_json(&value);
     }
@@ -3963,25 +4093,33 @@ pub async fn show_model_resolution(
         println!("候选模型  {}", result.possible_models.join(", "));
     }
     println!(
-        "匹配账号  {}/{}",
-        result.matched_accounts, result.total_accounts
+        "匹配账号  {}  可调度 {}  检查账号 {}",
+        result.matched_accounts,
+        result.total_accounts,
+        result.accounts.len()
     );
     let rows = result
         .accounts
         .iter()
         .map(|account| {
             vec![
-                if account.account_name.is_empty() {
-                    account.account_id.clone()
-                } else {
-                    format!("{} ({})", account.account_name, account.account_id)
+                pool_account_name(&account.account_name),
+                account.account_id.clone(),
+                match account.health.as_str() {
+                    "available" if !account.schedulable => "不可调度".into(),
+                    "available" => "正常".into(),
+                    reason => pool_reason_label(reason).into(),
                 },
-                account.health.clone(),
                 account.mapped_model.clone(),
                 account
                     .resolved_model
                     .clone()
-                    .or_else(|| account.error.clone())
+                    .or_else(|| {
+                        account
+                            .error
+                            .as_deref()
+                            .map(|reason| pool_reason_label(reason).into())
+                    })
                     .unwrap_or_else(|| "-".into()),
                 account.mapping_rule.clone().unwrap_or_else(|| "-".into()),
                 if account.used_default {
@@ -3996,7 +4134,8 @@ pub async fn show_model_resolution(
         "\n{}",
         render_table(
             &[
-                "账号",
+                "账号名称",
+                "账号 ID",
                 "状态",
                 "映射模型",
                 "最终模型 / 原因",
@@ -4399,18 +4538,21 @@ pub async fn run_model_map(
         }
         ModelMapCommand::Test {
             model,
+            explain,
+            scenario,
             remaining_credits_percent,
             api_key,
             provider,
             service,
         } => {
-            let config = effective_config(client).await?;
+            let config = scheduling::inspection_config(client).await?;
             let context = scheduling::inspection_context(
                 &config,
                 &provider,
                 service.as_deref(),
                 api_key.as_deref(),
                 remaining_credits_percent,
+                explain || scenario.is_some(),
             )?;
             let service_name = context.service_id.and_then(|id| {
                 config
@@ -4432,17 +4574,33 @@ pub async fn run_model_map(
                     .filter(|model| !model.is_empty())
                     .unwrap_or(&config.features.default_model_id),
                 true,
+                &model,
             );
-            let failover = if provider == "kiro" && route.rule_index.is_none() {
-                scheduling::conditional(&config, &model, context.service_id, context.api_key_id)
-                    .map(|(rule, canonical)| {
-                        route.mapped = canonical;
-                        route.original.clone_from(&model);
-                        rule
-                    })
-            } else {
-                None
-            };
+            if explain || scenario.is_some() {
+                if provider != "kiro" {
+                    anyhow::bail!("详细调度诊断仅支持 Kiro")
+                }
+                let mut output = scheduling::explain_mapping(
+                    client,
+                    &config,
+                    &model,
+                    context,
+                    scenario.as_deref().unwrap_or("current"),
+                    &route,
+                )
+                .await?;
+                output["service_name"] = serde_json::json!(service_name);
+                if json {
+                    print_json(&output)?
+                } else {
+                    print!(
+                        "{}",
+                        scheduling::render_routing(&output["diagnostics"]["routing"])
+                    );
+                }
+                return Ok(());
+            }
+            let failover = scheduling::route_condition(&config, &model, context, &mut route);
             let rule = route.rule_index.map(|i| &config.model_mapping[i]);
             let group = rule.and_then(|r| r.target_account_group);
             let active = config
@@ -4460,11 +4618,14 @@ pub async fn run_model_map(
             let preview =
                 scheduling::preview_route(client, &route, context, rule, failover, ordinary)
                     .await?;
+            let (matched_rule, failover) =
+                scheduling::preview_rules(&route, failover, preview.as_ref());
             let result = preview.as_ref().map_or_else(
                 || {
-                    (!config.is_model_disabled(local)
-                        && scheduling::authorized(&config, context, destination, mapped))
-                    .then_some(route.mapped.as_str())
+                    let allowed =
+                        scheduling::mapping_allowed(&config, context, &providers, &model, &route)
+                            && scheduling::authorized(&config, context, destination, mapped);
+                    (!config.is_model_disabled(local) && allowed).then_some(route.mapped.as_str())
                 },
                 |p| {
                     p["model"]
@@ -4476,15 +4637,19 @@ pub async fn run_model_map(
                 let mut output = serde_json::json!({
                     "provider":provider,"service":context.service_id,"service_name":service_name,
                     "api_key_id":context.api_key_id,
-                    "input":model,"matched_rule":route.rule,"result":result
+                    "input":model,"matched_rule":matched_rule,"result":result
                 });
-                if let Some(preview) = preview {
+                if let Some(mut preview) = preview {
+                    if let Some(routing) = preview.as_object_mut().and_then(|p| p.remove("routing"))
+                    {
+                        output["diagnostics"] = serde_json::json!({"routing":routing});
+                    }
                     output["target_account_group"] = preview
                         .get("group")
                         .cloned()
                         .unwrap_or_else(|| serde_json::json!(group));
                     output["simulated"] = (!active).into();
-                    output["failover"] = serde_json::json!(failover.map(|rule| &rule.name));
+                    output["failover"] = serde_json::json!(failover);
                     output["mode"] =
                         serde_json::json!(config.pool.untagged.as_ref().map(|p| p.mode));
                     output["preview"] = preview;
@@ -4496,13 +4661,16 @@ pub async fn run_model_map(
                     println!("代理服务  {name} ({id})");
                 }
                 println!("输入      {model}");
-                println!("命中      {}", route.rule.as_deref().unwrap_or("(无规则)"));
+                println!(
+                    "命中      {}",
+                    matched_rule.as_deref().unwrap_or("(无规则)")
+                );
                 println!("结果      {}", result.unwrap_or("无可用目标"));
                 if let Some(group) = group {
                     println!("目标组    {}", group.as_str());
                 }
                 if let Some(f) = failover {
-                    println!("条件规则  {}", f.name);
+                    println!("条件规则  {f}");
                 }
                 if let Some(preview) = preview {
                     if config
@@ -4513,6 +4681,7 @@ pub async fn run_model_map(
                     {
                         println!("调度模式  观察（不改变实际派单）");
                     }
+                    print!("{}", scheduling::preview_scope_hint(&preview["routing"]));
                     print!("{}", scheduling::render_preview_route(&preview));
                 }
                 Ok(())

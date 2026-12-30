@@ -190,16 +190,11 @@ fn print_recent_stats_requests(requests: &serde_json::Value) -> Result<()> {
     let rows = requests
         .iter()
         .map(|request| {
-            let account = request["account_name"]
-                .as_str()
-                .filter(|name| !name.is_empty())
-                .or_else(|| request["account_id"].as_str())
-                .unwrap_or("-");
             vec![
                 format_timestamp(request["timestamp"].as_i64().unwrap_or(0)),
                 request["status"].as_u64().unwrap_or(0).to_string(),
                 request["model"].as_str().unwrap_or("-").into(),
-                account.into(),
+                log_account(request),
                 request["duration_ms"].as_u64().unwrap_or(0).to_string(),
                 request["input_tokens"].as_u64().unwrap_or(0).to_string(),
                 request["output_tokens"].as_u64().unwrap_or(0).to_string(),
@@ -557,6 +552,11 @@ pub async fn show_logs(
                     println!("  error: {error}");
                 }
                 let diagnostics = &request["diagnostics"];
+                if diagnostics["routing"].is_object() {
+                    print_routing_record(&diagnostics["routing"]);
+                } else if request["provider_id"] == "kiro" {
+                    println!("  当次路由诊断未记录或已轮转");
+                }
                 let error_code = diagnostics["error_code"]
                     .as_str()
                     .filter(|value| !value.is_empty());
@@ -717,6 +717,31 @@ pub async fn show_log_files(
     Ok(())
 }
 
+fn print_routing_record(route: &serde_json::Value) {
+    let label = |k: &str| route[k].as_str().unwrap_or("-");
+    println!(
+        "  路由  {} → {}  映射 {}  备用 {}  触发 {}  阻止 {}  实发 {}  {}",
+        label("input_model"),
+        label("scheduled_model"),
+        label("mapping_rule"),
+        label("fallback_rule"),
+        label("trigger"),
+        label("blocked_by"),
+        label("sent_model"),
+        label("decision")
+    );
+    println!(
+        "  策略版本 {}  终止状态 {}  {}",
+        route["policy_generation"],
+        route["terminal_status"],
+        if route["completed"] == true {
+            "成功"
+        } else {
+            "未成功"
+        }
+    );
+}
+
 pub async fn show_trace_logs(
     client: &mut AdminClient,
     trace_id: &str,
@@ -746,6 +771,19 @@ pub async fn show_trace_logs(
         result.files_scanned,
         format_bytes(result.bytes_scanned),
     );
+    if let Some(diag) = result
+        .diagnostics
+        .as_ref()
+        .filter(|d| d["routing"].is_object())
+    {
+        print_routing_record(&diag["routing"]);
+        if result.entries.is_empty() {
+            println!("本次请求仍有调度记录，未找到对应的日志文件条目。");
+            return Ok(());
+        }
+    } else if !result.entries.is_empty() {
+        println!("未找到本次请求的 Kiro 路由诊断，记录可能未生成或已轮转。");
+    }
     if result.entries.is_empty() {
         println!("未找到对应链路；可用 `crosslane logs files` 确认日志保留范围和级别分片。");
         return Ok(());

@@ -999,12 +999,13 @@ async fn admin_config_reset_uses_daemon_defaults_and_preserves_socket_with_older
             let mut args = vec!["config", "reset"];
             args.extend(module);
             args.push("--yes");
-            let (output, _) = run_in_workspace(
-                workspace.path(),
-                &args,
-                vec![paths, json!({"applied":true,"needs_restart":[]})],
-            )
-            .await;
+            let mut replies = vec![paths];
+            if module.is_none() {
+                // A full reset also writes the dormant capacity preset.
+                replies.push(json!({"scheduling_schema":6}));
+            }
+            replies.push(json!({"applied":true,"needs_restart":[]}));
+            let (output, _) = run_in_workspace(workspace.path(), &args, replies).await;
             assert_success(&output);
             let config: crosslane_core::config::Config =
                 toml::from_str(&fs::read_to_string(&config_file).unwrap()).unwrap();

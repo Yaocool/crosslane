@@ -7,9 +7,10 @@ use crosslane_core::config::{
     ModelMappingRule, PartialTrigger, RotationConfig, SizeMode, UntaggedConfig, UntaggedMode,
 };
 use crosslane_core::model_policy::model_key;
-use crosslane_ipc::protocol::method;
+use crosslane_ipc::protocol::{method, CLAUDE_WILDCARD_SCHEMA};
 use crosslane_translate::model::{
-    first_mapping, map_model_with_groups, ModelMappingContext, ModelRoute,
+    first_routing_mapping, map_model_with_groups, map_routing_model, ModelMappingContext,
+    ModelRoute,
 };
 use rand::distributions::{Distribution, WeightedIndex};
 use serde_json::{json, Value};
@@ -22,14 +23,36 @@ use crate::output::{format_timestamp, render_table};
 pub(super) async fn ensure_supported(
     client: &mut AdminClient,
     config: &Config,
-    raw: &str,
+    doc: &toml::Value,
+    before: Option<&toml::Value>,
 ) -> Result<()> {
     super::ensure_mapping_exclusions_supported(client, config).await?;
-    if config.pool.untagged.is_none()
-        && !config
+    if let Some(old) = before.and_then(|v| v.clone().try_into::<Config>().ok()) {
+        config
+            .validate_capacity_transition(&old)
+            .map_err(anyhow::Error::msg)?;
+    }
+    let new_types = config
+        .model_mapping
+        .iter()
+        .any(|m| matches!(m.kind.as_str(), "direct" | "fallback"));
+    let scheduling = new_types
+        || config.pool.untagged.is_some()
+        || config
             .model_mapping
             .iter()
-            .any(|m| m.target_account_group.is_some())
+            .any(|m| m.target_account_group.is_some());
+    // Version 7 validates even dormant capacity settings as concrete IDs.
+    // Do not reject an older file merely because serde supplied a new default.
+    let explicit_wildcard = config.pool.capacity_failover.source_models == ["claude*"]
+        && doc
+            .get("pool")
+            .and_then(|p| p.get("capacity_failover"))
+            .and_then(|p| p.get("source_models"))
+            .is_some();
+    // An unrelated edit to an already loaded file needs no extra pool RPC.
+    if !scheduling
+        && (!explicit_wildcard || before.is_some_and(|old| old.get("pool") == doc.get("pool")))
     {
         return Ok(());
     }
@@ -38,8 +61,44 @@ pub(super) async fn ensure_supported(
         .await
         .context("无法核实 daemon 的无标签调度能力，已阻止发布")?;
     let schema = reply["scheduling_schema"].as_u64().unwrap_or_default();
+    if new_types && schema < crosslane_ipc::protocol::MAPPED_SCHEDULING_SCHEMA {
+        bail!("direct 和 fallback 需要 scheduling_schema >= 9，当前为 {schema}，请先升级 crosslaned，未修改配置");
+    }
+    // Schema 8 understands the wildcard but terminates ordinary mappings
+    // before scheduling. Never report a successful activation in that case.
+    let unrelated = before.is_some_and(|old| {
+        old != doc
+            && old.get("pool") == doc.get("pool")
+            && old.get("model_mapping") == doc.get("model_mapping")
+    });
+    if schema < crosslane_ipc::protocol::MAPPED_SCHEDULING_SCHEMA
+        && !unrelated
+        && config.uses_capacity_defaults()
+        && config
+            .model_mapping
+            .iter()
+            .any(crosslane_translate::model::can_map_claude)
+    {
+        bail!("Claude 映射后调度需要 scheduling_schema >= 9，当前为 {schema}，请先升级 crosslaned，未修改配置");
+    }
+    // Earlier schemas ignore the whole table, which is safe only when
+    // routing does not depend on the automatic policy.
+    if explicit_wildcard
+        && schema < CLAUDE_WILDCARD_SCHEMA
+        && (schema >= 7 || config.uses_capacity_defaults())
+    {
+        bail!("当前 daemon 不支持 Claude 容量分流通配符 claude*，请先升级 crosslaned（scheduling_schema >= {CLAUDE_WILDCARD_SCHEMA}），未修改配置");
+    }
+    if !scheduling {
+        return Ok(());
+    }
     if schema < 1 {
         bail!("当前 daemon 不支持无标签轮换与目标组映射。请先升级 crosslaned 再发布配置");
+    }
+    if schema < 7 && config.uses_capacity_defaults() {
+        bail!(
+            "当前 daemon 不支持默认 Claude 容量分流，请先升级 crosslaned（scheduling_schema >= 7）"
+        );
     }
     if schema < 6
         && config.pool.untagged.as_ref().is_some_and(|p| {
@@ -51,32 +110,29 @@ pub(super) async fn ensure_supported(
     {
         bail!("当前 daemon 不支持 Claude Code 工具和历史消息分流，请先升级 crosslaned");
     }
-    if schema < 5 && config.pool.untagged.is_some() {
-        let doc = raw.parse::<toml::Value>()?;
-        if ["scheduling", "untagged"].iter().any(|table| {
-            doc.get("pool")
-                .and_then(|p| p.get(*table))
-                .and_then(|p| p.get("catalog"))
-                .is_some_and(|p| p.get("max_requests_per_second").is_some())
-        }) {
-            bail!("当前 daemon 不支持目录请求速率配置，请先升级 crosslaned");
-        }
+    // Check what will be written. An older daemon supplies its own
+    // defaults for omitted settings, independently of the CLI version.
+    let policy = doc
+        .get("pool")
+        .and_then(|pool| pool.get("scheduling").or_else(|| pool.get("untagged")));
+    let has_rotation_field = |key: &str| {
+        policy.is_some_and(|p| {
+            p.get(key).is_some() || p.get("rotation").and_then(|r| r.get(key)).is_some()
+        })
+    };
+    if schema < 5
+        && policy
+            .and_then(|p| p.get("catalog"))
+            .is_some_and(|p| p.get("max_requests_per_second").is_some())
+    {
+        bail!("当前 daemon 不支持目录请求速率配置，请先升级 crosslaned");
     }
-    if schema < 4 && config.pool.untagged.is_some() {
-        let doc = raw.parse::<toml::Value>()?;
-        // Check what will be written. An older daemon supplies its own
-        // defaults for omitted settings, independently of the CLI version.
-        if ["scheduling", "untagged"].iter().any(|table| {
-            doc.get("pool")
-                .and_then(|p| p.get(*table))
-                .is_some_and(|p| {
-                    RotationConfig::CONTINUITY_FIELDS.iter().any(|k| {
-                        p.get(*k).is_some() || p.get("rotation").and_then(|r| r.get(*k)).is_some()
-                    })
-                })
-        }) {
-            bail!("当前 daemon 不支持延期交班或动态应急轮休，请先升级 crosslaned");
-        }
+    if schema < 4
+        && RotationConfig::CONTINUITY_FIELDS
+            .into_iter()
+            .any(has_rotation_field)
+    {
+        bail!("当前 daemon 不支持延期交班或动态应急轮休，请先升级 crosslaned");
     }
     if schema < 3
         && config.pool.untagged.as_ref().is_some_and(|p| {
@@ -89,29 +145,19 @@ pub(super) async fn ensure_supported(
     {
         bail!("当前 daemon 不支持应急轮换或容量不足分流，请先升级 crosslaned");
     }
-    if schema < 3 && config.pool.untagged.is_some() {
-        let doc = raw.parse::<toml::Value>()?;
-        if ["scheduling", "untagged"].iter().any(|table| {
-            doc.get("pool")
-                .and_then(|v| v.get(*table))
-                .is_some_and(|p| {
-                    [
-                        "shortage_policy",
-                        "emergency_active_ratio",
-                        "emergency_rest_minutes",
-                    ]
-                    .iter()
-                    .any(|k| {
-                        p.get(*k).is_some() || p.get("rotation").and_then(|r| r.get(*k)).is_some()
-                    })
-                })
-        }) {
-            bail!("当前 daemon 不支持应急轮换参数，请先升级 crosslaned");
-        }
+    if schema < 3
+        && [
+            "shortage_policy",
+            "emergency_active_ratio",
+            "emergency_rest_minutes",
+        ]
+        .into_iter()
+        .any(has_rotation_field)
+    {
+        bail!("当前 daemon 不支持应急轮换参数，请先升级 crosslaned");
     }
-    if schema < 2 {
-        let doc = raw.parse::<toml::Value>()?;
-        if doc.get("pool").is_some_and(|pool| {
+    if schema < 2
+        && doc.get("pool").is_some_and(|pool| {
             pool.get("scheduling").is_some()
                 || pool.get("untagged").is_some_and(|policy| {
                     // Direct deserialization bypasses the short-form expander.
@@ -120,16 +166,21 @@ pub(super) async fn ensure_supported(
                         || policy.get("failover").is_some()
                         || policy.clone().try_into::<UntaggedConfig>().is_err()
                 })
-        }) {
-            bail!("当前 daemon 不支持 pool.scheduling 或 Tag 调度，请先升级 crosslaned");
-        }
+        })
+    {
+        bail!("当前 daemon 不支持 pool.scheduling 或 Tag 调度，请先升级 crosslaned");
     }
     Ok(())
 }
 
-pub(super) async fn check_document(client: &mut AdminClient, raw: &str) -> Result<()> {
+pub(super) async fn check_document(
+    client: &mut AdminClient,
+    raw: &str,
+    original: &str,
+) -> Result<()> {
     let config: Config = toml::from_str(raw).context("解析调度配置失败")?;
-    ensure_supported(client, &config, raw).await
+    let before = original.parse().ok();
+    ensure_supported(client, &config, &raw.parse()?, before.as_ref()).await
 }
 
 fn text(value: &Value) -> String {
@@ -165,22 +216,71 @@ fn timestamp(ms: &Value) -> String {
     format_timestamp(ms.as_i64().unwrap_or(0) / 1_000)
 }
 
+pub(super) fn preview_model_label(input: &str, preview: &Value) -> String {
+    match preview["model"].as_str() {
+        Some(target) if !target.is_empty() && target != input => {
+            format!("{input} → 预览模型 {target}")
+        }
+        _ => input.to_owned(),
+    }
+}
+
+// A key ID in the response is insufficient on older daemons. Only
+// consume key-only previews when the daemon confirms account filtering.
+pub(crate) fn check_key_scope(
+    response: &mut Value,
+    service: Option<&str>,
+    key: Option<&str>,
+) -> Result<()> {
+    if key.is_some() && service.is_none() {
+        let filtered = response
+            .as_object_mut()
+            .and_then(|o| o.remove("key_scope_filtered"));
+        if filtered != Some(Value::Bool(true))
+            || response["api_key_id"].as_str().is_none_or(str::is_empty)
+        {
+            bail!("当前 daemon 无法确认仅按 Key 筛选的账号范围，请同时指定 --service 或升级 crosslaned");
+        }
+    }
+    Ok(())
+}
+
+const MISSING_SCOPE_HINT: &str =
+    "当前预览缺少完整的请求范围。请同时指定 --service 和 --api-key 核对实际路由。\n";
+
+pub(super) fn preview_scope_hint(routing: &Value) -> &'static str {
+    if routing["scope"] == "missing_scope" {
+        MISSING_SCOPE_HINT
+    } else {
+        ""
+    }
+}
+
+fn mode_name(v: &Value) -> &str {
+    match v["mode"].as_str() {
+        Some("observe") => "观察（模拟）",
+        Some("enforce") => "执行",
+        Some("hold") => "冻结调整",
+        Some("retiring") => "退出中",
+        Some("isolated") => "已隔离",
+        Some(mode) => mode,
+        None => "未知",
+    }
+}
+
 pub(super) fn render_summary(v: &Value) -> String {
     if v["scoped"] == true {
-        return format!("Kiro 调度 {}  已按服务与 Key 范围筛选\n", text(&v["mode"]));
+        return format!(
+            "Kiro 调度 {}  已按服务与 Key 范围筛选\n{}",
+            mode_name(v),
+            render_routing(&v["diagnostics"]["routing"])
+        );
     }
     let mut out = format!(
         "Kiro {}调度 {}  Claude {}  非 Claude {}  未分组 {}\n\
          在岗 {}  轮休 {}  排空 {}  常规名额 {}  保护组占用 {}  排队 {}  转入占用 {}\n",
         scope_name(v),
-        match v["mode"].as_str() {
-            Some("observe") => "观察（模拟）",
-            Some("enforce") => "执行",
-            Some("hold") => "冻结调整",
-            Some("retiring") => "退出中",
-            Some("isolated") => "已隔离",
-            _ => "未知",
-        },
+        mode_name(v),
         text(&v["claude_accounts"]),
         text(&v["non_claude_accounts"]),
         text(&v["unknown_accounts"]),
@@ -192,6 +292,30 @@ pub(super) fn render_summary(v: &Value) -> String {
         text(&v["queued"]),
         text(&v["transfers"])
     );
+    if let Some(model) = v["capacity_fallback_model"].as_str() {
+        let mut conditions = v["capacity_fallback_triggers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|trigger| match trigger.as_str()? {
+                "capacity_shortage" => Some("容量不足"),
+                "member_loss" => Some("成员减少"),
+                "sustained_load" => Some("持续高负载"),
+                "demand_spike" => Some("需求突增"),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if v["capacity_fallback_when"] == "claude_group_empty" {
+            conditions.push("整组缺失");
+        }
+        if conditions.is_empty() {
+            conditions.push("满足分流条件");
+        }
+        out.push_str(&format!(
+            "Claude 优先，{}时按策略转入 {model}，恢复后优先使用 Claude\n",
+            conditions.join("或")
+        ));
+    }
     if let Some(interval) = v["refresh_seconds"].as_u64() {
         out.push_str(&format!(
             "目录刷新间隔 {interval} 秒  转组需 {} 次可信目录，最短间隔 {} 秒  待确认 {}\n",
@@ -435,13 +559,33 @@ pub(super) fn render_accounts(v: &Value) -> String {
         .flatten()
         .map(|a| {
             vec![
+                super::pool_account_name(a["account_name"].as_str().unwrap_or_default()),
                 text(&a["account_id"]),
-                text(&a["group"]),
-                text(&a["catalog"]),
-                if a["extended"] == true {
-                    "延期交班".into()
-                } else {
-                    text(&a["phase"])
+                match a["group"].as_str() {
+                    Some("claude") => "Claude".into(),
+                    Some("non_claude") => "非 Claude".into(),
+                    None => "未分组".into(),
+                    _ => text(&a["group"]),
+                },
+                match a["catalog"].as_str() {
+                    Some("claude" | "non_claude") => "已确认".into(),
+                    Some("pending") => "待复核".into(),
+                    Some("unknown") => "未知".into(),
+                    Some("empty") => "空目录".into(),
+                    Some("static") => "静态".into(),
+                    Some("stale") => "已过期".into(),
+                    Some("unauthorized") => "未授权".into(),
+                    Some("ambiguous") => "不明确".into(),
+                    _ => text(&a["catalog"]),
+                },
+                match a["phase"].as_str() {
+                    Some("on_duty") if a["extended"] == true => "延期交班".into(),
+                    Some("on_duty") => "在岗".into(),
+                    Some("standby") => "待命".into(),
+                    Some("draining") => "排空".into(),
+                    Some("resting") => "轮休".into(),
+                    Some("legacy") => "退出轮换".into(),
+                    _ => text(&a["phase"]),
                 },
                 text(&a["active"]),
                 text(&a["sent"]),
@@ -450,10 +594,19 @@ pub(super) fn render_accounts(v: &Value) -> String {
                 } else {
                     text(&a["ordinary"])
                 },
-                text(&a["hot"]),
+                match (a["hot"].as_bool(), a["frozen"].as_bool()) {
+                    (Some(true), Some(true)) => "高负载、冻结".into(),
+                    (_, Some(true)) => "冻结".into(),
+                    (Some(true), _) => "高负载".into(),
+                    _ => "-".into(),
+                },
                 timestamp(&a["deadline_ms"]),
                 timestamp(&a["rest_until_ms"]),
-                text(&a["reason"]),
+                match a["reason"].as_str() {
+                    Some("available") => "可用".into(),
+                    Some(reason) => super::pool_reason_label(reason).into(),
+                    None => "-".into(),
+                },
             ]
         })
         .collect();
@@ -463,14 +616,15 @@ pub(super) fn render_accounts(v: &Value) -> String {
     out.push_str("\n账号轮换与负载（UTC）\n");
     out.push_str(&render_table(
         &[
-            "账号",
+            "账号名称",
+            "账号 ID",
             "能力组",
             "模型目录",
             "阶段",
             "在途",
             "已发",
-            "常规",
-            "高负载",
+            "常规名额",
+            "负载",
             "班次截止",
             "轮休截止",
             "原因",
@@ -661,21 +815,35 @@ fn has_authorized_scope(
     scope.schedule = None;
     rule.service_ids.iter().any(|service| {
         rule.api_key_ids.iter().any(|key| {
-            let Ok(context) = inspection_context(config, "kiro", Some(service), Some(key), None)
+            let Ok(context) =
+                inspection_context(config, "kiro", Some(service), Some(key), None, false)
             else {
                 return false;
             };
             crosslane_translate::model::mapping_scope_matches(&scope, context)
                 && authorized(config, context, "kiro", target)
-                && rule
-                    .source_models
+                && config
+                    .api_key
                     .iter()
-                    .any(|source| authorized(config, context, "kiro", source))
+                    .find(|k| k.id.as_ref() == Some(key))
+                    .is_some_and(|k| {
+                        crosslane_kiro::catalog::activation_candidates(
+                            config,
+                            rule,
+                            &k.allowed_models,
+                            context,
+                        )
+                        .any(|source| authorized(config, context, "kiro", source))
+                    })
         })
     })
 }
 
 pub(super) fn preview_config(config: &Config) -> Option<Value> {
+    let expanded = config
+        .uses_capacity_defaults()
+        .then(|| config.clone().into_kiro_routing());
+    let config = expanded.as_ref().unwrap_or(config);
     let policy = config.pool.untagged.as_ref()?;
     let claude = &policy.claude;
     let transfers = claude.failover.iter().map(|f| {
@@ -917,6 +1085,7 @@ pub(crate) fn inspection_context<'a>(
     service: Option<&str>,
     api_key: Option<&str>,
     remaining_percent: Option<f64>,
+    partial: bool,
 ) -> Result<ModelMappingContext<'a>> {
     use crosslane_core::ids::index_by_id_or_name;
     let service = service
@@ -933,6 +1102,7 @@ pub(crate) fn inspection_context<'a>(
         (Some(selector), _) => Some(selector),
         (None, Some(service)) => match service.api_key_ids.as_slice() {
             [only] => Some(only.as_str()),
+            _ if partial => None,
             _ => bail!("该服务需要指定 --api-key"),
         },
         _ => None,
@@ -965,6 +1135,53 @@ pub(crate) fn local_model<'a>(config: &Config, provider: &str, input: &'a str) -
     Ok(model)
 }
 
+/// Match the gateway checks even for static previews with no pool RPC.
+pub(crate) fn mapping_allowed(
+    config: &Config,
+    context: ModelMappingContext<'_>,
+    providers: &[crosslane_core::config::ProviderConfig],
+    input: &str,
+    route: &ModelRoute,
+) -> bool {
+    let origin = context.provider_id;
+    let (destination, target) = crate::mapped_provider_target(providers, origin, &route.mapped);
+    let direct = route
+        .rule_index
+        .is_some_and(|i| config.model_mapping[i].kind == "direct");
+    let source = input
+        .strip_prefix(origin)
+        .and_then(|s| s.strip_prefix('/'))
+        .unwrap_or(input);
+    // A cross-provider selection leaves the Kiro executor early. Only
+    // direct mappings and the automatic capacity path check both ACLs there.
+    let policy = config.pool.untagged.as_ref().filter(|p| p.executing());
+    let capacity = input.starts_with("kiro/")
+        && policy.is_some_and(|p| {
+            p.claude.failover.iter().any(|rule| {
+                rule.automatic
+                    && rule
+                        .service_ids
+                        .iter()
+                        .any(|s| Some(s.as_str()) == context.service_id)
+            })
+        });
+    let check_source =
+        direct || (origin == "kiro" && policy.is_some() && (destination == origin || capacity));
+    providers.iter().any(|p| {
+        p.id == origin
+            && p.enabled
+            && (origin == destination || p.routing.allow_cross_provider_fallback)
+    }) && providers.iter().any(|p| p.id == destination && p.enabled)
+        && (!check_source
+            || authorized(
+                config,
+                context,
+                origin,
+                crosslane_translate::model::strip_discovery_prefix(source),
+            ))
+        && (!direct || authorized(config, context, destination, target))
+}
+
 pub(crate) fn authorized(
     config: &Config,
     context: ModelMappingContext<'_>,
@@ -994,6 +1211,57 @@ pub(crate) fn authorized(
         })
 }
 
+/// A daemon predating the built-in policy omits this table from its
+/// effective snapshot. Do not predict routes it cannot actually serve.
+pub(crate) async fn inspection_config(client: &mut AdminClient) -> Result<Config> {
+    let show: crosslane_ipc::protocol::ConfigShowResult = client
+        .call(method::CONFIG_SHOW, json!({"include_capacity_scope":true}))
+        .await?;
+    let supports_capacity = show.effective_json["pool"]["capacity_failover"].is_object();
+    let config: Config =
+        serde_json::from_value(show.effective_json).context("daemon 返回的生效配置无效")?;
+    if !supports_capacity {
+        return Ok(config);
+    }
+    let mut config = config.into_kiro_routing();
+    if let (Some(ids), Some(policy)) = (show.capacity_service_ids, config.pool.untagged.as_mut()) {
+        for rule in policy.claude.failover.iter_mut().filter(|r| r.automatic) {
+            rule.service_ids.retain(|id| ids.contains(id));
+        }
+    }
+    Ok(config)
+}
+
+pub(crate) fn route_condition<'a>(
+    config: &'a Config,
+    input: &str,
+    ctx: ModelMappingContext<'_>,
+    route: &mut ModelRoute,
+) -> Option<&'a FailoverConfig> {
+    if ctx.provider_id != "kiro" {
+        return None;
+    }
+    let primary = if let Some(index) = route.rule_index {
+        if !crosslane_translate::model::maps_claude(&config.model_mapping[index], input) {
+            return None;
+        }
+        let local = route.mapped.strip_prefix("kiro/").unwrap_or(&route.mapped);
+        if input.starts_with("kiro/") {
+            format!("kiro/{local}")
+        } else {
+            local.to_owned()
+        }
+    } else {
+        input.to_owned()
+    };
+    let (rule, canonical) = conditional(config, &primary, ctx.service_id, ctx.api_key_id)?;
+    if route.rule_index.is_some() && !rule.automatic {
+        return None;
+    }
+    route.mapped = canonical;
+    Some(rule)
+}
+
 /// Resolve only the named condition. Runtime availability and permissions
 /// remain the daemon's responsibility, even for this read-only preview.
 pub(crate) fn conditional<'a>(
@@ -1010,24 +1278,16 @@ pub(crate) fn conditional<'a>(
         return None;
     }
     let local = model.strip_prefix("kiro/").unwrap_or(model);
-    config
-        .pool
-        .untagged
-        .as_ref()?
-        .claude
-        .failover
-        .iter()
-        .filter(|f| {
-            f.enabled
-                && f.service_ids
-                    .iter()
-                    .any(|id| Some(id.as_str()) == service_id)
-                && f.api_key_ids.iter().any(|id| Some(id.as_str()) == key_id)
-        })
-        .find_map(|f| {
-            crosslane_translate::model::resolve_model_alias(local, &f.source_models)
-                .map(|id| (f, id))
-        })
+    crosslane_kiro::catalog::selected_failover(
+        config.pool.untagged.as_ref()?,
+        local,
+        ModelMappingContext {
+            provider_id: "kiro",
+            service_id,
+            api_key_id: key_id,
+            remaining_percent: None,
+        },
+    )
 }
 
 /// Keep the winning group fixed. Its targets must be checked for current
@@ -1038,14 +1298,21 @@ pub(crate) fn inspection_route(
     context: ModelMappingContext<'_>,
     default: &str,
     include_groups: bool,
+    input: &str,
 ) -> ModelRoute {
+    let capacity = context.provider_id == "kiro"
+        && (input.starts_with("kiro/")
+            || config.proxy_service.iter().any(|s| {
+                Some(s.id.as_str()) == context.service_id
+                    && config.allowed_providers_for_service(s) == ["kiro"]
+            }));
     if include_groups {
-        if let Some(index) = first_mapping(model, &config.model_mapping, context, true)
+        if let Some(index) = first_routing_mapping(model, config, context, true, capacity)
             .filter(|i| config.model_mapping[*i].target_account_group.is_some())
         {
             let rule = &config.model_mapping[index];
             return ModelRoute {
-                original: model.into(),
+                original: input.into(),
                 mapped: rule
                     .target_models
                     .first()
@@ -1057,18 +1324,43 @@ pub(crate) fn inspection_route(
         }
     }
     // Only the daemon can establish that the primary is genuinely absent.
-    let default = if context.provider_id == "kiro" {
-        ""
+    if context.provider_id == "kiro" {
+        let mut route = map_routing_model(model, config, context, capacity);
+        // The explicit provider prefix determines whether a multi-provider
+        // service may skip the old blanket map during the daemon preview.
+        route.original = input.into();
+        route
     } else {
-        default
-    };
-    map_model_with_groups(model, &config.model_mapping, context, default, false)
+        map_model_with_groups(model, &config.model_mapping, context, default, false)
+    }
 }
 
 pub(crate) fn ready(preview: &Value) -> bool {
     preview["visible"] == true
         && preview["eligible"].as_u64().is_some_and(|n| n > 0)
         && (preview["reason"] == "available" || preview["transferred"] == true)
+}
+
+/// A weighted primary is selected by the daemon. Its fallback and the
+/// locally sampled branch can differ. Preserve explicit nulls in diagnostics.
+pub(crate) fn preview_rules(
+    route: &ModelRoute,
+    failover: Option<&FailoverConfig>,
+    preview: Option<&Value>,
+) -> (Option<String>, Option<String>) {
+    if let Some(routing) = preview.map(|p| &p["routing"]).filter(|r| r.is_object()) {
+        return (
+            routing["mapping_rule"].as_str().map(str::to_owned),
+            routing["fallback_rule"].as_str().map(str::to_owned),
+        );
+    }
+    // Older daemons returned only the candidate summary.
+    (
+        route.rule.clone(),
+        failover
+            .filter(|_| preview.is_none_or(|p| p["legacy_mapping"] != true))
+            .map(|r| r.name.clone()),
+    )
 }
 
 pub(crate) async fn preview_route(
@@ -1132,15 +1424,27 @@ async fn target_preview(
     group: Option<AccountGroup>,
     failover: Option<&FailoverConfig>,
 ) -> Result<Value> {
-    let result: Value = client.call(method::POOL, json!({
+    let mut result: Value = client.call(method::POOL, json!({
         "model":route.mapped, "service_id":context.service_id, "api_key_id":context.api_key_id,
         "target_account_group":group, "input_model":route.original, "mapping":group.and(route.rule.as_deref()),
-        "failover":failover.map(|f| &f.name),
+        "failover":failover.filter(|_|route.rule_index.is_none()).map(|f| &f.name),
     })).await?;
+    check_key_scope(&mut result, context.service_id, context.api_key_id)?;
     let preview = result["preview"]
         .as_object()
         .context("当前 daemon 不支持目标组候选预览，请升级 crosslaned")?;
     let mut preview = preview.clone();
+    if route.rule_index.is_some()
+        && failover.is_some()
+        && result["scheduling_schema"]
+            .as_u64()
+            .is_some_and(|v| v < crosslane_ipc::protocol::MAPPED_SCHEDULING_SCHEMA)
+    {
+        preview.insert("legacy_mapping".into(), true.into());
+    }
+    if result["route_diagnostics"] == true && result["diagnostics"]["routing"].is_object() {
+        preview.insert("routing".into(), result["diagnostics"]["routing"].clone());
+    }
     if let Some(ready) = result["ready_accounts"].as_u64() {
         preview.insert("ready_accounts".into(), ready.into());
     }
@@ -1216,6 +1520,18 @@ pub(crate) fn render_preview_route(v: &Value) -> String {
     out
 }
 
+fn request_scope(v: &Value) -> String {
+    let service = v["service_id"].as_str().filter(|s| !s.is_empty());
+    let key = v["api_key_id"].as_str().filter(|s| !s.is_empty());
+    match (service, key) {
+        (Some(service), Some(key)) => format!("服务 {service}  Key ID {key}"),
+        (None, Some(key)) => format!("Key ID {key}  关联服务的账号并集"),
+        (Some(service), None) => format!("服务 {service}  Key 未指定"),
+        (None, None) if v["schedule"]["scoped"] == true => "服务或 Key 范围".into(),
+        (None, None) => "全局预览".into(),
+    }
+}
+
 pub(crate) fn render_route_scope(v: &Value) -> String {
     let selected = |field: &str, fallback: &str| {
         v[field]
@@ -1225,10 +1541,16 @@ pub(crate) fn render_route_scope(v: &Value) -> String {
             .to_owned()
     };
     let mut out = format!(
-        "服务 {}  Key ID {}  映射规则 {}  条件规则 {}\n",
-        selected("service_id", "全局"),
-        selected("api_key_id", "未指定"),
-        selected("mapping_rule", "无"),
+        "{}  映射规则 {}  条件规则 {}\n",
+        request_scope(v),
+        if v["diagnostics"]["routing"].is_object() {
+            v["diagnostics"]["routing"]["mapping_rule"]
+                .as_str()
+                .unwrap_or("无")
+                .to_owned()
+        } else {
+            selected("mapping_rule", "无")
+        },
         selected("failover", "无")
     );
     if v["simulated"] == true {
@@ -1243,6 +1565,222 @@ pub(crate) fn render_route_scope(v: &Value) -> String {
     {
         out.push_str(&format!("当前就绪账号 {ready}\n"));
     }
+    // models.resolve may only provide the selected IDs, without routing diagnostics.
+    if v["diagnostics"]["routing"].is_null()
+        && ["service_id", "api_key_id"]
+            .iter()
+            .any(|id| v[*id].as_str().is_none_or(str::is_empty))
+    {
+        out.push_str(MISSING_SCOPE_HINT);
+    } else {
+        out.push_str(preview_scope_hint(&v["diagnostics"]["routing"]));
+    }
     out.push_str(&render_preview_route(&v["preview"]));
+    out
+}
+
+pub(super) async fn explain_mapping(
+    client: &mut AdminClient,
+    config: &Config,
+    input: &str,
+    ctx: ModelMappingContext<'_>,
+    scenario: &str,
+    route: &ModelRoute,
+) -> Result<Value> {
+    let mut response: Value = client
+        .call(
+            method::POOL,
+            json!({"model":input,"input_model":input,"service_id":ctx.service_id,
+        "api_key_id":ctx.api_key_id,"explain":true,"scenario":scenario}),
+        )
+        .await?;
+    check_key_scope(&mut response, ctx.service_id, ctx.api_key_id)?;
+    if response["route_diagnostics"] != true || !response["diagnostics"]["routing"].is_object() {
+        bail!("当前 daemon 不支持路由诊断，请先升级 crosslaned")
+    }
+    let mut diag = response["diagnostics"]["routing"].take();
+    let mut preview = response["preview"].take();
+    if ctx.remaining_percent.is_some()
+        && ctx.service_id.is_some()
+        && ctx.api_key_id.is_some()
+        && route.rule_index.is_some_and(|i| {
+            config.model_mapping[i]
+                .max_remaining_credit_percent
+                .is_some()
+        })
+        && authorized(
+            config,
+            ctx,
+            "kiro",
+            crosslane_translate::model::strip_discovery_prefix(
+                input.strip_prefix("kiro/").unwrap_or(input),
+            ),
+        )
+        && authorized(config, ctx, "kiro", &route.mapped)
+        && !matches!(
+            diag["scope"].as_str(),
+            Some("model_unauthorized" | "model_disabled" | "cross_provider")
+        )
+    {
+        // A credit condition cannot be committed before account selection.
+        diag["credit_assumption"] = json!(ctx.remaining_percent);
+        diag["conditional_rule"] = json!(route.rule);
+        diag["conditional_model"] = json!(route.mapped);
+        diag["decision"] = "credit_pending".into();
+        diag["predicted_model"] = Value::Null;
+    }
+    if matches!(
+        diag["decision"].as_str(),
+        Some("weighted" | "undetermined" | "credit_pending")
+    ) {
+        preview = Value::Null;
+    } else {
+        preview["ready_accounts"] = response["ready_accounts"].take();
+    }
+    Ok(
+        json!({"provider":"kiro","service":ctx.service_id,"api_key_id":ctx.api_key_id,"input":input,
+        "matched_rule":diag["mapping_rule"],"result":diag["predicted_model"],"preview":preview,"mode":diag["mode"],
+        "target_account_group":preview["group"],"failover":diag["fallback_rule"],"simulated":scenario!="current"||diag["mode"]!="enforce",
+        "diagnostics":{"routing":diag}}),
+    )
+}
+
+pub(super) fn render_routing(v: &Value) -> String {
+    use std::fmt::Write;
+    if !v.is_object() {
+        return String::new();
+    }
+    let mut out = format!(
+        "只读预览  {}  {}  {}  无状态短文本，未要求原型号\n",
+        text(&v["scenario"]),
+        text(&v["mode"]),
+        text(&v["scope"])
+    );
+    let _ = writeln!(
+        out,
+        "请求 {}  普通映射 {}  调度型号 {}  预计结果 {}  {}",
+        text(&v["input_model"]),
+        text(&v["mapping_rule"]),
+        text(&v["scheduled_model"]),
+        text(&v["predicted_model"]),
+        text(&v["decision"])
+    );
+    let _ = writeln!(
+        out,
+        "采样 {}  策略版本 {}",
+        timestamp(&v["sampled_at_ms"]),
+        text(&v["policy_generation"])
+    );
+    if v["scenario"] != "current" && v["decision"] != "weighted" && v["scenario_applied"] != true {
+        out.push_str("当前路径无法应用该假设，保留原条件。\n");
+    }
+    for row in v["candidates"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            out,
+            "  {}  {}  priority {}  {}",
+            text(&row["rule"]),
+            text(&row["type"]),
+            text(&row["priority"]),
+            text(&row["reason"])
+        );
+    }
+    if v["credit_assumption"].is_number() {
+        let _ = writeln!(
+            out,
+            "额度假设 {}%  {} → {}，待选定账号后确认",
+            text(&v["credit_assumption"]),
+            text(&v["conditional_rule"]),
+            text(&v["conditional_model"])
+        );
+    }
+    for path in v["paths"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            out,
+            "  {}  权重 {}  {}  备用规则 {}  触发 {}  预计 {}  受限 {}",
+            text(&path["model"]),
+            text(&path["weight"]),
+            text(&path["routing"]["decision"]),
+            text(&path["routing"]["fallback_rule"]),
+            text(&path["routing"]["trigger"]),
+            text(&path["routing"]["predicted_model"]),
+            text(&path["routing"]["blocked_by"])
+        );
+    }
+    if v["truncated"] == true {
+        out.push_str("候选列表已截断\n");
+    }
+    let e = &v["evidence"];
+    let c = &v["capacity"];
+    if e.is_object() {
+        let proof = &e["proof"];
+        let _ = writeln!(
+            out,
+            "目录  型号 {}  整组 {}  已核实 {}/{}  缺失确认 {} 轮  有效至 {}  复核 {}",
+            text(&e["model_status"]),
+            text(&e["group_status"]),
+            text(&proof["confirmed"]),
+            text(&proof["scope_size"]),
+            text(&e["rounds"]),
+            timestamp(if proof["valid_until_ms"].is_number() {
+                &proof["valid_until_ms"]
+            } else {
+                &e["catalog_valid_until_ms"]
+            }),
+            timestamp(&e["next_check_ms"])
+        );
+        let _ = writeln!(
+            out,
+            "容量  常规 {}  空闲 {}  可借 {}  在途 {}  预约 {}  排队 {}  缺口 {}  分流在途 {}  可转入 {}",
+            text(&c["ordinary"]),
+            text(&c["free"]),
+            text(&c["burst_slots"]),
+            text(&c["active"]),text(&c["reserved"]),
+            text(&c["queued"]),
+            text(&c["gap"]),
+            text(&c["transfer_sent"]),
+            text(&c["remaining"])
+        );
+    }
+    if v["fallback_rule"].is_string() || v["blocked_by"].is_string() {
+        let _ = writeln!(
+            out,
+            "备用 {}  {}  {}  触发 {}  阻止 {}  下次复核 {}",
+            text(&v["fallback_source"]),
+            text(&v["fallback_rule"]),
+            text(&v["fallback_model"]),
+            text(&v["trigger"]),
+            text(&v["blocked_by"]),
+            timestamp(&c["next_start_ms"])
+        );
+    }
+    let h = &v["history"];
+    if h.is_object() {
+        let _ = writeln!(
+            out,
+            "最近决定 {} @ {}  主模型最近发送 {}  最近成功 {}  首次转入成功 {}",
+            text(&h["last_decision"]),
+            timestamp(&h["last_decision_ms"]),
+            timestamp(&h["last_primary_send_ms"]),
+            timestamp(&h["last_primary_success_ms"]),
+            timestamp(&h["first_transfer_success_ms"])
+        );
+        if h["first_available_ms"].is_number()
+            && h["first_return_send_ms"].is_null()
+            && c["free"].as_u64().is_some_and(|n| n > 0)
+        {
+            out.push_str("已具备回切条件，尚无新请求\n");
+        }
+        if h["first_return_send_ms"].is_number() {
+            let _ = writeln!(
+                out,
+                "回切首次发送 {}  首次成功 {}",
+                timestamp(&h["first_return_send_ms"]),
+                timestamp(&h["first_return_success_ms"])
+            );
+        }
+    }
+    if let Some(hint) = v["next_step"].as_str() {
+        let _ = writeln!(out, "建议  {hint}");
+    }
     out
 }

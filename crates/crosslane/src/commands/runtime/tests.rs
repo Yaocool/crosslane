@@ -166,6 +166,7 @@ fn deleting_the_last_non_kiro_provider_cannot_activate_implicit_kiro() {
 fn pool_output_fixture() -> PoolOutput {
     PoolOutput {
         model: "claude-opus-5".into(),
+        preview: serde_json::Value::Null,
         queued: 2,
         schedule: None,
         scoring: Some(PoolScoringOutput {
@@ -1432,4 +1433,18 @@ fn scheduling_pool_explains_dynamic_load_and_shows_cooling_only_on_request() {
     let observing = render_pool_output(&pool, true);
     assert!(observing.contains("观察（模拟）"));
     assert!(observing.contains("评分 = 并发"));
+}
+
+#[test]
+fn pool_explain_ranks_only_available_accounts() {
+    let mut pool = pool_output_fixture();
+    pool.accounts.swap(0, 1);
+    for explain in [false, true] {
+        let output = render_pool_output(&pool, explain);
+        let ready = output
+            .lines()
+            .find(|line| line.contains("acc_ready"))
+            .unwrap();
+        assert_eq!(ready.split_whitespace().next(), Some("1"), "{output}");
+    }
 }
