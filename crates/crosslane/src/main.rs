@@ -20,7 +20,7 @@ use crate::output::{format_relative, format_timestamp, print_json, render_table}
     version,
     disable_help_subcommand = true,
     about = "Kiro 与 GitHub Copilot 模型代理管理工具",
-    long_about = "查看 Kiro、GitHub Copilot 提供源及服务状态，管理账号、模型、API key 与配置。\n\n示例：\n  crosslane provider list\n  crosslane account list --provider kiro\n  crosslane account list --provider copilot\n  crosslane models list --provider all\n  crosslane guide kiro\n  crosslane guide copilot",
+    long_about = "查看 Kiro、GitHub Copilot 提供源及服务状态，管理账号、模型、API key 与配置。\n\n示例：\n  crosslane provider list\n  crosslane account list --provider kiro\n  crosslane account list --provider copilot\n  crosslane models list --provider all\n  crosslane pool scheduling status\n  crosslane pool list --abnormal\n  crosslane guide kiro\n  crosslane guide copilot",
     after_help = r#"查看参数和示例
   crosslane help logs admin show
   crosslane logs admin show --help
@@ -73,13 +73,13 @@ struct TimeRangeArgs {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Claude Code 客户端专属功能。
+    /// 查看和配置 Claude Code 通过 Kiro Messages 发起的工具审核。
     #[command(
         after_help = "示例：\n  crosslane claude-code auto-mode show\n  crosslane claude-code auto-mode help --all"
     )]
     ClaudeCode {
         #[command(subcommand)]
-        command: crate::commands::runtime::claude_code::Command,
+        command: Option<crate::commands::runtime::claude_code::Command>,
     },
     /// 管理 Admin REST 令牌、Kiro 官方管理凭证与企业订阅；通过 Unix socket 执行。
     #[command(
@@ -89,9 +89,9 @@ enum Command {
         #[command(subcommand)]
         command: Option<crate::commands::admin::AdminCommand>,
     },
-    /// Kiro/Copilot 模型提供源实例管理。
+    /// 列出、添加和配置提供源实例，查看每个实例的运行状态。
     #[command(
-        after_help = "示例：\n  crosslane provider list\n  crosslane provider show kiro\n  crosslane provider show copilot\n  crosslane provider add --id copilot --kind copilot\n\n操作说明：crosslane guide provider"
+        after_help = "list 查看实例 ID 和类型，show 查看某个实例的能力与状态。后续命令的 --provider 使用实例 ID，例如 kiro。\n\n示例：\n  crosslane provider list\n  crosslane provider show kiro\n  crosslane provider show copilot\n  crosslane provider add --id copilot --kind copilot\n\n操作说明：crosslane guide provider"
     )]
     Provider {
         #[command(subcommand)]
@@ -170,7 +170,7 @@ enum Command {
         #[command(subcommand)]
         command: Option<ConfigCommand>,
     },
-    /// 账号管理。
+    /// 查看账号名称、ID 和额度，管理登录、标签、启停与健康检查。
     #[command(
         after_help = "统一入口为 account add --provider <ID>。Kiro 使用 --auth sso、--auth device-flow 或 --auth api-key，也可用 account add-sso 或 account add-api-key。Copilot 使用 --auth device-flow 登录，或用 --token-stdin 导入已有 GitHub token。\n\n示例：\n  crosslane account list --provider kiro\n  crosslane account list --provider copilot\n  crosslane account probe --provider copilot ACCOUNT_ID\n  crosslane account overage show\n\n操作说明：crosslane guide kiro、crosslane guide copilot、crosslane guide account"
     )]
@@ -273,28 +273,28 @@ Kiro 评分默认检查 minimax-m2.5。汇总和 Copilot 视图只反映模型�
         #[command(subcommand)]
         command: Option<LogsCommand>,
     },
-    /// Kiro/Copilot API key 及来源权限管理。
+    /// 管理客户端 API key 的来源、模型权限、用量和限额。
     #[command(
         name = "apikey",
-        after_help = "示例：\n  crosslane apikey add --name kiro-key --provider kiro\n  crosslane apikey add --name copilot-key --provider copilot\n  crosslane apikey list --provider copilot\n\n操作说明：crosslane guide apikey"
+        after_help = "list 查找 Key 的 ID 和名称，show 核对授权，usage 和 history 查看用量与最近请求。业务 Key 与 admin token 分开管理。\n\n示例：\n  crosslane apikey add --name kiro-key --provider kiro\n  crosslane apikey add --name copilot-key --provider copilot\n  crosslane apikey list --provider copilot\n\n操作说明：crosslane guide apikey"
     )]
     ApiKey {
         #[command(subcommand)]
         command: Option<crate::commands::runtime::ApiKeyCommand>,
     },
-    /// Kiro/Copilot API 代理服务管理。
+    /// 配置代理服务的监听地址、账号池和客户端 Key。
     #[command(
         name = "service",
-        after_help = "示例：\n  crosslane service create --name kiro --port 5580 --provider kiro --default-provider kiro\n  crosslane service create --name copilot --port 5581 --provider copilot --default-provider copilot\n  crosslane service list\n\n操作说明：crosslane guide service"
+        after_help = "list 查监听端口和状态，accounts 查服务能使用的账号，apikeys 查绑定的 Key。创建服务时默认只使用无标签账号。\n\n示例：\n  crosslane service create --name kiro --port 5580 --provider kiro --default-provider kiro\n  crosslane service create --name copilot --port 5581 --provider copilot --default-provider copilot\n  crosslane service list\n\n操作说明：crosslane guide service"
     )]
     Service {
         #[command(subcommand)]
         command: Option<crate::commands::runtime::ServiceCommand>,
     },
-    /// 账号模型、Kiro 额度和 token 刷新告警及通知目标管理。
+    /// 管理模型、额度、Token 刷新和调度告警，查看投递历史。
     #[command(
         name = "alert",
-        after_help = "账号模型不可用告警支持 Kiro 和 Copilot。额度/token 刷新事件来自 Kiro 账号池，不代表 Copilot 授权、席位或额度告警。\n\n示例：\n  crosslane alert events\n  crosslane alert list\n  crosslane alert logs\n\n操作说明：crosslane guide alert"
+        after_help = "账号模型不可用告警支持 Kiro 和 Copilot。额度、Token 刷新和调度事件来自 Kiro 账号池，不代表 Copilot 授权、席位或额度告警。\n\n示例：\n  crosslane alert events\n  crosslane alert list\n  crosslane alert logs\n\n操作说明：crosslane guide alert"
     )]
     Alert {
         #[command(subcommand)]
@@ -303,16 +303,16 @@ Kiro 评分默认检查 minimax-m2.5。汇总和 Copilot 视图只反映模型�
     /// 查看、解析及全局禁用/启用 Kiro/Copilot 模型。
     #[command(
         visible_alias = "model",
-        after_help = "示例：\n  crosslane models list --provider kiro --refresh\n  crosslane models list --provider copilot --refresh\n  crosslane models list --provider all --mapped\n  crosslane model list accounts --refresh\n  crosslane models resolve MODEL_ID --provider copilot\n\n操作说明：crosslane guide models"
+        after_help = "list 查看模型目录，list accounts 对照账号的模型能力，resolve 检查客户端模型最终发往哪里。enable 和 disable 对所有来源生效。\n\n示例：\n  crosslane models list --provider kiro --refresh\n  crosslane models list --provider copilot --refresh\n  crosslane models list --provider all --mapped\n  crosslane model list accounts --refresh\n  crosslane models resolve MODEL_ID --provider copilot\n\n操作说明：crosslane guide models"
     )]
     Models {
         #[command(subcommand)]
         command: Option<ModelsCommand>,
     },
-    /// 按提供源管理 Kiro/Copilot 模型映射规则。
+    /// 配置模型别名、替换和分流规则，预览请求会命中的映射。
     #[command(
         name = "model-map",
-        after_help = "add 省略 --provider 时仅作用于 Kiro；edit 省略时保留规则原有范围。--below-credits-percent 仅能用于 Kiro。\n\n示例：\n  crosslane model-map list --provider kiro\n  crosslane model-map list --provider copilot\n  crosslane model-map test MODEL_ID --provider copilot\n\n操作说明：crosslane guide model-map"
+        after_help = "add 未设置 --provider 和 CROSSLANE_PROVIDER 时仅作用于 Kiro；edit 省略时保留规则原有范围。--below-credits-percent 仅能用于 Kiro。\n\n示例：\n  crosslane model-map list --provider kiro\n  crosslane model-map list --provider copilot\n  crosslane model-map test MODEL_ID --provider copilot\n\n操作说明：crosslane guide model-map"
     )]
     ModelMap {
         #[command(subcommand)]
@@ -332,7 +332,7 @@ Kiro 评分默认检查 minimax-m2.5。汇总和 Copilot 视图只反映模型�
     },
     /// 查看原理与操作指南。
     #[command(
-        after_help = "示例：\n  crosslane guide\n  crosslane guide kiro\n  crosslane guide copilot\n  crosslane guide provider"
+        after_help = "直接执行 guide 列出全部主题。按任务查操作步骤，例如 guide pool 查看轮换与容量分流。单条命令的参数和默认值见 help。\n\n示例：\n  crosslane guide\n  crosslane guide pool\n  crosslane guide claude-code\n  crosslane guide kiro\n  crosslane guide copilot\n  crosslane guide provider"
     )]
     Guide {
         /// 指南主题；省略时列出全部主题。参数细节请用 help。
@@ -384,7 +384,7 @@ impl StatsGroup {
 enum ProviderCommand {
     /// 列出 Kiro/Copilot 实例及运行状态。
     #[command(
-        after_help = "省略来源显示全部实例；--provider 按实例 ID 筛选，--provider-kind 按驱动类型筛选。\n\n示例：\n  crosslane provider list\n  crosslane provider list --provider-kind copilot\n  crosslane --json provider list"
+        after_help = "未设置 --provider 和 CROSSLANE_PROVIDER 时显示全部实例。--provider 按实例 ID 筛选，--provider-kind 按驱动类型筛选。\n\n示例：\n  crosslane provider list\n  crosslane provider list --provider-kind copilot\n  crosslane --json provider list"
     )]
     List {
         /// 按实例 ID 筛选；省略或 all 显示全部。
@@ -457,7 +457,9 @@ enum ProviderCommand {
         failover_timeout_ms: Option<u64>,
     },
     /// 启用提供源实例。
-    #[command(after_help = "示例：\n  crosslane provider enable copilot")]
+    #[command(
+        after_help = "重新启用保留的实例配置。可用 provider show 核对状态，再用 account list 检查该实例下的账号。\n\n示例：\n  crosslane provider enable copilot"
+    )]
     Enable {
         /// 提供源实例 ID，见 provider list。
         id: String,
@@ -518,7 +520,7 @@ enum ModelsCommand {
     },
     /// 列出一个或全部提供源发现的模型、输入上下文与输出上限。
     #[command(
-        after_help = "示例：\n  crosslane models list --provider kiro --refresh\n  crosslane models list --provider copilot --refresh\n  crosslane models list --provider all --mapped\n  crosslane model list accounts --refresh"
+        after_help = "未设置 --provider 和 CROSSLANE_PROVIDER 时汇总全部来源。--refresh 会请求上游，--mapped 附带映射结果。需要知道哪些账号支持同一组模型时用 models list accounts。\n\n示例：\n  crosslane models list --provider kiro --refresh\n  crosslane models list --provider copilot --refresh\n  crosslane models list --provider all --mapped\n  crosslane model list accounts --refresh"
     )]
     List {
         #[command(subcommand)]
@@ -544,12 +546,12 @@ enum ModelsCommand {
     },
     /// 查询客户端 model ID 在指定提供源中的映射与最终模型。
     #[command(
-        after_help = "省略 --provider 时保持 Kiro 解析语义；Copilot 请显式指定实例 ID。\n\n示例：\n  crosslane models resolve opus5 --provider kiro\n  crosslane models resolve team-fast --provider copilot --refresh\n  crosslane --json models resolve opus5 --api-key production"
+        after_help = "未设置 --provider 和 CROSSLANE_PROVIDER 时逐账号展示 Kiro 的名称、ID、映射结果与失败原因。显式指定实例 ID 时查看该实例的解析结果。用 --service 和 --api-key 限定请求范围。\n\n示例：\n  crosslane models resolve claude-opus-5 --service prod --api-key team\n  crosslane models resolve opus5 --provider kiro\n  crosslane models resolve team-fast --provider copilot --refresh\n  crosslane --json models resolve opus5 --api-key production"
     )]
     Resolve {
         /// 客户端传入的 model ID。
         model: String,
-        /// 按 代理服务的账号范围和映射规则预览。
+        /// 按代理服务的账号范围和映射规则预览。
         #[arg(long, alias = "service-id", value_name = "ID_OR_NAME")]
         service: Option<String>,
         /// API Key 的 ID 或名称，请勿传入密钥。
@@ -558,7 +560,7 @@ enum ModelsCommand {
         /// 查询前先刷新账号模型缓存。
         #[arg(long)]
         refresh: bool,
-        /// 指定提供源实例；默认保持 Kiro v1 解析语义。
+        /// 指定提供源实例，可通过 CROSSLANE_PROVIDER 设置默认值。
         #[arg(long)]
         provider: Option<String>,
     },
@@ -682,7 +684,7 @@ enum LogsCommand {
     },
     /// 显示日志目录、基础路径、格式和过滤级别。
     #[command(
-        after_help = "示例：\n  crosslane logs path\n  crosslane logs path --admin\n  crosslane --json logs path"
+        after_help = "默认查看业务日志路径。--admin 查看独立的管理日志路径。使用 logs files 可列出保留的文件。\n\n示例：\n  crosslane logs path\n  crosslane logs path --admin\n  crosslane --json logs path"
     )]
     Path {
         /// 显示独立的 Admin 日志基础路径。
@@ -945,7 +947,7 @@ enum DiagnoseCommand {
     },
     /// 探测 CodeWhisperer、AmazonQ 与 OIDC 网络连通性。
     #[command(
-        after_help = "示例：\n  crosslane diagnose endpoints\n  crosslane diagnose endpoints --region us-west-2"
+        after_help = "只检查网络连通性。要验证某个账号的模型访问和推理能力，请用 diagnose account。\n\n示例：\n  crosslane diagnose endpoints\n  crosslane diagnose endpoints --region us-west-2"
     )]
     Endpoints {
         /// Kiro 上游端点所在 AWS 区域。
@@ -954,7 +956,7 @@ enum DiagnoseCommand {
     },
     /// 拉取模型并发起一次真实推理，验证 Kiro 账号存活。
     #[command(
-        after_help = "示例：\n  crosslane diagnose account acc_7f3a2b1c\n  crosslane diagnose account --all --concurrency 4"
+        after_help = "用 account list --provider kiro 查找账号 ID。指定 ID 或 --all 二选一。真实推理可能消耗额度，只查看路由可用 pool --explain。\n\n示例：\n  crosslane diagnose account acc_7f3a2b1c\n  crosslane diagnose account --all --concurrency 4"
     )]
     Account {
         #[command(flatten)]
@@ -1054,11 +1056,13 @@ enum ConfigCommand {
         show_secrets: bool,
     },
     /// 显示 daemon 使用的配置、账号、统计、日志与管理 socket 路径。
-    #[command(after_help = "示例：\n  crosslane config path\n  crosslane --json config path")]
+    #[command(
+        after_help = "返回运行中 daemon 实际使用的路径。Docker 部署下显示容器内路径，宿主机位置请核对挂载配置。\n\n示例：\n  crosslane config path\n  crosslane --json config path"
+    )]
     Path,
     /// 升级后补齐各模块缺少的默认字段，保留已有设置。
     #[command(
-        after_help = "由运行中的 crosslaned 迁移其 config.toml。先用 --dry-run 查看新增字段路径和待追加的模板，不显示配置值。缺少账号调度或容量分流配置时，对应部分仅追加注释模板，不会自动启用调度或分流。执行时有改动才备份并写入文件，同步更新配置快照。不会自动重启服务。\n\n示例：\n  crosslane config migrate --dry-run\n  crosslane --json config migrate --dry-run\n  crosslane config migrate"
+        after_help = "由运行中的 crosslaned 迁移其 config.toml。先用 --dry-run 查看新增字段路径和待追加的模板，不显示配置值。缺少账号调度时仅追加注释示例。容量分流写入 [pool.capacity_failover] 默认字段，仅在动态调度执行时生效。执行时有改动才备份并写入文件，同步更新配置快照。不会自动重启服务。\n\n示例：\n  crosslane config migrate --dry-run\n  crosslane --json config migrate --dry-run\n  crosslane config migrate"
     )]
     Migrate {
         /// 仅预览变更，不写入、备份或重载配置。
@@ -1133,7 +1137,9 @@ async fn main() -> Result<()> {
     let mut client = AdminClient::connect(socket);
 
     match command {
-        Command::ClaudeCode { command } => {
+        Command::ClaudeCode {
+            command: Some(command),
+        } => {
             crate::commands::runtime::claude_code::run(&mut client, command, cli.json).await?;
         }
         Command::Status {
@@ -1742,7 +1748,8 @@ async fn main() -> Result<()> {
         } => {
             crate::commands::runtime::run_model_map(&mut client, command, cli.json).await?;
         }
-        Command::Admin { command: None }
+        Command::ClaudeCode { command: None }
+        | Command::Admin { command: None }
         | Command::Config { command: None }
         | Command::Provider { command: None }
         | Command::Account { command: None }

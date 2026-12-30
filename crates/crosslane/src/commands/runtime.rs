@@ -30,7 +30,7 @@ pub(crate) mod scheduling;
 pub enum ServiceCommand {
     /// 列出 Kiro/Copilot API 代理服务。
     #[command(
-        after_help = "可用 --provider <ID> 筛选允许该来源的服务；省略时显示全部。\n\n示例：\n  crosslane service list --provider kiro\n  crosslane service list --provider copilot"
+        after_help = "可用 --provider <ID> 筛选允许该来源的服务。未设置 --provider 和 CROSSLANE_PROVIDER 时显示全部。\n\n示例：\n  crosslane service list --provider kiro\n  crosslane service list --provider copilot"
     )]
     List {
         /// 只显示允许该提供源的服务；`all` 等同于不筛选。
@@ -39,7 +39,7 @@ pub enum ServiceCommand {
     },
     /// 显示单个服务的监听、默认来源与允许来源。
     #[command(
-        after_help = "示例：\n  crosslane service show main\n  crosslane --json service show svc_abcd"
+        after_help = "核对监听配置、账号池范围和绑定的 Key。查看有效账号名称和 ID 用 service accounts，查看各 Key 的权限用 apikey show。\n\n示例：\n  crosslane service show main\n  crosslane --json service show svc_abcd"
     )]
     Show {
         /// 服务 ID 或名称。
@@ -47,7 +47,7 @@ pub enum ServiceCommand {
     },
     /// 创建服务并生成首个 API key；业务监听受 CROSSLANE_DISABLE_HTTP 控制。
     #[command(
-        after_help = "省略 --provider 时保持 Kiro-only；服务与自动生成的 API key 使用相同来源范围。--account-tag 筛选服务允许的 Kiro/Copilot 账号。省略 --port 时，首个服务配置为 server.port（监听可由 CROSSLANE_HTTP_PORT 覆盖），之后使用现有 service 最大生效端口加 1；可用 --port 显式指定。\n\n示例：\n  crosslane service create --name kiro --provider kiro --default-provider kiro\n  crosslane service create --name copilot --provider copilot --default-provider copilot\n  crosslane service create --name unified --provider kiro --provider copilot --default-provider kiro"
+        after_help = "未设置 --provider 和 CROSSLANE_PROVIDER 时仅使用 Kiro；服务与自动生成的 API key 使用相同来源范围。--account-tag 筛选服务允许的 Kiro/Copilot 账号。省略 --port 时，首个服务配置为 server.port（监听可由 CROSSLANE_HTTP_PORT 覆盖），之后使用现有 service 最大生效端口加 1；可用 --port 显式指定。\n\n示例：\n  crosslane service create --name kiro --provider kiro --default-provider kiro\n  crosslane service create --name copilot --provider copilot --default-provider copilot\n  crosslane service create --name unified --provider kiro --provider copilot --default-provider kiro"
     )]
     Create {
         /// 代理服务的唯一可读名称。
@@ -83,7 +83,7 @@ pub enum ServiceCommand {
         /// 服务和首个 API key 允许使用的提供源，可重复或逗号分隔。
         #[arg(id = "provider", long = "provider", value_delimiter = ',')]
         providers: Vec<String>,
-        /// 默认实例及多来源均衡的初始偏好；省略时使用 --provider 的第一个 ID，未指定来源时为 kiro。
+        /// 默认实例及多来源均衡的初始偏好；省略时使用 --provider 的第一个 ID，未设置 --provider 和 CROSSLANE_PROVIDER 时为 kiro。
         #[arg(long)]
         default_provider: Option<String>,
     },
@@ -132,13 +132,17 @@ pub enum ServiceCommand {
         default_provider: Option<String>,
     },
     /// 启动已停用的 Kiro/Copilot API 代理服务。
-    #[command(after_help = "示例：\n  crosslane service enable main")]
+    #[command(
+        after_help = "按保留的地址和端口启动服务。可用 service list 确认监听状态。\n\n示例：\n  crosslane service enable main"
+    )]
     Enable {
         /// 服务 ID 或名称。
         service: String,
     },
     /// 停止并停用 Kiro/Copilot API 代理服务，保留配置和 API key。
-    #[command(after_help = "示例：\n  crosslane service disable main")]
+    #[command(
+        after_help = "暂时停止该服务。再次执行 service enable 可沿用原账号池与 Key。\n\n示例：\n  crosslane service disable main"
+    )]
     Disable {
         /// 服务 ID 或名称。
         service: String,
@@ -147,7 +151,7 @@ pub enum ServiceCommand {
     #[command(
         name = "delete",
         visible_alias = "rm",
-        after_help = "示例：\n  crosslane service delete main\n  crosslane service rm svc_abcd\n\n执行前需输入 y 或 yes 确认。"
+        after_help = "删除前可用 service apikeys 检查绑定关系。只想暂停监听时用 service disable。\n\n示例：\n  crosslane service delete main\n  crosslane service rm svc_abcd\n\n执行前需输入 y 或 yes 确认。"
     )]
     Delete {
         /// 服务 ID 或名称。
@@ -216,7 +220,7 @@ pub enum ServiceCommand {
 pub enum ApiKeyCommand {
     /// 列出 Kiro/Copilot API key；可按来源筛选。
     #[command(
-        after_help = "--provider 只显示允许该来源的 key，并仅统计该来源用量；省略时显示全部。\n\n示例：\n  crosslane apikey list --provider kiro\n  crosslane apikey list --provider copilot --detail\n  crosslane --json apikey list --detail"
+        after_help = "--provider 只显示允许该来源的 key，并仅统计该来源用量。未设置 --provider 和 CROSSLANE_PROVIDER 时显示全部。\n\n示例：\n  crosslane apikey list --provider kiro\n  crosslane apikey list --provider copilot --detail\n  crosslane --json apikey list --detail"
     )]
     List {
         /// 展示每个 API key 的 token/credits 消耗明细。
@@ -237,7 +241,7 @@ pub enum ApiKeyCommand {
     /// 创建 API key；明文只在创建结果中显示一次。
     #[command(
         visible_alias = "create",
-        after_help = "默认随机生成密钥，省略 --provider 时仅允许 Kiro。使用 --key 可恢复误删的原密钥；注意命令行参数可能进入 shell 历史和进程列表。\n\n示例：\n  crosslane apikey add --name kiro-key --provider kiro\n  crosslane apikey add --name copilot-key --provider copilot\n  crosslane apikey add --name unified-key --provider kiro --provider copilot\n  crosslane apikey add --name team --credits-limit 100"
+        after_help = "默认随机生成密钥，未设置 --provider 和 CROSSLANE_PROVIDER 时仅允许 Kiro。使用 --key 可恢复误删的原密钥；注意命令行参数可能进入 shell 历史和进程列表。\n\n示例：\n  crosslane apikey add --name kiro-key --provider kiro\n  crosslane apikey add --name copilot-key --provider copilot\n  crosslane apikey add --name unified-key --provider kiro --provider copilot\n  crosslane apikey add --name team --credits-limit 100"
     )]
     Add {
         /// 客户端 Key 的可读名称。
@@ -308,7 +312,7 @@ pub enum ApiKeyCommand {
     },
     /// 启用 API key。
     #[command(
-        after_help = "示例：\n  crosslane apikey enable ak_ab12\n  crosslane --json apikey enable ak_ab12"
+        after_help = "恢复已停用的 Key，沿用原有权限和累计限额。可用 apikey show 核对范围与用量。\n\n示例：\n  crosslane apikey enable ak_ab12\n  crosslane --json apikey enable ak_ab12"
     )]
     Enable {
         /// 客户端 Key 的稳定 ID 或名称，见 apikey list。
@@ -316,7 +320,7 @@ pub enum ApiKeyCommand {
     },
     /// 停用 API key，但保留配置与历史用量。
     #[command(
-        after_help = "示例：\n  crosslane apikey disable ak_ab12\n  crosslane --json apikey disable ak_ab12"
+        after_help = "使用 apikey list 中的 ID 或名称，无需输入密钥。之后可用 apikey enable 恢复。\n\n示例：\n  crosslane apikey disable ak_ab12\n  crosslane --json apikey disable ak_ab12"
     )]
     Disable {
         /// 客户端 Key 的稳定 ID 或名称，见 apikey list。
@@ -343,18 +347,18 @@ pub enum ApiKeyCommand {
     },
     /// 查看 API key 的 Kiro/Copilot 聚合与分来源用量。
     #[command(
-        after_help = "省略 --provider 时统计全部来源；可按 kiro 或 copilot 限定。\n\n示例：\n  crosslane apikey usage ak_ab12 --provider kiro\n  crosslane apikey usage ak_ab12 --provider copilot"
+        after_help = "未设置 --provider 和 CROSSLANE_PROVIDER 时统计全部来源；可按 kiro 或 copilot 限定。\n\n示例：\n  crosslane apikey usage ak_ab12 --provider kiro\n  crosslane apikey usage ak_ab12 --provider copilot"
     )]
     Usage {
         /// 客户端 Key 的稳定 ID 或名称。
         id: String,
-        /// 只统计该提供源实例；省略或 all 聚合全部来源。
+        /// 只统计该提供源实例，all 聚合全部来源。
         #[arg(long)]
         provider: Option<String>,
     },
     /// 查看 API key 的 Kiro/Copilot 最近请求历史。
     #[command(
-        after_help = "省略 --provider 时显示全部来源。\n\n示例：\n  crosslane apikey history ak_ab12 --provider kiro\n  crosslane apikey history ak_ab12 --provider copilot --tail 200"
+        after_help = "未设置 --provider 和 CROSSLANE_PROVIDER 时显示全部来源。\n\n示例：\n  crosslane apikey history ak_ab12 --provider kiro\n  crosslane apikey history ak_ab12 --provider copilot --tail 200"
     )]
     History {
         /// 客户端 Key 的稳定 ID 或名称。
@@ -368,7 +372,7 @@ pub enum ApiKeyCommand {
     },
     /// 清除 API key 在 Kiro/Copilot 的全部累计用量，需确认。
     #[command(
-        after_help = "示例：\n  crosslane apikey reset-usage ak_ab12\n\n执行前需输入 y 或 yes 确认。"
+        after_help = "会重置该 Key 跨来源的累计用量。先用 apikey usage 核对，修改上限请用 apikey limit。\n\n示例：\n  crosslane apikey reset-usage ak_ab12\n\n执行前需输入 y 或 yes 确认。"
     )]
     ResetUsage {
         /// 客户端 Key 的稳定 ID 或名称。
@@ -443,18 +447,24 @@ impl AlertPlatform {
 #[derive(Debug, Subcommand)]
 pub enum AlertCommand {
     /// 查看一次性异常告警策略。
-    #[command(after_help = "示例：\n  crosslane alert config")]
+    #[command(
+        after_help = "离线查看触发、恢复和聚合规则。已配置的接收目标见 alert list。\n\n示例：\n  crosslane alert config"
+    )]
     Config,
     /// 列出可订阅事件及其触发条件。
-    #[command(after_help = "示例：\n  crosslane alert events\n  crosslane --json alert events")]
+    #[command(
+        after_help = "离线查看事件名称、触发条件和适用来源。添加或修改告警目标时用这些名称选择事件。\n\n示例：\n  crosslane alert events\n  crosslane --json alert events"
+    )]
     Events,
     /// 列出支持的通知平台及平台专用参数。
     #[command(
-        after_help = "示例：\n  crosslane alert platforms\n  crosslane --json alert platforms"
+        after_help = "离线查看通知平台的接入参数。订阅事件名称见 alert events。\n\n示例：\n  crosslane alert platforms\n  crosslane --json alert platforms"
     )]
     Platforms,
     /// 列出全部告警通知目标。
-    #[command(after_help = "示例：\n  crosslane alert list\n  crosslane --json alert list")]
+    #[command(
+        after_help = "核对目标名称和事件订阅。指定目标发送测试通知用 alert test，查询投递结果用 alert logs。\n\n示例：\n  crosslane alert list\n  crosslane --json alert list"
+    )]
     List,
     /// 为异常事件添加告警目标。
     #[command(
@@ -571,7 +581,7 @@ pub enum AlertCommand {
     },
     /// 向一个或全部目标发送测试通知。
     #[command(
-        after_help = "示例：\n  crosslane alert test alerts\n  crosslane alert test --all",
+        after_help = "会实际发送通知。用 alert list 查看目标名称，指定一个名称或使用 --all，随后可用 alert logs 检查结果。\n\n示例：\n  crosslane alert test alerts\n  crosslane alert test --all",
         group(clap::ArgGroup::new("alert_test_target").required(true).multiple(false).args(["name", "all"]))
     )]
     Test {
@@ -582,7 +592,9 @@ pub enum AlertCommand {
         all: bool,
     },
     /// 查看最近的告警投递记录。
-    #[command(after_help = "示例：\n  crosslane alert logs\n  crosslane alert logs --tail 200")]
+    #[command(
+        after_help = "查询告警投递历史，默认最近 50 条。服务请求日志见 logs show。\n\n示例：\n  crosslane alert logs\n  crosslane alert logs --tail 200"
+    )]
     Logs {
         /// 最多显示多少条投递记录，范围 1..=1000。
         #[arg(long, default_value_t = 50, value_parser = parse_cli_tail)]

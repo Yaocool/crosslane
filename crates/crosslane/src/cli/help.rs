@@ -50,7 +50,16 @@ pub(super) fn handle_nested_help(matches: &clap::ArgMatches) -> Result<bool> {
 }
 
 pub fn empty_group_path(command: &Command) -> Option<&'static str> {
+    use crate::commands::runtime::{claude_code, scheduling::PoolCommand};
     match command {
+        Command::ClaudeCode { command: None } => Some("claude-code"),
+        Command::ClaudeCode {
+            command: Some(claude_code::Command::AutoMode { action: None }),
+        } => Some("claude-code auto-mode"),
+        Command::Pool {
+            command: Some(PoolCommand::Scheduling { command: None }),
+            ..
+        } => Some("pool scheduling"),
         Command::Admin {
             command:
                 Some(crate::commands::admin::AdminCommand::Kiro {
@@ -127,6 +136,7 @@ pub fn exit_missing_action(path: &str) -> ! {
     let hint = match path[0].as_str() {
         "logs" => "请改用 `crosslane logs show`".to_owned(),
         "models" => "请改用 `crosslane models list`".to_owned(),
+        "pool" => "请改用 `crosslane pool scheduling status`".to_owned(),
         "tasks" => "请改用 `crosslane tasks list`".to_owned(),
         "diagnose" => "请改用 `crosslane diagnose all`".to_owned(),
         _ => format!("请用 `crosslane help {}` 查看可用操作", path.join(" ")),
@@ -200,6 +210,18 @@ mod tests {
             }
             let mut help_command = command.clone();
             let help = help_command.render_long_help().to_string();
+            for hint in help.split("crosslane guide ").skip(1) {
+                let topic = hint
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                    .next()
+                    .unwrap_or_default();
+                if !topic.is_empty()
+                    && <super::super::guide::Topic as clap::ValueEnum>::from_str(topic, false)
+                        .is_err()
+                {
+                    missing.push(format!("{}: missing guide {topic}", path.join(" ")));
+                }
+            }
             if !help.contains("示例：") {
                 missing.push(format!("{}: missing examples", path.join(" ")));
             }

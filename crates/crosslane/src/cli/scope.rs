@@ -39,7 +39,7 @@ pub(super) fn for_path(path: &[&str]) -> Scope {
         | ["alert"]
         | ["alert", "config" | "events" | "platforms" | "list" | "logs"]
         | ["models", "disable" | "enable"] => Scope::Global,
-        ["diagnose", ..]
+        ["diagnose" | "claude-code", ..]
         | ["pool", "scheduling" | "list", ..]
         | ["account", "overage" | "add-sso" | "add-api-key" | "import" | "regen-machine-id", ..] => {
             Scope::Kiro
@@ -64,6 +64,17 @@ pub(super) fn selected_path(matches: &ArgMatches) -> Vec<&str> {
         current = child;
     }
     path
+}
+
+pub(super) fn pool_policy_write(path: &[&str]) -> bool {
+    matches!(
+        path,
+        [
+            "pool",
+            "scheduling",
+            "observe" | "enable" | "hold" | "disable"
+        ]
+    )
 }
 
 pub(super) fn decorate(command: &mut Command, path: &mut Vec<String>, global_args: &[Arg]) {
@@ -104,6 +115,9 @@ pub(super) fn decorate(command: &mut Command, path: &mut Vec<String>, global_arg
     // definitions intact so existing invocations and diagnostics still work.
     for arg in global_args {
         let customized = match arg.get_id().as_str() {
+            "model" | "service" | "api_key" if navigation || pool_policy_write(segments) => {
+                arg.clone().hide(true)
+            }
             "provider" if segments == ["guide"] => {
                 arg.clone().help("替换 Copilot 接入指南中的实例 ID。")
             }
@@ -111,6 +125,10 @@ pub(super) fn decorate(command: &mut Command, path: &mut Vec<String>, global_arg
                 .clone()
                 .value_name("all")
                 .help("用 all 覆盖 CROSSLANE_PROVIDER，显式选择全局范围。"),
+            "provider" if scope == Scope::Kiro && segments.first() == Some(&"pool") => arg
+                .clone()
+                .value_name("kiro")
+                .help("仅操作 Kiro。可用 kiro 覆盖 CROSSLANE_PROVIDER。兼容值 all 仍只操作 Kiro。"),
             "provider" if scope == Scope::Kiro => arg
                 .clone()
                 .value_name("kiro")
@@ -152,7 +170,7 @@ pub(super) fn decorate(command: &mut Command, path: &mut Vec<String>, global_arg
         segments,
         ["service", "create"] | ["apikey" | "model-map", "add"]
     ) {
-        "此处 --provider/-p 设置新资源允许使用的实例范围，可重复或逗号分隔；省略时为 Kiro。"
+        "此处 --provider/-p 设置新资源允许使用的实例范围。可重复或逗号分隔，请填写具体实例 ID。省略时读取 CROSSLANE_PROVIDER，两者均未设置时仅允许 Kiro。"
     } else if matches!(segments, ["service" | "apikey" | "model-map", "edit"]) {
         "此处 --provider/-p 整体替换资源允许使用的实例范围，可重复或逗号分隔。"
     } else if global_model_policy {
@@ -162,7 +180,7 @@ pub(super) fn decorate(command: &mut Command, path: &mut Vec<String>, global_arg
     } else if host_lifecycle {
         "由 Docker 宿主机上的 crosslane wrapper 执行。"
     } else if matches!(segments, ["alert", ..]) {
-        "告警目标不按 provider 筛选。模型告警支持 Kiro 和 Copilot，额度和 Token 刷新事件来自 Kiro。"
+        "告警目标不按 provider 筛选。模型告警支持 Kiro 和 Copilot，额度、Token 刷新和调度事件来自 Kiro。"
     } else {
         match scope {
         Scope::Resource => "使用命令自身的 ID/名称参数定位或创建资源；不接受 --provider 筛选，CROSSLANE_PROVIDER 不影响本操作。",
@@ -170,12 +188,12 @@ pub(super) fn decorate(command: &mut Command, path: &mut Vec<String>, global_arg
         Scope::Kiro => "来源固定为 Kiro。",
         Scope::Copilot => "--provider/-p 填 GitHub Copilot 实例的 ID。",
         Scope::Navigation => "帮助、指南和补全不需要运行 daemon。",
-        Scope::Shared => "--provider/-p 使用 provider list 中的实例 ID。可用 CROSSLANE_PROVIDER 设置默认值。",
+        Scope::Shared => "--provider/-p 使用 provider list 中的实例 ID。显式参数优先于 CROSSLANE_PROVIDER，两者均未设置时使用命令默认值。",
         Scope::Mixed => "各操作的来源范围和默认值见对应帮助。",
         }
     };
     let edit_scope = if matches!(segments, ["service" | "apikey" | "model-map", "edit"]) {
-        "\n修改来源权限必须显式传入 --provider。CROSSLANE_PROVIDER 不改变资源现有权限。"
+        "\n修改来源权限必须显式传入 --provider 或 --clear-providers。CROSSLANE_PROVIDER 不改变资源现有权限。"
     } else {
         ""
     };
@@ -198,6 +216,24 @@ pub(super) fn decorate(command: &mut Command, path: &mut Vec<String>, global_arg
     }
     footer.push_str(&guide_hint);
     *command = command.clone().after_help(footer);
+    // Pool query flags are global within this subtree so they work on
+    // either side of a subcommand. Do not advertise them on policy writes.
+    let pool_args;
+    let global_args = if segments == ["pool"] {
+        pool_args = global_args
+            .iter()
+            .cloned()
+            .chain(
+                command
+                    .get_arguments()
+                    .filter(|arg| arg.is_global_set())
+                    .cloned(),
+            )
+            .collect::<Vec<_>>();
+        pool_args.as_slice()
+    } else {
+        global_args
+    };
     for child in command.get_subcommands_mut() {
         path.push(child.get_name().to_owned());
         decorate(child, path, global_args);

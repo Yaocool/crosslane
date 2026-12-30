@@ -335,6 +335,6 @@ pub fn show_alert_config(json: bool) -> Result<()> {
     println!("告警模式  异常期间只发送一次，恢复后再次异常才重新告警");
     println!("账号聚合  同一目标的同类型多账号事件合并发送");
     println!("消息格式  Markdown");
-    println!("事件类型  账号剩余额度保护、单账号额度耗尽、服务全部账号额度耗尽、Token 刷新失败、账号模型不可用");
+    println!("事件类型  账号剩余额度保护、单账号额度耗尽、服务全部账号额度耗尽、Token 刷新失败、账号模型不可用、Kiro 调度与分流");
     Ok(())
 }

@@ -14,37 +14,39 @@ pub enum Command {
     )]
     AutoMode {
         #[command(subcommand)]
-        action: Action,
+        action: Option<Action>,
     },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Action {
-    /// 查看当前生效配置。
+    /// 查看生效的审核开关、模型、超时时间和并发上限。
     #[command(
-        alias = "status",
+        visible_alias = "status",
         after_help = "示例：\n  crosslane claude-code auto-mode show"
     )]
     Show,
-    /// 开启 Claude Code 服务端审核。
+    /// 按当前配置启用 Kiro 工具审核。可用 auto-mode show 核对生效参数。
     #[command(after_help = "示例：\n  crosslane claude-code auto-mode enable")]
     Enable,
-    /// 关闭服务端审核，恢复未接入审核时的行为。
+    /// 停止返回工具审核结果，保留审核参数和客户端权限设置。
     #[command(after_help = "示例：\n  crosslane claude-code auto-mode disable")]
     Disable,
     /// 更新指定字段并热重载。审核失败时始终不自动放行。
     #[command(
         arg_required_else_help = true,
-        after_help = "示例：\n  crosslane claude-code auto-mode set --classifier-model gpt-5.6-terra --timeout-secs 10 --max-concurrency 10"
+        group(clap::ArgGroup::new("settings").required(true).multiple(true)
+            .args(["classifier_model", "timeout_secs", "max_concurrency", "enabled"])),
+        after_help = "至少指定一项。未指定的字段保持原值。保存后会输出生效配置。\n\n示例：\n  crosslane claude-code auto-mode set --timeout-secs 15\n  crosslane claude-code auto-mode set --classifier-model gpt-5.6-terra --timeout-secs 10 --max-concurrency 10"
     )]
     Set {
-        /// Kiro 审核模型的完整 ID，不含提供源前缀。
+        /// Kiro 审核模型，默认 gpt-5.6-terra。填写具体 ID，不含提供源前缀或通配符。
         #[arg(long, alias = "model")]
         classifier_model: Option<String>,
-        /// 每轮审核的总时限，单位为秒。
+        /// 每轮审核的总时限，1 到 120 秒，默认 10 秒。
         #[arg(long)]
         timeout_secs: Option<u64>,
-        /// 全局并发审核上限。
+        /// 全局并发审核上限，1 到 1024，默认 10。
         #[arg(long)]
         max_concurrency: Option<usize>,
         /// 是否启用服务端审核。
@@ -62,7 +64,12 @@ pub(super) async fn ensure_supported(client: &mut AdminClient) -> Result<()> {
 }
 
 pub async fn run(client: &mut AdminClient, command: Command, json: bool) -> Result<()> {
-    let Command::AutoMode { action } = command;
+    let Command::AutoMode {
+        action: Some(action),
+    } = command
+    else {
+        unreachable!("empty auto-mode group returned before runtime setup")
+    };
     ensure_supported(client).await?;
     if !matches!(action, Action::Show) {
         mutate_config(client, |root| {

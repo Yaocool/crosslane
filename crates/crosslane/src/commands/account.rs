@@ -31,7 +31,7 @@ use crosslane_ipc::protocol::AccountSummary;
 pub enum AccountOverageCommand {
     /// 显示全局策略和各 Kiro 账号额度。
     #[command(
-        after_help = "示例：\n  crosslane account overage show\n  crosslane account overage show --refresh"
+        after_help = "默认读取已有额度，--refresh 会向 Kiro 查询最新值。策略适用于整个 Kiro 账号池。\n\n示例：\n  crosslane account overage show\n  crosslane account overage show --refresh"
     )]
     Show {
         /// 显示前立即向 Kiro 刷新账号额度。
@@ -329,7 +329,7 @@ GitHub Copilot
     },
     /// 启用 Kiro/Copilot 账号。
     #[command(
-        after_help = "示例：\n  crosslane account enable acc_7f3a2b1c --provider kiro\n  crosslane account enable acc_8b2c --provider copilot"
+        after_help = "用 account list 查找账号 ID，重名时用 --provider 选择实例。启用后可用 pool 查看账号的模型可用性。\n\n示例：\n  crosslane account enable acc_7f3a2b1c --provider kiro\n  crosslane account enable acc_8b2c --provider copilot"
     )]
     Enable {
         /// 账号 ID 或邮箱。
@@ -339,7 +339,7 @@ GitHub Copilot
     },
     /// 停用 Kiro/Copilot 账号。
     #[command(
-        after_help = "示例：\n  crosslane account disable acc_7f3a2b1c --provider kiro\n  crosslane account disable acc_8b2c --provider copilot"
+        after_help = "将账号暂停使用并保留账号记录。重名时用 --provider 选择实例，恢复请用 account enable。\n\n示例：\n  crosslane account disable acc_7f3a2b1c --provider kiro\n  crosslane account disable acc_8b2c --provider copilot"
     )]
     Disable {
         /// 账号 ID 或邮箱。

@@ -214,6 +214,67 @@ fn json_requires_an_explicit_group_action() {
 }
 
 #[test]
+fn nested_groups_print_local_help_and_reject_missing_json_actions() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join(".env"), "BROKEN='unterminated\n").unwrap();
+    for path in [
+        &["pool", "scheduling"][..],
+        &["claude-code"][..],
+        &["claude-code", "auto-mode"][..],
+    ] {
+        let bare = run(workspace.path(), path);
+        assert!(bare.status.success(), "{path:?}: {}", stderr(&bare));
+        let scoped = Command::new(env!("CARGO_BIN_EXE_crosslane"))
+            .current_dir(workspace.path())
+            .env("CROSSLANE_PROVIDER", "work-cp")
+            .env("CROSSLANE_WRAPPER_LOCAL_ONLY", "1")
+            .args(path)
+            .output()
+            .unwrap();
+        assert!(scoped.status.success(), "{path:?}: {}", stderr(&scoped));
+        assert!(stdout(&scoped).contains("Usage: crosslane"));
+        let mut args = path.to_vec();
+        args.push("--help");
+        assert_eq!(stdout(&bare), stdout(&run(workspace.path(), &args)));
+        args.pop();
+        args.push("--json");
+        let json = run(workspace.path(), &args);
+        assert_eq!(json.status.code(), Some(2), "{path:?}");
+        assert!(json.stdout.is_empty() && stderr(&json).contains("需要明确指定子命令"));
+    }
+}
+
+#[test]
+fn pool_help_separates_queries_from_policy_changes() {
+    let workspace = tempfile::tempdir().unwrap();
+    let help = |path: &[&str]| stdout(&run(workspace.path(), path));
+    let list = help(&["pool", "list", "--help"]);
+    for term in [
+        "账号名称",
+        "在途",
+        "待复核",
+        "排空",
+        "claude-opus-5",
+        "crosslane guide pool",
+    ] {
+        assert!(list.contains(term), "{term}: {list}");
+    }
+    let status = help(&["pool", "scheduling", "status", "--help"]);
+    for flag in ["--api-key", "--service", "--model"] {
+        assert!(list.contains(flag) && status.contains(flag));
+    }
+    for action in ["enable", "observe", "hold", "disable", "help"] {
+        let write = help(&["pool", "scheduling", action, "--help"]);
+        for flag in ["--api-key", "--service", "--model"] {
+            assert!(!write.contains(flag), "{action}: {write}");
+        }
+    }
+    let guide = help(&["guide", "claude-code"]);
+    assert!(guide.contains("dangerous_tool_use"));
+    assert!(help(&["claude-code", "auto-mode", "show", "--help"]).contains("适用范围：仅 Kiro"));
+}
+
+#[test]
 fn nested_help_uses_the_same_clap_command_definition() {
     let workspace = tempfile::tempdir().expect("tempdir");
     let bare_root = run(workspace.path(), &[]);
@@ -322,6 +383,12 @@ fn invalid_edits_and_scheduler_only_tasks_fail_before_runtime_setup() {
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join(".env"), "BROKEN='unterminated\n").unwrap();
     for args in [
+        &["claude-code", "auto-mode", "set", "--json"][..],
+        &["claude-code", "auto-mode", "set", "-p", "kiro"][..],
+        &["claude-code", "auto-mode", "set", "--socket", "test.sock"][..],
+        &["pool", "scheduling", "enable", "--model", ""][..],
+        &["pool", "scheduling", "--api-key", "team", "hold"][..],
+        &["pool", "--service", "prod", "scheduling", "disable"][..],
         &["provider", "edit", "kiro"][..],
         &["service", "edit", "main"][..],
         &["apikey", "edit", "ci"][..],
@@ -450,6 +517,25 @@ fn full_tree_and_completions_expose_public_commands_only() {
         );
         assert!(!completion.contains("add-sso-batch"), "{shell}");
         if shell == "bash" {
+            for (command, accepts_query) in [
+                ("crosslane__pool", true),
+                ("crosslane__pool__list", true),
+                ("crosslane__pool__scheduling__status", true),
+                ("crosslane__pool__scheduling__enable", false),
+                ("crosslane__pool__scheduling__observe", false),
+                ("crosslane__pool__scheduling__disable", false),
+                ("crosslane__pool__scheduling__hold", false),
+                ("crosslane__pool__scheduling__help", false),
+            ] {
+                let options = bash_case_options(&completion, command);
+                for flag in ["--model", "--api-key", "--service"] {
+                    assert_eq!(
+                        options.split_whitespace().any(|option| option == flag),
+                        accepts_query,
+                        "{command}: {options}"
+                    );
+                }
+            }
             let log_options = bash_case_options(&completion, "crosslane__logs");
             for removed in ["-f", "--tail", "--level", "--account", "--follow"] {
                 assert!(
@@ -729,7 +815,7 @@ fn config_migrate_help_and_guide_explain_scope_preview_and_default_rotation_offl
         "不显示配置值",
         "仅追加注释",
         "容量分流",
-        "不会自动启用调度或分流",
+        "仅在动态调度执行时生效",
         "crosslane config migrate --dry-run",
     ] {
         assert!(help.contains(hint), "{help}");
@@ -743,7 +829,7 @@ fn config_migrate_help_and_guide_explain_scope_preview_and_default_rotation_offl
         "crosslane --json config migrate --dry-run",
         "scheduling_reference_added",
         "capacity_reference_added",
-        "容量分流模板",
+        "容量分流默认配置",
         "needs_restart",
         "60 分钟",
         "30 分钟",

@@ -51,12 +51,12 @@ pub enum AdminTokenCommand {
     },
     /// 查看令牌元数据，不显示明文或摘要。
     #[command(
-        after_help = "示例：\n  crosslane admin token list\n  crosslane --json admin token list"
+        after_help = "按 ID、名称、权限、启停状态和创建时间核对管理令牌。客户端业务密钥用 apikey list 查看。\n\n示例：\n  crosslane admin token list\n  crosslane --json admin token list"
     )]
     List,
     /// 查看指定令牌元数据，参数接受 ID 或名称。
     #[command(
-        after_help = "示例：\n  crosslane admin token show ops\n  crosslane admin token show legacy-admin"
+        after_help = "只显示权限和状态等元数据。明文仅在 create 或 rotate 成功时返回一次。\n\n示例：\n  crosslane admin token show ops\n  crosslane admin token show legacy-admin"
     )]
     Show {
         /// 令牌 ID 或名称，见 admin token list。
@@ -77,13 +77,17 @@ pub enum AdminTokenCommand {
         id: String,
     },
     /// 启用指定令牌。
-    #[command(after_help = "示例：\n  crosslane admin token enable monitor")]
+    #[command(
+        after_help = "恢复已停用令牌的原有权限。访问管理接口还需要启用独立监听和 Admin REST。\n\n示例：\n  crosslane admin token enable monitor"
+    )]
     Enable {
         /// 令牌 ID 或名称，见 admin token list。
         id: String,
     },
     /// 停用指定令牌，保留元数据，之后可重新启用。
-    #[command(after_help = "示例：\n  crosslane admin token disable monitor")]
+    #[command(
+        after_help = "需要永久移除时使用 admin token revoke。只想临时暂停访问可在之后用 admin token enable 恢复。\n\n示例：\n  crosslane admin token disable monitor"
+    )]
     Disable {
         /// 令牌 ID 或名称，见 admin token list。
         id: String,

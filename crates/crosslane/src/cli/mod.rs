@@ -46,6 +46,30 @@ fn parse(args: impl IntoIterator<Item = OsString>, require_provider: bool) -> Cl
     let selected_scope = scope::for_path(&path);
     let explicit_provider =
         matches.value_source("provider") == Some(clap::parser::ValueSource::CommandLine);
+    // Bare groups only navigate local help. A default source from the shell
+    // must not prevent the user from discovering how to override it.
+    if !explicit_provider
+        && cli
+            .command
+            .as_ref()
+            .and_then(help::empty_group_path)
+            .is_some()
+    {
+        return cli;
+    }
+    if let Some(("pool", pool)) = matches.subcommand() {
+        if scope::pool_policy_write(&path)
+            && ["model", "service", "api_key"]
+                .iter()
+                .any(|id| pool.value_source(id) == Some(clap::parser::ValueSource::CommandLine))
+        {
+            clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "调度模式为实例级，修改时不可指定 --service、--api-key 或 --model",
+            )
+            .exit();
+        }
+    }
     // Model policy accepts the all marker. Admin log queries retain the
     // legacy provider argument and its validation for existing callers.
     let accepts_global_provider = matches!(
@@ -159,7 +183,10 @@ fn validate_edit_changes(
 }
 
 pub fn command() -> clap::Command {
-    let mut command = Cli::command();
+    decorate(Cli::command())
+}
+
+fn decorate(mut command: clap::Command) -> clap::Command {
     let global_args = command
         .get_arguments()
         .filter(|arg| arg.is_global_set())
