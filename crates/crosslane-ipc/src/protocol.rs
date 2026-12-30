@@ -397,6 +397,16 @@ pub struct RpcError {
 }
 
 impl RpcError {
+    /// The caller cancelled a login before the account transaction began.
+    pub const LOGIN_CANCELLED: i32 = 499;
+
+    pub fn login_cancelled() -> Self {
+        Self {
+            code: Self::LOGIN_CANCELLED,
+            message: "登录已取消".into(),
+        }
+    }
+
     /// 构造未知方法错误。
     pub fn unknown_method(method: &str) -> Self {
         Self {
@@ -432,6 +442,10 @@ pub struct Request {
     /// 方法参数。
     #[serde(default)]
     pub params: serde_json::Value,
+    /// A dedicated Kiro login socket owns the operation until it is closed.
+    /// Unset for older clients and for detached or non-login requests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancel_on_disconnect: bool,
 }
 
 impl Request {
@@ -441,6 +455,7 @@ impl Request {
             id,
             method: method.into(),
             params,
+            cancel_on_disconnect: false,
         }
     }
 }

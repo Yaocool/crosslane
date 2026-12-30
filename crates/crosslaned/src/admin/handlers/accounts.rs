@@ -266,27 +266,72 @@ pub(super) async fn commit_account_change<F, T>(
 where
     F: FnOnce(&mut AccountStore) -> Result<T, RpcError>,
 {
-    let _config_mutation = state.lock_config_mutation().await;
-    let transaction = state
-        .lock_account_storage()
-        .await
-        .map_err(|error| RpcError::internal(error.to_string()))?;
-    let mut next = AccountStore::load(&state.paths.accounts_file)
-        .await
-        .map_err(|error| RpcError::internal(error.to_string()))?;
-    state.configure_account_store(&mut next);
-    let previous = next.clone();
-    let result = mutate(&mut next)?;
-    state
-        .validate_or_restore_account_store(&next)
-        .await
-        .map_err(RpcError::bad_params)?;
-    save_account_store(state, &mut next, previous).await?;
-    state.install_account_store(next).await;
-    drop(transaction);
-    state.request_model_refresh();
-    crate::alerts::sync_quota_incidents(state).await;
-    Ok(result)
+    AccountWrite::prepare(state).await?.commit(mutate).await
+}
+
+/// Locking and loading are read-only. Login callers can still stop here.
+/// Once commit starts, validation may repair the on-disk store, so it must
+/// run to completion even if the client goes away.
+pub(super) struct AccountWrite<'a> {
+    state: &'a Arc<AppState>,
+    next: AccountStore,
+    transaction: crate::state::AccountStorageGuard<'a>,
+    _config_mutation: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> AccountWrite<'a> {
+    pub(super) async fn prepare(state: &'a Arc<AppState>) -> Result<Self, RpcError> {
+        let _config_mutation = state.lock_config_mutation().await;
+        let transaction = state
+            .lock_account_storage()
+            .await
+            .map_err(|error| RpcError::internal(error.to_string()))?;
+        let mut next = AccountStore::load(&state.paths.accounts_file)
+            .await
+            .map_err(|error| RpcError::internal(error.to_string()))?;
+        state.configure_account_store(&mut next);
+        Ok(Self {
+            state,
+            next,
+            transaction,
+            _config_mutation,
+        })
+    }
+
+    pub(super) async fn for_login(
+        state: &'a Arc<AppState>,
+        cancelled: impl std::future::Future,
+    ) -> Result<Self, RpcError> {
+        tokio::select! {
+            biased;
+            _ = cancelled => Err(RpcError::login_cancelled()),
+            result = Self::prepare(state) => result,
+        }
+    }
+
+    async fn commit<T>(
+        self,
+        mutate: impl FnOnce(&mut AccountStore) -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        let Self {
+            state,
+            mut next,
+            transaction,
+            _config_mutation,
+        } = self;
+        let previous = next.clone();
+        let result = mutate(&mut next)?;
+        state
+            .validate_or_restore_account_store(&next)
+            .await
+            .map_err(RpcError::bad_params)?;
+        save_account_store(state, &mut next, previous).await?;
+        state.install_account_store(next).await;
+        drop(transaction);
+        state.request_model_refresh();
+        crate::alerts::sync_quota_incidents(state).await;
+        Ok(result)
+    }
 }
 
 /// Callers hold the configuration and account-storage transaction locks.
@@ -466,15 +511,41 @@ pub(super) fn validate_account_input(account: &Account) -> Result<(), RpcError> 
 pub(super) async fn handle_account_add_sso(
     state: &Arc<AppState>,
     params: serde_json::Value,
+    disconnected: impl std::future::Future,
 ) -> Handled {
     let params: AccountAddSsoParams = parse_params(params)?;
-    let tags = normalize_new_account_tags(params.tags)?;
     let email = params.email.trim().to_ascii_lowercase();
+    let _reservation = state.providers.kiro_logins.reserve(&email)?;
     if state.with_accounts(|store| store.find(&email).is_some()) {
         return Err(RpcError::bad_params(format!(
             "account already exists: {email}"
         )));
     }
+    let cancelled = async {
+        tokio::select! {
+            _ = disconnected => {},
+            _ = state.shutdown.cancelled() => {},
+        }
+    };
+    tokio::pin!(cancelled);
+    let (account, limits) = crate::sso::with_cleanup(async {
+        tokio::select! {
+            biased;
+            _ = &mut cancelled => Err(RpcError::login_cancelled()),
+            result = authenticate_sso(state, email, params) => result,
+        }
+    })
+    .await?;
+    let write = AccountWrite::for_login(state, cancelled).await?;
+    to_value(save_sso_account(write, account, limits).await?)
+}
+
+async fn authenticate_sso(
+    state: &Arc<AppState>,
+    email: String,
+    params: AccountAddSsoParams,
+) -> Result<(Account, crosslane_kiro::UsageLimits), RpcError> {
+    let tags = normalize_new_account_tags(params.tags)?;
     let credentials = crate::sso::login(crate::sso::SsoLoginRequest {
         email: email.clone(),
         password: params.password,
@@ -520,7 +591,7 @@ pub(super) async fn handle_account_add_sso(
         );
     }
     account.upstream_user_id = Some(upstream_user_id);
-    to_value(save_sso_account(state, account, limits).await?)
+    Ok((account, limits))
 }
 
 pub(super) fn new_sso_account(
@@ -546,10 +617,11 @@ pub(super) fn new_sso_account(
 }
 
 pub(super) async fn save_sso_account(
-    state: &Arc<AppState>,
+    write: AccountWrite<'_>,
     mut account: Account,
     limits: crosslane_kiro::UsageLimits,
 ) -> Result<crosslane_ipc::protocol::AccountSummary, RpcError> {
+    let state = write.state;
     if let Some(usage) = limits.normalized_usage(now_secs()) {
         account.credit_exhausted =
             crosslane_pool::usage_credit_exhausted(&usage, &state.runtime_config_snapshot().pool);
@@ -557,25 +629,26 @@ pub(super) async fn save_sso_account(
     }
     account.subscription = limits.normalized_subscription();
     let summary = summarize(&account, &state.runtime_config_snapshot().pool);
-    commit_account_change(state, move |store| {
-        // Check under the same lock as the user ID and email uniqueness checks.
-        // A new SSO login must never attach another account's grant, including
-        // legacy accounts whose upstream user ID has not been recorded yet.
-        let credentials = &account.credentials;
-        if store.all().iter().any(|existing| {
-            existing.credentials.access_token == credentials.access_token
-                || (credentials.refresh_token.is_some()
-                    && existing.credentials.refresh_token == credentials.refresh_token)
-        }) {
-            return Err(RpcError::bad_params(
-                "Kiro 登录令牌已被其他账号使用，未保存账号",
-            ));
-        }
-        store
-            .insert(account)
-            .map_err(|error| RpcError::bad_params(error.to_string()))
-    })
-    .await?;
+    write
+        .commit(move |store| {
+            // Check under the same lock as the user ID and email uniqueness checks.
+            // A new SSO login must never attach another account's grant, including
+            // legacy accounts whose upstream user ID has not been recorded yet.
+            let credentials = &account.credentials;
+            if store.all().iter().any(|existing| {
+                existing.credentials.access_token == credentials.access_token
+                    || (credentials.refresh_token.is_some()
+                        && existing.credentials.refresh_token == credentials.refresh_token)
+            }) {
+                return Err(RpcError::bad_params(
+                    "Kiro 登录令牌已被其他账号使用，未保存账号",
+                ));
+            }
+            store
+                .insert(account)
+                .map_err(|error| RpcError::bad_params(error.to_string()))
+        })
+        .await?;
     Ok(summary)
 }
 

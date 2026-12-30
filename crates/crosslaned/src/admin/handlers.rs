@@ -46,6 +46,36 @@ mod removal;
 pub(super) mod rest;
 mod tokens;
 
+/// The CLI keeps a private connection open for this one operation. Detached
+/// (legacy / REST) device grants continue to use the ordinary dispatcher.
+pub(super) async fn owned_login(
+    state: &Arc<AppState>,
+    request: Request,
+    disconnected: impl std::future::Future,
+) -> (Response, Option<Arc<crate::providers::kiro_login::Login>>) {
+    let id = request.id;
+    let outcome = match request.method.as_str() {
+        method::ACCOUNT_ADD_SSO => handle_account_add_sso(state, request.params, disconnected)
+            .await
+            .map(|value| (value, None)),
+        method::V2_LOGIN_START if request.params["provider"] == "kiro" => {
+            tokio::select! {
+                biased;
+                _ = disconnected => Err(RpcError::login_cancelled()),
+                result = providers::kiro_device::start(state, request.params) =>
+                    result.map(|(value, login)| (value, Some(login))),
+            }
+        }
+        _ => Err(RpcError::bad_params(
+            "only Kiro login requests can own a connection",
+        )),
+    };
+    match outcome {
+        Ok((value, login)) => (Response::ok(id, value), login),
+        Err(error) => (Response::err(id, error), None),
+    }
+}
+
 /// 分发一个 RPC 请求。
 pub async fn dispatch(state: &Arc<AppState>, request: Request) -> Response {
     let id = request.id;
@@ -115,7 +145,9 @@ pub async fn dispatch(state: &Arc<AppState>, request: Request) -> Response {
         method::ACCOUNT_SERVICES => handle_account_services(state, request.params).await,
         method::ACCOUNT_IMPORT => handle_account_import(state, request.params).await,
         method::ACCOUNT_EXPORT => handle_account_export(state, request.params),
-        method::ACCOUNT_ADD_SSO => handle_account_add_sso(state, request.params).await,
+        method::ACCOUNT_ADD_SSO => {
+            handle_account_add_sso(state, request.params, std::future::pending::<()>()).await
+        }
         method::ACCOUNT_REMOVE => handle_account_remove(state, request.params).await,
         method::ACCOUNT_SET_ENABLED => handle_account_set_enabled(state, request.params).await,
         method::ACCOUNT_TAG => providers::handle_account_tag(state, request.params).await,

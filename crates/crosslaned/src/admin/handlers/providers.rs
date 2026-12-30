@@ -355,7 +355,9 @@ pub(super) async fn handle_account_import_token(state: &Arc<AppState>, params: V
 
 pub(super) async fn handle_login_start(state: &Arc<AppState>, params: Value) -> Handled {
     if params["provider"] == "kiro" {
-        return kiro_device::start(state, params).await;
+        return kiro_device::start(state, params)
+            .await
+            .map(|(value, _)| value);
     }
     #[derive(Deserialize)]
     struct Params {
@@ -451,7 +453,7 @@ pub(super) async fn handle_login_status(state: &Arc<AppState>, params: Value) ->
 pub(super) async fn handle_login_cancel(state: &Arc<AppState>, params: Value) -> Handled {
     let (provider, task_id) = parse_login_task(params)?;
     if provider == "kiro" {
-        return Ok(state.providers.kiro_logins.get(&task_id)?.cancel());
+        return Ok(state.providers.kiro_logins.get(&task_id)?.cancel().await);
     }
     if let Some(result) = state.providers.browser_logins.cancel(&provider, &task_id) {
         return to_value(result);

@@ -407,7 +407,8 @@ async fn sso_login_rejects_reused_tokens_even_without_a_stored_user_id() {
         } else {
             next.credentials.access_token = "different-access".into();
         }
-        let error = accounts::save_sso_account(&state, next, Default::default())
+        let write = accounts::AccountWrite::prepare(&state).await.unwrap();
+        let error = accounts::save_sso_account(write, next, Default::default())
             .await
             .unwrap_err();
         assert!(error.message.contains("登录令牌"));
@@ -442,6 +443,23 @@ async fn device_login_checks_input_and_cancels_before_first_poll() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(progress(&state, &task).await["status"], "cancelled");
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn daemon_shutdown_leaves_a_terminal_device_login_status() {
+    let (_dir, state, _server) = fixture().await;
+    let task = start(&state, params()).await;
+    let login = state
+        .providers
+        .kiro_logins
+        .get(task["task_id"].as_str().unwrap())
+        .unwrap();
+    state.shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), login.finished.cancelled())
+        .await
+        .expect("shutdown must stop the device grant");
+    assert_eq!(login.status()["status"], "cancelled");
+    assert!(state.with_accounts(|store| store.is_empty()));
 }
 
 #[tokio::test]
@@ -524,4 +542,165 @@ async fn device_login_backs_off_on_slow_down_and_stops_on_expiry() {
     // 1 second before the first request, then interval + 5 seconds.
     assert!(before.elapsed() >= Duration::from_secs(7));
     assert!(state.with_accounts(|s| s.is_empty()));
+}
+
+#[tokio::test]
+async fn disconnect_cancels_only_the_owned_grant_and_releases_the_sso_reservation() {
+    use crosslane_ipc::protocol::{decode_line, encode_line};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (_dir, state, server) = fixture().await;
+    let mut input = params();
+    input["email"] = json!("a@example.com");
+    let mut request = Request::new(1, method::V2_LOGIN_START, input.clone());
+    request.cancel_on_disconnect = true;
+    let (mut client, socket) = tokio::net::UnixStream::pair().unwrap();
+    let handler = tokio::spawn(crate::admin::server::handle_connection(
+        state.clone(),
+        socket,
+    ));
+    client
+        .write_all(encode_line(&request).unwrap().as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(&mut client)
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    let response = expect_ok(decode_line(&line).unwrap());
+    let task = json!({"provider":"kiro", "task_id":response["id"]});
+    let mut other = params();
+    other["email"] = json!("b@example.com");
+    let other = start(&state, other).await;
+
+    let sso = json!({"email":" A@EXAMPLE.COM ", "password":"private", "start_url":START});
+    for (method, params) in [
+        (method::ACCOUNT_ADD_SSO, sso),
+        (method::V2_LOGIN_START, input.clone()),
+    ] {
+        let result = dispatch(&state, Request::new(2, method, params)).await;
+        assert!(
+            matches!(result, Response::Err { error, .. } if error.message.contains("正在登录"))
+        );
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(3), handler)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        call(&state, method::V2_LOGIN_STATUS, task).await["status"],
+        "cancelled"
+    );
+    assert_eq!(
+        call(&state, method::V2_LOGIN_STATUS, other.clone()).await["status"],
+        "pending"
+    );
+    call(&state, method::V2_LOGIN_CANCEL, other).await;
+    // A terminal task remains queryable but must not block immediate retries.
+    let retry = start(&state, input).await;
+    call(&state, method::V2_LOGIN_CANCEL, retry).await;
+    assert!(state.with_accounts(|store| store.is_empty()));
+}
+
+#[tokio::test]
+async fn half_close_cancels_setup_before_oidc_and_returns_cleanup_acknowledgement() {
+    use crosslane_ipc::protocol::{decode_line, encode_line};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (_dir, state, server) = fixture().await;
+    let mut device = params();
+    device["email"] = json!("a@example.com");
+    let sso = json!({"email":"a@example.com", "password":"private", "start_url":"invalid"});
+    for (method, params) in [
+        (method::V2_LOGIN_START, device),
+        (method::ACCOUNT_ADD_SSO, sso),
+    ] {
+        let mut request = Request::new(1, method, params);
+        request.cancel_on_disconnect = true;
+        let (mut client, socket) = tokio::net::UnixStream::pair().unwrap();
+        client
+            .write_all(encode_line(&request).unwrap().as_bytes())
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        crate::admin::server::handle_connection(state.clone(), socket)
+            .await
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(client).read_line(&mut line).await.unwrap();
+        assert!(
+            matches!(decode_line::<Response>(&line).unwrap(), Response::Err { error, .. }
+            if error.code == RpcError::LOGIN_CANCELLED)
+        );
+        assert!(state.providers.kiro_logins.reserve("a@example.com").is_ok());
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(state.with_accounts(|store| store.is_empty()));
+}
+
+#[tokio::test]
+async fn cancelling_a_validated_device_login_does_not_wait_for_a_writer_or_save_later() {
+    let (_dir, state, server) = fixture().await;
+    let address = "queued@example.com";
+    grant(
+        &server,
+        json!({"profiles":[{"arn": PROFILE}]}),
+        json!({
+            "userId":"queued-user", "email":address
+        }),
+    )
+    .await;
+    let writer = state.lock_config_mutation().await;
+    let mut input = params();
+    input["email"] = json!(address);
+    let task = start(&state, input).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|req| req.url.path().ends_with("/getUsageLimits"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("login did not reach validation");
+    assert_eq!(
+        call(&state, method::V2_LOGIN_STATUS, task.clone()).await["status"],
+        "pending"
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        call(&state, method::V2_LOGIN_CANCEL, task),
+    )
+    .await
+    .expect("cancelling a queued login must not wait for the writer");
+    assert_eq!(result["status"], "cancelled");
+    assert!(state.providers.kiro_logins.reserve(address).is_ok());
+    drop(writer);
+    assert!(state.with_accounts(|store| store.is_empty()));
+    assert!(AccountStore::load(&state.paths.accounts_file)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn sso_disconnect_wins_if_the_storage_lock_also_becomes_available() {
+    let (_dir, state) = state_with(vec![]).await;
+    let (disconnect, disconnected) = tokio::sync::oneshot::channel();
+    let lock = state.lock_runtime_accounts().await;
+    let pending = accounts::AccountWrite::for_login(&state, disconnected);
+    tokio::pin!(pending);
+    assert!(futures::poll!(&mut pending).is_pending());
+    disconnect.send(()).unwrap();
+    drop(lock);
+    assert!(matches!(pending.await, Err(error) if error.code == RpcError::LOGIN_CANCELLED));
 }

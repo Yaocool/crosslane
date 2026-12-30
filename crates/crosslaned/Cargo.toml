@@ -39,6 +39,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 h2.workspace = true
 home.workspace = true
+libc.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 sha2.workspace = true

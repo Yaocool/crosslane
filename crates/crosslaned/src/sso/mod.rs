@@ -5,6 +5,26 @@ pub(crate) mod device;
 #[cfg(feature = "sso")]
 pub(crate) mod browser;
 
+#[cfg(feature = "sso")]
+tokio::task_local! {
+    static REAPERS: tokio_util::task::TaskTracker;
+}
+
+/// A dropped browser future can interrupt even the initial DevTools handshake.
+/// Wait for just this login's asynchronous child reapers before acknowledging it.
+pub(crate) async fn with_cleanup<F: std::future::Future>(login: F) -> F::Output {
+    #[cfg(feature = "sso")]
+    {
+        let reapers = tokio_util::task::TaskTracker::new();
+        let result = REAPERS.scope(reapers.clone(), login).await;
+        reapers.close();
+        reapers.wait().await;
+        result
+    }
+    #[cfg(not(feature = "sso"))]
+    login.await
+}
+
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "sso")]

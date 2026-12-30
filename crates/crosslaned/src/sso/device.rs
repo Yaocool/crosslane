@@ -313,7 +313,11 @@ impl Challenge {
                 }))
             }
         };
-        session.close().await;
+        if matches!(result, Err(Failure::Cancelled)) {
+            session.abort().await;
+        } else {
+            session.close().await;
+        }
         result
     }
 }

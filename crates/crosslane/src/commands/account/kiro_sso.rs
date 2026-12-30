@@ -3,6 +3,7 @@
 use anyhow::{anyhow, Result};
 use crosslane_ipc::protocol::{method, AccountAddSsoParams, AccountSummary};
 use futures::{stream, StreamExt};
+use tokio_util::sync::CancellationToken;
 
 use crate::client::{sso_response_timeout, AdminClient};
 use crate::output::print_json;
@@ -28,6 +29,7 @@ pub(super) async fn add(
     email: &str,
     password: &str,
     options: LoginOptions<'_>,
+    cancel: &CancellationToken,
 ) -> Result<AccountSummary> {
     let params = AccountAddSsoParams {
         email: email.to_owned(),
@@ -38,18 +40,21 @@ pub(super) async fn add(
         tags: options.tags.to_vec(),
     };
     client
-        .call_with_response_timeout(
+        .login(
             method::ACCOUNT_ADD_SSO,
             serde_json::to_value(params)?,
             sso_response_timeout(options.login_timeout_secs),
+            cancel,
         )
         .await
+        .map(|(summary, _)| summary)
 }
 
 pub(super) async fn run_batch(
     client: &AdminClient,
     rows: Vec<(String, String)>,
     options: BatchOptions<'_>,
+    cancel: &CancellationToken,
 ) -> Result<()> {
     if !(1..=8).contains(&options.concurrency) {
         return Err(anyhow!("并发数必须在 1..=8 之间"));
@@ -57,22 +62,24 @@ pub(super) async fn run_batch(
     let count = rows.len();
     let socket = client.socket_path();
     let login = options.login;
-    let mut pending = stream::iter(rows.into_iter().enumerate().map(
-        |(index, (email, password))| {
+    let mut pending = stream::iter(rows.into_iter().enumerate())
+        .take_while(|_| std::future::ready(!cancel.is_cancelled()))
+        .map(|(index, (email, password))| {
             let socket = socket.clone();
             async move {
                 eprintln!("[{}/{}] 正在添加 Kiro 账号 {email}", index + 1, count);
                 let mut client = AdminClient::connect(socket);
-                let result = add(&mut client, &email, &password, login).await;
+                let result = add(&mut client, &email, &password, login, cancel).await;
                 (index + 1, email, result)
             }
-        },
-    ))
-    .buffer_unordered(options.concurrency);
+        })
+        .buffer_unordered(options.concurrency);
 
     let mut failures = Vec::new();
     let mut successes = Vec::new();
+    let mut attempted = 0;
     while let Some((index, email, result)) = pending.next().await {
+        attempted += 1;
         match result {
             Ok(summary) => {
                 if !options.json {
@@ -80,6 +87,10 @@ pub(super) async fn run_batch(
                 }
                 eprintln!("[{index}/{count}] Kiro 账号 {email} 添加成功");
                 successes.push(summary);
+            }
+            Err(error) if error.is::<super::ProviderLoginCancelled>() => {
+                eprintln!("[{index}/{count}] Kiro 账号 {email} 登录已取消");
+                cancel.cancel();
             }
             Err(error) => {
                 eprintln!("[{index}/{count}] Kiro 账号 {email} 添加失败：{error}");
@@ -91,8 +102,13 @@ pub(super) async fn run_batch(
         print_json(&serde_json::json!({
             "accounts": successes,
             "errors": failures,
-            "complete": failures.is_empty()
+            "complete": !cancel.is_cancelled() && failures.is_empty(),
+            "cancelled": cancel.is_cancelled(),
+            "skipped": count - attempted
         }))?;
+    }
+    if cancel.is_cancelled() {
+        return Err(anyhow!("Kiro 批量添加已停止"));
     }
     if failures.is_empty() {
         Ok(())

@@ -1,7 +1,7 @@
 //! Short-lived progress for Kiro device logins. The task registry never
 //! owns OIDC secrets. Only the polling future can exchange a grant or save it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crosslane_ipc::protocol::{AccountSummary, RpcError};
@@ -13,13 +13,28 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 pub struct KiroLogins {
     tasks: Mutex<HashMap<String, Arc<Login>>>,
+    active: Arc<Mutex<HashSet<String>>>,
     #[cfg(test)]
     pub test_endpoint: std::sync::OnceLock<String>,
+}
+
+/// Held across browser setup, authorization and the final account transaction.
+/// Terminal progress snapshots must not keep the address reserved.
+pub struct Reservation {
+    email: String,
+    active: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.active.lock().unwrap().remove(&self.email);
+    }
 }
 
 pub struct Login {
     pub id: String,
     pub cancelled: CancellationToken,
+    pub finished: CancellationToken,
     phase: Mutex<Phase>,
 }
 
@@ -50,6 +65,19 @@ pub enum Phase {
 }
 
 impl KiroLogins {
+    pub fn reserve(&self, email: &str) -> Result<Reservation, RpcError> {
+        let email = email.trim().to_ascii_lowercase();
+        if !self.active.lock().unwrap().insert(email.clone()) {
+            return Err(RpcError::bad_params(format!(
+                "Kiro 账号 {email} 正在登录，请勿重复添加"
+            )));
+        }
+        Ok(Reservation {
+            email,
+            active: self.active.clone(),
+        })
+    }
+
     pub fn create(&self, shutdown: &CancellationToken) -> Result<Arc<Login>, RpcError> {
         let mut tasks = self.tasks.lock().unwrap();
         if tasks.len() >= 64 {
@@ -58,6 +86,7 @@ impl KiroLogins {
         let task = Arc::new(Login {
             id: format!("login_{}", uuid::Uuid::new_v4().simple()),
             cancelled: shutdown.child_token(),
+            finished: CancellationToken::new(),
             phase: Mutex::new(Phase::Pending),
         });
         tasks.insert(task.id.clone(), task.clone());
@@ -86,7 +115,7 @@ impl Login {
         view
     }
 
-    pub fn cancel(&self) -> Value {
+    pub async fn cancel(&self) -> Value {
         {
             let mut phase = self.phase.lock().unwrap();
             // Once the account transaction starts, let it finish. Never
@@ -99,14 +128,21 @@ impl Login {
                 *phase = Phase::Cancelled;
             }
         }
+        // Wait for the owner to close its browser and release its address.
+        // If the transaction already started, return its actual outcome.
+        self.finished.cancelled().await;
         self.status()
     }
 
     pub fn set(&self, next: Phase) -> bool {
         let mut phase = self.phase.lock().unwrap();
-        if matches!(*phase, Phase::Cancelled)
-            || (self.cancelled.is_cancelled() && !matches!(*phase, Phase::Saving))
-        {
+        // Daemon shutdown cancels the child token without calling cancel().
+        // Publish a terminal result even in that case, unless a write began.
+        if self.cancelled.is_cancelled() && !matches!(*phase, Phase::Saving) {
+            *phase = Phase::Cancelled;
+            return false;
+        }
+        if matches!(*phase, Phase::Cancelled) {
             return false;
         }
         *phase = next;

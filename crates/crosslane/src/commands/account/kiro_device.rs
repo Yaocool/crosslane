@@ -5,6 +5,7 @@ use crosslane_ipc::protocol::{method, AccountSummary};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     kiro_sso, print_json, read_batch_source, read_password_line, AdminClient,
@@ -46,6 +47,21 @@ enum Progress {
     Cancelled,
 }
 
+impl Progress {
+    /// Status polling and cancellation acknowledgements report the same final
+    /// outcome, including a save that failed during a concurrent interrupt.
+    fn outcome(self) -> Result<AccountSummary> {
+        match self {
+            Self::Authorized { account } => Ok(account),
+            Self::Denied => Err(anyhow!("用户拒绝了 Kiro 设备授权")),
+            Self::Expired => Err(anyhow!("Kiro 设备登录已过期，请重新发起登录")),
+            Self::Cancelled => Err(ProviderLoginCancelled.into()),
+            Self::Failed { error } => Err(anyhow!("Kiro 设备登录失败：{error}")),
+            _ => Err(anyhow!("未能确认 daemon 已完成登录清理")),
+        }
+    }
+}
+
 impl Options {
     pub(super) async fn add(
         self,
@@ -65,23 +81,21 @@ impl Options {
             }
         }
         if let Some(rows) = rows {
-            return self.batch(client, rows).await;
+            return super::with_login_interrupt(async |cancel| {
+                self.batch(client, rows, cancel).await
+            })
+            .await;
         }
         let password = if self.headless {
             Some(read_password_line().await?)
         } else {
             None
         };
-        let mut interrupted = false;
-        let account = self
-            .login(
-                client,
-                email.as_deref(),
-                password,
-                !self.headless,
-                &mut interrupted,
-            )
-            .await?;
+        let account = super::with_login_interrupt(async |cancel| {
+            self.login(client, email.as_deref(), password, !self.headless, cancel)
+                .await
+        })
+        .await?;
         if self.json {
             print_json(&account)?;
         } else {
@@ -90,17 +104,26 @@ impl Options {
         Ok(())
     }
 
-    async fn batch(&self, client: &mut AdminClient, rows: Vec<(String, String)>) -> Result<()> {
+    async fn batch(
+        &self,
+        client: &mut AdminClient,
+        rows: Vec<(String, String)>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let count = rows.len();
         let mut accounts = Vec::new();
         let mut errors = Vec::new();
-        let mut cancelled = false;
+        let mut attempted = 0;
         // At most one isolated browser or outstanding manual challenge per batch.
         for (index, (email, password)) in rows.into_iter().enumerate() {
+            if cancel.is_cancelled() {
+                break;
+            }
+            attempted = index + 1;
             eprintln!("[{}/{}] 正在添加 Kiro 账号 {email}", index + 1, count);
             let password = self.headless.then_some(password);
             match self
-                .login(client, Some(&email), password, false, &mut cancelled)
+                .login(client, Some(&email), password, false, cancel)
                 .await
             {
                 Ok(account) => {
@@ -110,26 +133,25 @@ impl Options {
                     eprintln!("[{}/{}] Kiro 账号 {email} 添加成功", index + 1, count);
                     accounts.push(account);
                 }
+                Err(error) if error.is::<ProviderLoginCancelled>() => {
+                    eprintln!("[{}/{}] Kiro 账号 {email} 登录已取消", index + 1, count);
+                    cancel.cancel();
+                }
                 Err(error) => {
                     eprintln!("{email} 登录失败：{error}");
                     errors.push(format!("{email}: {error}"));
-                    cancelled |= error.is::<ProviderLoginCancelled>();
                 }
             }
-            // An in-flight save may complete after Ctrl+C. Report it but never
-            // start another row after the operator interrupted the batch.
-            if cancelled {
-                break;
-            }
         }
+        let cancelled = cancel.is_cancelled();
         if self.json {
             print_json(&json!({
                 "accounts": accounts, "errors": errors, "complete": !cancelled && errors.is_empty(),
-                "cancelled": cancelled, "skipped": count - accounts.len() - errors.len(),
+                "cancelled": cancelled, "skipped": count - attempted,
             }))?;
         }
         if cancelled {
-            return Err(ProviderLoginCancelled.into());
+            return Err(anyhow!("Kiro 批量添加已停止"));
         }
         if !errors.is_empty() {
             return Err(anyhow!("{} 个 Kiro 账号登录失败", errors.len()));
@@ -143,7 +165,7 @@ impl Options {
         email: Option<&str>,
         password: Option<String>,
         interactive: bool,
-        interrupted: &mut bool,
+        cancel: &CancellationToken,
     ) -> Result<AccountSummary> {
         let mut params = json!({
             "provider": "kiro", "auth": "device-flow", "start_url": self.start_url,
@@ -153,50 +175,50 @@ impl Options {
             params["auth"] = json!("device-flow-headless");
             params["browser"] = json!({"password": password});
         }
-        let interrupt = tokio::signal::ctrl_c();
-        tokio::pin!(interrupt);
-        let login: Started = {
-            // Once sent, the start RPC can create a browser even if the client
-            // disconnects. Obtain its ID so an early Ctrl+C can still cancel it.
-            let start = client.call(method::V2_LOGIN_START, params);
-            tokio::pin!(start);
-            tokio::select! {
-                biased;
-                _ = &mut interrupt => {
-                    *interrupted = true;
-                    eprintln!("正在取消 Kiro 设备登录…");
-                    start.await?
-                }
-                result = &mut start => result?,
-            }
-        };
+        let (login, owner) = client
+            .login::<Started>(
+                method::V2_LOGIN_START,
+                params,
+                Duration::from_secs(120),
+                cancel,
+            )
+            .await?;
         let task = json!({"provider": "kiro", "task_id": login.id});
-        let result = if *interrupted {
-            Err(ProviderLoginCancelled.into())
-        } else {
-            tokio::select! {
-                biased;
-                _ = interrupt => {
-                    *interrupted = true;
-                    Err(ProviderLoginCancelled.into())
-                }
-                result = async {
-                    self.show_instructions(login.challenge)?;
-                    wait(client, &task, email, interactive).await
-                } => result,
-            }
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(ProviderLoginCancelled.into()),
+            result = async {
+                self.show_instructions(login.challenge)?;
+                wait(client, &task, email, interactive).await
+            } => result,
         };
+        // EOF is also a cancellation path if the explicit RPC cannot connect.
+        drop(owner);
         match result {
             Ok(account) => Ok(account),
             Err(error) => {
+                let interrupted = error.is::<ProviderLoginCancelled>();
+                if interrupted {
+                    cancel.cancel();
+                }
                 // A concurrent commit may already have won the cancellation race.
                 match client
-                    .call::<Progress>(method::V2_LOGIN_CANCEL, task.clone())
+                    .call_with_response_timeout::<Progress>(
+                        method::V2_LOGIN_CANCEL,
+                        task.clone(),
+                        Duration::from_secs(20),
+                    )
                     .await
                 {
-                    Ok(Progress::Authorized { account }) => Ok(account),
                     Ok(Progress::Saving) => wait(client, &task, email, interactive).await,
-                    _ => Err(error),
+                    // Cancelling a local error, e.g. an ambiguous profile,
+                    // must preserve that error and allow the next row.
+                    Ok(Progress::Cancelled) => Err(error),
+                    Ok(progress) => progress.outcome(),
+                    Err(reason) if interrupted => {
+                        Err(reason.context("未能确认 daemon 已完成登录清理"))
+                    }
+                    Err(_) => Err(error),
                 }
             }
         }
@@ -255,11 +277,6 @@ async fn wait(
         let mut answer = task.clone();
         match progress {
             Progress::Pending | Progress::Saving => continue,
-            Progress::Authorized { account } => return Ok(account),
-            Progress::Denied => return Err(anyhow!("用户拒绝了 Kiro 设备授权")),
-            Progress::Expired => return Err(anyhow!("Kiro 设备登录已过期，请重新发起登录")),
-            Progress::Cancelled => return Err(ProviderLoginCancelled.into()),
-            Progress::Failed { error } => return Err(anyhow!("Kiro 设备登录失败：{error}")),
             Progress::SelectingProfile { .. } if !interactive => {
                 return Err(anyhow!(
                     "需要手动选择 Kiro Profile，请单独使用 --auth device-flow --email <邮箱> 登录"
@@ -296,6 +313,7 @@ async fn wait(
                 };
                 email_sent = true;
             }
+            terminal => return terminal.outcome(),
         }
         client
             .call::<Value>(method::V2_LOGIN_CONFIRM, answer)

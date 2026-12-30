@@ -43,7 +43,10 @@ fn email(value: &str) -> Result<String, RpcError> {
     Ok(value.to_ascii_lowercase())
 }
 
-pub(crate) async fn start(state: &Arc<AppState>, params: Value) -> Handled {
+pub(crate) async fn start(
+    state: &Arc<AppState>,
+    params: Value,
+) -> Result<(Value, Arc<Login>), RpcError> {
     let input: Start = serde_json::from_value(params)
         .map_err(|_| RpcError::bad_params("invalid Kiro device login parameters"))?;
     if input.provider != "kiro" {
@@ -59,6 +62,10 @@ pub(crate) async fn start(state: &Arc<AppState>, params: Value) -> Handled {
         }
         _ => return Err(RpcError::bad_params("Kiro device-flow-headless requires an email and browser password; manual device-flow does not accept a password")),
     }
+    let reservation = expected
+        .as_deref()
+        .map(|email| state.providers.kiro_logins.reserve(email))
+        .transpose()?;
     if let Some(address) = &expected {
         if state.with_accounts(|store| store.find(address).is_some()) {
             return Err(RpcError::bad_params(format!(
@@ -104,13 +111,17 @@ pub(crate) async fn start(state: &Arc<AppState>, params: Value) -> Handled {
         }
     };
     let state = Arc::clone(state);
+    let owner = Arc::clone(&login);
+    let finished = login.finished.clone().drop_guard();
     tokio::spawn(async move {
-        let phase = run(&state, &login, grant, mode, expected)
+        let phase = crate::sso::with_cleanup(run(&state, &login, grant, mode, expected))
             .await
             .unwrap_or_else(|error| Phase::Failed {
                 error: error.message,
             });
+        drop(reservation);
         login.set(phase);
+        drop(finished);
         // Retain a terminal snapshot briefly for late status requests.
         let weak = Arc::downgrade(&state);
         drop(state);
@@ -119,7 +130,7 @@ pub(crate) async fn start(state: &Arc<AppState>, params: Value) -> Handled {
             state.providers.kiro_logins.remove(&login.id);
         }
     });
-    Ok(result)
+    Ok((result, owner))
 }
 
 async fn run(
@@ -161,10 +172,11 @@ async fn run(
         _ = tokio::time::sleep(timeout) => return Ok(Phase::Expired),
         result = validate(state, login, account, builder_id, expected) => result?,
     };
+    let write = accounts::AccountWrite::for_login(state, login.cancelled.cancelled()).await?;
     if !login.set(Phase::Saving) {
         return Ok(Phase::Cancelled);
     }
-    let account = accounts::save_sso_account(state, account, limits).await?;
+    let account = accounts::save_sso_account(write, account, limits).await?;
     Ok(Phase::Authorized { account })
 }
 

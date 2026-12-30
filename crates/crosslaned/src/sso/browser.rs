@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use chromiumoxide::cdp::browser_protocol::page::{EventLoadEventFired, GetFrameTreeParams};
 use chromiumoxide::error::{CdpError, ChannelError};
-use chromiumoxide::{Browser, BrowserConfig, Page};
+use chromiumoxide::{Browser, Page};
 use futures::StreamExt;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -11,11 +11,13 @@ use tokio::sync::oneshot;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{timeout, timeout_at, Instant};
 
+mod process;
+use process::BrowserProcess;
+
 // The SSO callback timer only starts after the page is ready. Bound the
 // entire setup separately, including the DevTools connection and navigation.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(40);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
-const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Owns Chromium and the two background drivers needed during login.
 pub struct BrowserSession {
@@ -25,7 +27,7 @@ pub struct BrowserSession {
     page: Page,
     injector: Option<AbortHandle>,
     kiro_failure: Option<oneshot::Receiver<LoginFailure>>,
-    profile_dir: Option<TempDir>,
+    process: BrowserProcess,
 }
 
 impl BrowserSession {
@@ -77,27 +79,9 @@ impl BrowserSession {
 
     /// Launch an isolated browser for an authorization flow driven by its caller.
     pub async fn launch_page(authorize_url: &str, headful: bool) -> Result<Self> {
-        // Chromiumoxide otherwise reuses /tmp/chromiumoxide-runner. A unique
-        // profile prevents concurrent or sequential SSO logins from inheriting
-        // another account's browser process, cookies, or local storage.
-        let profile_dir = isolated_profile_dir()?;
-        let mut builder = BrowserConfig::builder()
-            .user_data_dir(profile_dir.path())
-            .window_size(1100, 800)
-            .launch_timeout(Duration::from_secs(20));
-        if std::env::var("CROSSLANE_CHROMIUM_NO_SANDBOX").as_deref() == Ok("1") {
-            builder = builder.no_sandbox();
-        }
-        if headful {
-            builder = builder.with_head();
-        }
-        let config = builder
-            .build()
-            .map_err(|error| anyhow::anyhow!("invalid Chromium configuration: {error}"))?;
         let deadline = Instant::now() + SETUP_TIMEOUT;
-        let (mut browser, mut events) = timeout_at(deadline, Browser::launch(config))
+        let (mut process, mut browser, mut events) = BrowserProcess::launch(headful)
             .await
-            .context("Chromium launch timed out")?
             .context("unable to launch Chromium; install Chrome/Chromium or use a full image")?;
         let mut drivers = JoinSet::new();
         drivers.spawn(async move {
@@ -109,7 +93,8 @@ impl BrowserSession {
             }
             tracing::debug!("Chromium event stream closed");
         });
-        let page = open_authorization_page(&mut browser, authorize_url, deadline).await?;
+        let page =
+            open_authorization_page(&mut process, &mut browser, authorize_url, deadline).await?;
         tracing::info!(headful, "isolated Chromium authorization browser launched");
         Ok(Self {
             drivers,
@@ -117,7 +102,7 @@ impl BrowserSession {
             page,
             injector: None,
             kiro_failure: None,
-            profile_dir: Some(profile_dir),
+            process,
         })
     }
 
@@ -127,6 +112,12 @@ impl BrowserSession {
 
     pub(super) fn take_kiro_failure(&mut self) -> Option<oneshot::Receiver<LoginFailure>> {
         self.kiro_failure.take()
+    }
+
+    pub(super) async fn abort(&mut self) {
+        self.drivers.abort_all();
+        self.process.kill().await;
+        self.process.remove_profile();
     }
 
     pub async fn close(&mut self) {
@@ -140,30 +131,27 @@ impl BrowserSession {
                 tracing::warn!(%error, "unable to dispose Chromium incognito context");
             }
             self.browser.close().await?;
-            self.browser.wait().await?;
+            self.process.child().wait().await?;
             Ok::<_, anyhow::Error>(())
         };
         match timeout(CLOSE_TIMEOUT, close).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 tracing::warn!(%error, "unable to close Chromium cleanly");
-                kill_browser(&mut self.browser).await;
+                self.process.kill().await;
             }
             Err(_) => {
                 tracing::warn!("Chromium shutdown timed out");
-                kill_browser(&mut self.browser).await;
+                self.process.kill().await;
             }
         }
         self.drivers.abort_all();
-        if let Some(profile_dir) = self.profile_dir.take() {
-            if let Err(error) = profile_dir.close() {
-                tracing::warn!(%error, "unable to remove isolated Chromium profile");
-            }
-        }
+        self.process.remove_profile();
     }
 }
 
 async fn open_authorization_page(
+    process: &mut BrowserProcess,
     browser: &mut Browser,
     authorize_url: &str,
     deadline: Instant,
@@ -190,7 +178,7 @@ async fn open_authorization_page(
         Ok(Err(error)) => error,
         Err(_) => anyhow::anyhow!("Chromium authorization page initialization timed out"),
     };
-    kill_browser(browser).await;
+    process.kill().await;
     Err(error)
 }
 
@@ -224,16 +212,6 @@ async fn navigate_to_authorization(page: &Page, url: &str) -> Result<()> {
         biased;
         result = page.goto(url) => result.map(|_| ()).map_err(|_| failed()),
         result = main_document => result,
-    }
-}
-
-async fn kill_browser(browser: &mut Browser) {
-    // Browser::kill sends the signal and waits for the child, independently
-    // of the DevTools connection. Chromiumoxide also enables kill_on_drop.
-    match timeout(KILL_TIMEOUT, browser.kill()).await {
-        Ok(Some(Err(error))) => tracing::warn!(%error, "unable to kill Chromium"),
-        Err(_) => tracing::warn!("timed out waiting for killed Chromium"),
-        Ok(_) => {}
     }
 }
 
@@ -832,11 +810,11 @@ mod tests {
             }
         })
         .await;
-        let profile = session.profile_dir.as_ref().unwrap().path().to_owned();
+        let profile = session.process.profile_path();
         session.close().await;
         server.await.unwrap();
         assert!(submitted.is_ok());
-        assert!(session.browser.try_wait().unwrap().is_some());
+        assert!(session.process.child().try_wait().unwrap().is_some());
         assert!(!profile.exists());
     }
 
@@ -869,12 +847,70 @@ mod tests {
                 .unwrap();
         let failure = session.take_kiro_failure().unwrap();
         session.browser.close().await.unwrap();
-        session.browser.wait().await.unwrap();
+        session.process.child().wait().await.unwrap();
         timeout(Duration::from_secs(3), failure)
             .await
             .expect("the observer should stop before the login timeout")
             .expect_err("browser exit must not be reported as a credentials error");
         session.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires a local Chromium executable"]
+    async fn aborted_kiro_login_reaps_only_its_browser_group_and_profile() {
+        let mut other = BrowserSession::launch_page("about:blank", false)
+            .await
+            .unwrap();
+        for device in [false, true] {
+            let mut session = if device {
+                BrowserSession::launch_kiro_device(
+                    "about:blank",
+                    "test@example.invalid",
+                    "fixture",
+                    "ABCD-EFGH",
+                )
+                .await
+                .unwrap()
+            } else {
+                BrowserSession::launch_kiro("about:blank", "test@example.invalid", "fixture", false)
+                    .await
+                    .unwrap()
+            };
+            let id = session.process.child().id().unwrap() as libc::pid_t;
+            let profile = session.process.profile_path();
+            // SAFETY: signal 0 checks for a process group without sending a signal.
+            assert_eq!(unsafe { libc::killpg(id, 0) }, 0);
+            if device {
+                session.abort().await;
+                assert!(session.process.child().try_wait().unwrap().is_some());
+            } else {
+                let task = tokio::spawn(async move {
+                    let _session = session;
+                    std::future::pending::<()>().await;
+                });
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            }
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    // SAFETY: as above, probes only this browser's group.
+                    if !profile.exists() && unsafe { libc::killpg(id, 0) } != 0 {
+                        assert_eq!(
+                            std::io::Error::last_os_error().raw_os_error(),
+                            Some(libc::ESRCH)
+                        );
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("cancelled Chromium and its profile should be gone");
+            assert!(other.process.child().try_wait().unwrap().is_none());
+            other.page().evaluate("1 + 1").await.unwrap();
+        }
+        other.close().await;
     }
 
     #[tokio::test]
@@ -889,18 +925,18 @@ mod tests {
         let mut session = BrowserSession::launch_page("about:blank", false)
             .await
             .unwrap();
-        let profile = session.profile_dir.as_ref().unwrap().path().to_owned();
+        let profile = session.process.profile_path();
         let deadline = Instant::now() + Duration::from_secs(2);
         let result = timeout(
             Duration::from_secs(8),
-            open_authorization_page(&mut session.browser, &url, deadline),
+            open_authorization_page(&mut session.process, &mut session.browser, &url, deadline),
         )
         .await
         .unwrap();
         let error = result.expect_err("authorization must time out");
         assert!(error.to_string().contains("initialization timed out"));
         assert!(!format!("{error:#}").contains("private-fixture"));
-        assert!(session.browser.try_wait().unwrap().is_some());
+        assert!(session.process.child().try_wait().unwrap().is_some());
         drop(session);
         assert!(!profile.exists());
     }
@@ -912,11 +948,11 @@ mod tests {
             .await
             .unwrap();
         session.drivers.shutdown().await;
-        assert!(session.browser.try_wait().unwrap().is_none());
-        timeout(CLOSE_TIMEOUT + KILL_TIMEOUT, session.close())
+        assert!(session.process.child().try_wait().unwrap().is_none());
+        timeout(CLOSE_TIMEOUT + process::KILL_TIMEOUT, session.close())
             .await
             .unwrap();
-        assert!(session.browser.try_wait().unwrap().is_some());
+        assert!(session.process.child().try_wait().unwrap().is_some());
     }
 
     #[tokio::test]
@@ -1119,7 +1155,7 @@ mod tests {
         let mut previous_profile = None;
         for account in ["first", "second"] {
             let mut session = BrowserSession::launch_page(&url, false).await.unwrap();
-            let profile = session.profile_dir.as_ref().unwrap().path().to_owned();
+            let profile = session.process.profile_path();
             let state = session
                 .page()
                 .evaluate(format!(
@@ -1134,7 +1170,7 @@ mod tests {
                 ))
                 .await;
             session.close().await;
-            assert!(session.browser.try_wait().unwrap().is_some());
+            assert!(session.process.child().try_wait().unwrap().is_some());
             assert!(!profile.exists());
             assert_ne!(previous_profile.as_ref(), Some(&profile));
             previous_profile = Some(profile);

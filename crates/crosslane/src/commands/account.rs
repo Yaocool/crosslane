@@ -15,7 +15,7 @@ use crosslane_ipc::protocol::{
 };
 use serde::Deserialize;
 
-use crate::client::AdminClient;
+use crate::client::{AdminClient, ProviderLoginCancelled};
 use crate::output::{format_timestamp, print_json, render_table};
 
 mod copilot_input;
@@ -863,16 +863,25 @@ fn print_provider_detail(account: &ProviderAccountSummary) {
     }
 }
 
-#[derive(Debug)]
-struct ProviderLoginCancelled;
-
-impl std::fmt::Display for ProviderLoginCancelled {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("登录已取消")
+/// Install one interrupt listener for the entire import, including the gaps
+/// between rows. Keep polling the operation until in-flight cleanup finishes.
+async fn with_login_interrupt<T>(
+    operation: impl AsyncFnOnce(&tokio_util::sync::CancellationToken) -> Result<T>,
+) -> Result<T> {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let operation = operation(&cancel);
+    tokio::pin!(operation);
+    tokio::select! {
+        biased;
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
+            eprintln!("正在取消 Kiro 登录并清理浏览器…");
+            cancel.cancel();
+            operation.await
+        }
+        result = &mut operation => result,
     }
 }
-
-impl std::error::Error for ProviderLoginCancelled {}
 
 fn print_provider_login(state: &serde_json::Value, provider: &str, json: bool) -> Result<()> {
     if json {
@@ -1786,15 +1795,19 @@ pub async fn run(client: &mut AdminClient, command: AccountCommand, json: bool) 
                 login_timeout_secs: sso.login_timeout_secs,
             };
             if let Some(rows) = batch_rows {
-                kiro_sso::run_batch(
-                    client,
-                    rows,
-                    kiro_sso::BatchOptions {
-                        login,
-                        concurrency: concurrency.unwrap_or(1),
-                        json,
-                    },
-                )
+                with_login_interrupt(async |cancel| {
+                    kiro_sso::run_batch(
+                        client,
+                        rows,
+                        kiro_sso::BatchOptions {
+                            login,
+                            concurrency: concurrency.unwrap_or(1),
+                            json,
+                        },
+                        cancel,
+                    )
+                    .await
+                })
                 .await?;
                 return Ok(());
             }
@@ -1803,7 +1816,10 @@ pub async fn run(client: &mut AdminClient, command: AccountCommand, json: bool) 
             }
             let email = email.ok_or_else(|| anyhow!("单账号登录需提供 --email"))?;
             let password = read_password_line().await?;
-            let result = kiro_sso::add(client, &email, &password, login).await?;
+            let result = with_login_interrupt(async |cancel| {
+                kiro_sso::add(client, &email, &password, login, cancel).await
+            })
+            .await?;
             if json {
                 print_json(&result)?;
             } else {

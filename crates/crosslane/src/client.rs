@@ -5,10 +5,22 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use crosslane_core::config::SsoConfig;
-use crosslane_ipc::protocol::{decode_line, encode_line, method, Request, Response};
+use crosslane_ipc::protocol::{decode_line, encode_line, method, Request, Response, RpcError};
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use tokio::net::{unix::OwnedWriteHalf, UnixStream};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug)]
+pub(crate) struct ProviderLoginCancelled;
+
+impl std::fmt::Display for ProviderLoginCancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("登录已取消")
+    }
+}
+
+impl std::error::Error for ProviderLoginCancelled {}
 
 /// 管理面客户端。
 pub struct AdminClient {
@@ -60,12 +72,19 @@ impl AdminClient {
         params: serde_json::Value,
         response_timeout: Duration,
     ) -> Result<T> {
-        match self
+        let response = self
             .response_with_timeout(method, params, response_timeout)
-            .await?
-        {
+            .await?;
+        Self::decode_result(response)
+    }
+
+    fn decode_result<T: DeserializeOwned>(response: Response) -> Result<T> {
+        match response {
             Response::Ok { result, .. } => {
                 serde_json::from_value(result).context("解析响应结果失败")
+            }
+            Response::Err { error, .. } if error.code == RpcError::LOGIN_CANCELLED => {
+                Err(ProviderLoginCancelled.into())
             }
             Response::Err { error, .. } => {
                 Err(anyhow!("服务端返回错误 {}: {}", error.code, error.message))
@@ -79,6 +98,32 @@ impl AdminClient {
         params: serde_json::Value,
         response_timeout: Duration,
     ) -> Result<Response> {
+        Ok(self
+            .request(method, params, response_timeout, None)
+            .await?
+            .0)
+    }
+
+    /// A Kiro login owns a dedicated socket. Keep the write end alive while
+    /// polling a device grant, so process death also cancels the remote work.
+    pub(crate) async fn login<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<(T, OwnedWriteHalf)> {
+        let (response, owner) = self.request(method, params, timeout, Some(cancel)).await?;
+        Ok((Self::decode_result(response)?, owner))
+    }
+
+    async fn request(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        response_timeout: Duration,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(Response, OwnedWriteHalf)> {
         let id = self.next_id;
         self.next_id += 1;
         let connected =
@@ -92,7 +137,13 @@ impl AdminClient {
             )
         })?;
         let (read_half, mut write_half) = stream.into_split();
-        let line = encode_line(&Request::new(id, method, params))?;
+        let mut request = Request::new(id, method, params);
+        request.cancel_on_disconnect = cancel.is_some();
+        let line = encode_line(&request)?;
+        drop(request);
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ProviderLoginCancelled.into());
+        }
         tokio::time::timeout(Duration::from_secs(5), async {
             write_half.write_all(line.as_bytes()).await?;
             write_half.flush().await
@@ -101,18 +152,37 @@ impl AdminClient {
         .context("发送管理请求超时（5 秒）")?
         .context("发送请求失败")?;
 
+        drop(line);
         let mut lines = BufReader::new(read_half).lines();
-        let raw = tokio::time::timeout(response_timeout, lines.next_line())
-            .await
-            .with_context(|| {
-                format!(
-                    "等待 {method} 响应超时（{} 秒）",
-                    response_timeout.as_secs()
-                )
-            })?
-            .context("读取响应失败")?
-            .ok_or_else(|| anyhow!("服务端在响应前关闭了连接"))?;
-        Ok(decode_line::<Response>(&raw)?)
+        let receive = lines.next_line();
+        tokio::pin!(receive);
+        let timed_out = || {
+            format!(
+                "等待 {method} 响应超时（{} 秒）",
+                response_timeout.as_secs()
+            )
+        };
+        let raw = if let Some(cancel) = cancel {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    // The peer may already have committed, replied and closed.
+                    // Always drain the reply, with its own cleanup deadline.
+                    let _ = write_half.shutdown().await;
+                    tokio::time::timeout(Duration::from_secs(20), receive)
+                        .await.context("未能确认 daemon 已完成登录清理")?
+                }
+                result = tokio::time::timeout(response_timeout, &mut receive) =>
+                    result.with_context(timed_out)?,
+            }
+        } else {
+            tokio::time::timeout(response_timeout, receive)
+                .await
+                .with_context(timed_out)?
+        }
+        .context("读取响应失败")?
+        .ok_or_else(|| anyhow!("服务端在响应前关闭了连接"))?;
+        Ok((decode_line::<Response>(&raw)?, write_half))
     }
 }
 

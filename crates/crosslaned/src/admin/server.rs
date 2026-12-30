@@ -10,7 +10,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
 
-use crate::admin::handlers::dispatch;
+use crate::admin::handlers::{dispatch, owned_login};
 use crate::state::AppState;
 
 /// 启动管理面监听，直到 shutdown 触发。
@@ -69,7 +69,7 @@ fn restrict_socket_permissions(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn handle_connection(state: Arc<AppState>, stream: UnixStream) -> Result<()> {
+pub(super) async fn handle_connection(state: Arc<AppState>, stream: UnixStream) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
 
@@ -77,7 +77,33 @@ async fn handle_connection(state: Arc<AppState>, stream: UnixStream) -> Result<(
         if line.trim().is_empty() {
             continue;
         }
-        let response = match decode_line::<Request>(&line) {
+        let decoded = decode_line::<Request>(&line);
+        // Device ownership can outlive the start request by several minutes.
+        // Do not retain its raw credentials while waiting for disconnect.
+        drop(line);
+        let response = match decoded {
+            Ok(request) if request.cancel_on_disconnect => {
+                // A half-close requests cancellation while still allowing a reply.
+                let (response, login) = owned_login(&state, request, lines.next_line()).await;
+                let sent = async {
+                    let encoded = encode_line(&response)?;
+                    write_half.write_all(encoded.as_bytes()).await?;
+                    Ok(())
+                }
+                .await;
+                if let Some(login) = login {
+                    // Only a device grant outlives the initial response. Polls
+                    // and explicit cancellation arrive via separate sockets.
+                    if sent.is_ok() {
+                        tokio::select! {
+                            _ = login.finished.cancelled() => return Ok(()),
+                            _ = lines.next_line() => {}
+                        }
+                    }
+                    login.cancel().await;
+                }
+                return sent;
+            }
             Ok(request) => dispatch(&state, request).await,
             Err(decode_error) => Response::err(0, RpcError::bad_params(decode_error.to_string())),
         };
