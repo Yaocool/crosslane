@@ -2148,7 +2148,7 @@ impl KiroClient {
                 .or(native_default),
             EndpointPurpose::Models,
         );
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut budget = catalog_rate::CatalogBudget::new();
         let mut last_error = None;
         'endpoints: for key in order {
             let endpoint = EndpointDefinition::for_account(key, &self.overrides, account)?;
@@ -2157,6 +2157,7 @@ impl KiroClient {
             let mut seen_tokens = std::collections::HashSet::new();
             for page in 0..MAX_DISCOVERY_PAGES {
                 let request = if key == EndpointKey::Runtime {
+                    let deadline = budget.deadline;
                     let profile =
                         match tokio::time::timeout_at(deadline, self.resolve_profile_arn(account))
                             .await
@@ -2222,17 +2223,11 @@ impl KiroClient {
                         &self.upstream,
                     )?)
                 };
-                let _permit =
-                    tokio::time::timeout_at(deadline, self.catalog_rate.acquire(&self.short_slots))
-                        .await
-                        .map_err(|_| KiroError {
-                            status: None,
-                            endpoint: endpoint.name.into(),
-                            message:
-                                "ListAvailableModels timed out waiting for a short-request slot"
-                                    .into(),
-                        })?
-                        .map_err(build_error)?;
+                let _permit = self
+                    .catalog_rate
+                    .acquire(&self.short_slots, &mut budget, endpoint.name)
+                    .await?;
+                let deadline = budget.deadline;
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 let response = match tokio::time::timeout_at(
                     deadline,

@@ -4,11 +4,48 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::{AcquireError, Mutex as AsyncMutex, MutexGuard, OwnedSemaphorePermit, Semaphore};
-use tokio::time::Instant;
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::time::{timeout, timeout_at, Instant};
+
+use super::{build_error, KiroError};
 
 const WAVE: Duration = Duration::from_secs(10);
 const RECOVERY: Duration = Duration::from_secs(30);
+
+/// One budget across all pages and endpoints. At 1 page/s a single wave
+/// of 20 callers can take longer to pace than the entire network timeout.
+pub(super) struct CatalogBudget {
+    pub(super) deadline: Instant,
+    pacing_left: Duration,
+}
+
+impl CatalogBudget {
+    pub(super) fn new() -> Self {
+        Self {
+            deadline: Instant::now() + Duration::from_secs(15),
+            pacing_left: Duration::from_secs(60),
+        }
+    }
+
+    async fn pace<F: std::future::Future>(
+        &mut self,
+        wait: F,
+        endpoint: &str,
+    ) -> Result<F::Output, KiroError> {
+        let start = Instant::now();
+        let result = timeout(self.pacing_left, wait)
+            .await
+            .map_err(|_| KiroError {
+                status: None,
+                endpoint: endpoint.into(),
+                message: "ListAvailableModels timed out waiting for the catalog rate limit".into(),
+            })?;
+        let elapsed = start.elapsed().min(self.pacing_left);
+        self.deadline += elapsed;
+        self.pacing_left -= elapsed;
+        Ok(result)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct CatalogRate {
@@ -118,17 +155,27 @@ impl CatalogRate {
     pub(super) async fn acquire(
         &self,
         slots: &Arc<Semaphore>,
-    ) -> Result<OwnedSemaphorePermit, AcquireError> {
-        let _turn = self.turn().await;
+        budget: &mut CatalogBudget,
+        endpoint: &str,
+    ) -> Result<OwnedSemaphorePermit, KiroError> {
+        let _turn = budget.pace(self.turn(), endpoint).await?;
         // Never hold the clock or reserve future starts while waiting.
         // Recheck after admission in case a waiter had to bypass the queue.
         loop {
             let next = self.state().next(Instant::now());
             if let Some(at) = next {
-                tokio::time::sleep_until(at).await;
+                budget.pace(tokio::time::sleep_until(at), endpoint).await?;
                 continue;
             }
-            let permit = Arc::clone(slots).acquire_owned().await?;
+            let permit = timeout_at(budget.deadline, Arc::clone(slots).acquire_owned())
+                .await
+                .map_err(|_| KiroError {
+                    status: None,
+                    endpoint: endpoint.into(),
+                    message: "ListAvailableModels timed out waiting for a short-request slot"
+                        .into(),
+                })?
+                .map_err(build_error)?;
             let mut rate = self.state();
             let now = Instant::now();
             if rate.next(now).is_none() {
@@ -142,6 +189,62 @@ impl CatalogRate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn page(gate: &CatalogRate, slots: &Arc<Semaphore>) -> OwnedSemaphorePermit {
+        gate.acquire(slots, &mut CatalogBudget::new(), "test")
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn all_twenty_queued_catalogs_keep_their_network_budget() {
+        let gate = CatalogRate::default();
+        gate.configure(40);
+        let slots = Arc::new(Semaphore::new(1));
+        // Scale the clock so the last caller waits over four network timeouts.
+        futures::future::join_all((0..20).map(|_| async {
+            let mut budget = CatalogBudget {
+                deadline: Instant::now() + Duration::from_millis(100),
+                pacing_left: Duration::from_secs(3),
+            };
+            drop(gate.acquire(&slots, &mut budget, "test").await.unwrap());
+            assert!(budget.deadline > Instant::now());
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pacing_can_outlast_the_network_budget_without_resetting_it_per_page() {
+        let gate = CatalogRate::default();
+        gate.configure(1);
+        let slots = Arc::new(Semaphore::new(1));
+        let mut budget = CatalogBudget {
+            deadline: Instant::now() + Duration::from_millis(500),
+            pacing_left: Duration::from_millis(1500),
+        };
+        let start = Instant::now();
+        drop(gate.acquire(&slots, &mut budget, "test").await.unwrap());
+        drop(gate.acquire(&slots, &mut budget, "test").await.unwrap());
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        let remaining = budget.deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero() && remaining <= Duration::from_millis(500));
+        let error = gate.acquire(&slots, &mut budget, "test").await.unwrap_err();
+        assert!(error.message.contains("catalog rate limit"));
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_short_slot_still_uses_the_network_budget() {
+        let gate = CatalogRate::default();
+        let slots = Arc::new(Semaphore::new(0));
+        let mut budget = CatalogBudget {
+            deadline: Instant::now() + Duration::from_millis(20),
+            pacing_left: Duration::from_secs(1),
+        };
+        let error = gate.acquire(&slots, &mut budget, "test").await.unwrap_err();
+        assert!(error.message.contains("short-request slot"));
+        assert!(Instant::now() >= budget.deadline);
+    }
 
     #[test]
     fn isolated_account_does_not_reduce_the_global_rate_and_reload_preserves_backoff() {
@@ -172,7 +275,7 @@ mod tests {
         let gate = CatalogRate::default();
         gate.configure(1);
         let slots = Arc::new(Semaphore::new(8));
-        drop(gate.acquire(&slots).await.unwrap());
+        drop(page(&gate, &slots).await);
         let head = gate.turn().await.unwrap();
         let first = gate.turn();
         let later = gate.turn();
@@ -192,17 +295,17 @@ mod tests {
         gate.configure(20);
         let slots = Arc::new(Semaphore::new(8));
         let start = Instant::now();
-        drop(gate.acquire(&slots).await.unwrap());
-        let suspended = gate.acquire(&slots);
+        drop(page(&gate, &slots).await);
+        let suspended = page(&gate, &slots);
         tokio::pin!(suspended);
         assert!(futures::poll!(&mut suspended).is_pending());
         assert_eq!(slots.available_permits(), 8);
-        let (a, b, c) = tokio::join!(
-            gate.acquire(&slots),
-            gate.acquire(&slots),
-            gate.acquire(&slots)
+        let permits = tokio::join!(
+            page(&gate, &slots),
+            page(&gate, &slots),
+            page(&gate, &slots)
         );
-        drop((a.unwrap(), b.unwrap(), c.unwrap()));
+        drop(permits);
         assert!(start.elapsed() >= Duration::from_millis(150));
     }
 }
