@@ -1784,6 +1784,9 @@ struct ModelCacheState {
     superseded_through: u64,
     // Only partial writes newer than the last full scan need individual fences.
     partial: HashMap<String, u64>,
+    // A partial scan can refresh a price without observing the schema.
+    // Remember which scan actually supplied each exact model's controls.
+    schema_scans: HashMap<String, u64>,
 }
 
 /// A timer or admin scan finishing cannot release another caller's list slot.
@@ -1876,6 +1879,7 @@ impl ModelCache {
         let mut state = lock(&self.state);
         state.superseded_through = state.next_scan;
         state.partial.clear();
+        state.schema_scans.clear();
         state.updated_at_ms = None;
     }
 
@@ -1891,6 +1895,17 @@ impl ModelCache {
         if scan <= state.superseded_through {
             return;
         }
+        // Pick the schema independently, as DiscoveredModels does within
+        // one sweep. A slow tail may be its only source, even when a newer
+        // partial sweep has already superseded that model's other metadata.
+        let mut schemas = HashMap::new();
+        for model in &mut models {
+            if let Some(schema) = model.additional_model_request_fields_schema.take() {
+                schemas
+                    .entry(model.model_id.clone())
+                    .or_insert((scan, schema));
+            }
+        }
         if merge {
             models.retain(|model| {
                 let stamp = state
@@ -1903,36 +1918,59 @@ impl ModelCache {
                 *stamp = scan;
                 true
             });
-            if models.is_empty() {
+            if models.is_empty()
+                && !schemas.keys().any(|id| {
+                    state.schema_scans.get(id).is_none_or(|old| *old <= scan)
+                        && state.catalog.exact(id).is_some_and(|m| m.model_id == *id)
+                })
+            {
                 return;
             }
-            // Preserve the first upstream hit for untouched case variants.
-            // Only replace IDs contributed by this scan.
-            let mut previous = Arc::try_unwrap(std::mem::take(&mut state.catalog))
-                .map_or_else(|shared| shared.models.clone(), |owned| owned.models);
-            previous.retain(|model| {
-                state.partial.get(&model.model_id.to_ascii_lowercase()) != Some(&scan)
-            });
-            previous.append(&mut models);
-            models = previous;
         } else {
             state.superseded_through = scan;
             state.partial.retain(|_, stamp| *stamp > scan);
-            if !state.partial.is_empty() {
+        }
+        if merge || !state.partial.is_empty() {
+            let mut previous = Arc::try_unwrap(std::mem::take(&mut state.catalog))
+                .map_or_else(|shared| shared.models.clone(), |owned| owned.models);
+            for model in &mut previous {
+                let Some(&source) = state.schema_scans.get(&model.model_id) else {
+                    continue;
+                };
+                if let Some(schema) = model.additional_model_request_fields_schema.take() {
+                    if source > scan {
+                        schemas.insert(model.model_id.clone(), (source, schema));
+                    } else if merge {
+                        // Missing on a subset is inconclusive. A complete
+                        // replacement, in contrast, can withdraw controls.
+                        schemas
+                            .entry(model.model_id.clone())
+                            .or_insert((source, schema));
+                    }
+                }
+            }
+            if merge {
+                // Only replace IDs contributed by this scan.
+                previous.retain(|model| {
+                    state.partial.get(&model.model_id.to_ascii_lowercase()) != Some(&scan)
+                });
+                previous.append(&mut models);
+                models = previous;
+            } else {
                 let newer = |model: &ModelInfo| {
                     state
                         .partial
                         .contains_key(&model.model_id.to_ascii_lowercase())
                 };
                 models.retain(|model| !newer(model));
-                models.extend(
-                    state
-                        .catalog
-                        .models
-                        .iter()
-                        .filter(|model| newer(model))
-                        .cloned(),
-                );
+                models.extend(previous.into_iter().filter(newer));
+            }
+        }
+        state.schema_scans.clear();
+        for model in &mut models {
+            if let Some((source, schema)) = schemas.remove(&model.model_id) {
+                state.schema_scans.insert(model.model_id.clone(), source);
+                model.additional_model_request_fields_schema = Some(schema);
             }
         }
         state.catalog = Arc::new(ModelCatalog::new(models));
@@ -1981,6 +2019,54 @@ mod tests {
         assert!(cache.begin_refresh().is_none());
         drop(guard);
         assert!(cache.begin_refresh().is_some());
+    }
+
+    #[test]
+    fn overlapping_scans_keep_exact_thinking_controls_and_newer_prices_independently() {
+        const ID: &str = "gpt-5.6-terra";
+        let cache = ModelCache::default();
+        let info = |price, effort: Option<&str>| ModelInfo {
+            model_id: ID.into(),
+            model_name: ID.into(),
+            description: String::new(),
+            rate_multiplier: Some(price),
+            token_limits: None,
+            additional_model_request_fields_schema: effort
+                .map(|effort| serde_json::json!({"effort":effort})),
+        };
+        let check = |price, effort| {
+            let got = cache.resolve(ID).unwrap();
+            assert_eq!(got.rate_multiplier, Some(price));
+            assert_eq!(
+                got.additional_model_request_fields_schema,
+                info(price, effort).additional_model_request_fields_schema
+            );
+        };
+
+        // The managed portion publishes first, then another managed sweep
+        // overtakes the slower accounts that advertise the controls.
+        let full = cache.start_scan();
+        cache.publish(full, vec![info(1., None)], true);
+        cache.publish(cache.start_scan(), vec![info(2., None)], true);
+        cache.publish(full, vec![info(1., Some("high"))], false);
+        check(2., Some("high"));
+        cache.publish(cache.start_scan(), vec![info(3., None)], true);
+        check(3., Some("high"));
+
+        // A full scan can remove a schema, even if a partial scan borrowed
+        // it in the meantime. A more recent real schema always wins.
+        let clear = cache.start_scan();
+        cache.publish(cache.start_scan(), vec![info(4., None)], true);
+        cache.publish(clear, vec![info(1., None)], false);
+        check(4., None);
+        let older = cache.start_scan();
+        cache.publish(cache.start_scan(), vec![info(5., Some("medium"))], true);
+        cache.publish(cache.start_scan(), vec![info(6., None)], true);
+        cache.publish(older, vec![info(1., Some("high"))], false);
+        check(6., Some("medium"));
+        cache.invalidate_scans();
+        cache.publish(cache.start_scan(), vec![info(7., None)], true);
+        check(7., None);
     }
 
     #[test]
