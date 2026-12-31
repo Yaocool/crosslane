@@ -269,7 +269,9 @@ fn dated_version_suffix(requested: &str, catalog_id: &str) -> bool {
         .and_then(|suffix| suffix.strip_prefix('-'))
         .is_some_and(|suffix| {
             suffix.starts_with('v')
-                || (suffix.len() >= 8 && suffix[..8].chars().all(|ch| ch.is_ascii_digit()))
+                || suffix
+                    .get(..8)
+                    .is_some_and(|date| date.bytes().all(|b| b.is_ascii_digit()))
         })
 }
 
@@ -392,6 +394,13 @@ mod tests {
                 Some(SubscriptionKind::Free),
                 model
             ));
+        }
+    }
+
+    #[test]
+    fn cold_start_rejects_non_ascii_date_suffixes() {
+        for model in ["claude-sonnet-4-2026123日", "auto-测试日期"] {
+            assert!(!static_subscription_can_serve(None, model));
         }
     }
 
