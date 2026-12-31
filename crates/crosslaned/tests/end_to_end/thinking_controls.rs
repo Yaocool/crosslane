@@ -498,30 +498,46 @@ fn mapped_gpt_request(route: &str, case: &str, stream: bool) -> Value {
 }
 
 #[tokio::test]
-async fn mapped_terra_count_tokens_includes_the_hint_only_for_ordinary_generation() {
+async fn direct_and_mapped_terra_count_tokens_include_the_hint_only_for_ordinary_generation() {
     let _http_guard = HTTP_TEST_LOCK.lock().await;
     let mock = MockServer::start().await;
     let (daemon, port) = mapped_terra(&mock).await;
     let client = reqwest::Client::new();
-    for (prompt, compaction) in [
+    let prompts = [
         ("Please summarize this conversation.", false),
-        ("Your task is to create a detailed summary of the conversation so far, preserving requirements. Return <summary>...</summary>.", true),
-    ] {
-        let mut counts = Vec::new();
-        for mode in ["disabled", "adaptive"] {
-            let request = json!({"model":CLIENT_MODEL, "max_tokens":8192,
+        (
+            concat!(
+                "Your task is to create a detailed summary of the conversation so far, ",
+                "preserving requirements. Return <summary>...</summary>."
+            ),
+            true,
+        ),
+    ];
+    for model in [CLIENT_MODEL, TERRA] {
+        for (prompt, compaction) in prompts {
+            let mut counts = Vec::new();
+            for mode in ["disabled", "adaptive"] {
+                let request = json!({"model":model, "max_tokens":8192,
                 "messages":[{"role":"user","content":prompt}],
                 "thinking":{"type":mode}});
-            let response = post_thinking_request(&client, &daemon, port, "messages/count_tokens", &request).await;
-            let status = response.status();
-            let body: Value = response.json().await.unwrap();
-            assert_eq!(status, 200, "{body}");
-            counts.push(body["input_tokens"].as_u64().unwrap());
-        }
-        if compaction {
-            assert_eq!(counts[0], counts[1], "{prompt}");
-        } else {
-            assert!(counts[1] > counts[0], "{prompt}: {counts:?}");
+                let response = post_thinking_request(
+                    &client,
+                    &daemon,
+                    port,
+                    "messages/count_tokens",
+                    &request,
+                )
+                .await;
+                let status = response.status();
+                let body: Value = response.json().await.unwrap();
+                assert_eq!(status, 200, "{body}");
+                counts.push(body["input_tokens"].as_u64().unwrap());
+            }
+            if compaction {
+                assert_eq!(counts[0], counts[1], "{prompt}");
+            } else {
+                assert!(counts[1] > counts[0], "{model} {prompt}: {counts:?}");
+            }
         }
     }
     daemon.stop().await;
@@ -543,7 +559,9 @@ async fn terra_messages(daemon: &Daemon, port: u16, request: &Value, status: u16
     let actual = response.status();
     let body = response.text().await.unwrap();
     assert_eq!(actual, status, "{body}");
-    assert!(!body.to_ascii_lowercase().contains(TERRA), "{body}");
+    if request["model"] != TERRA {
+        assert!(!body.to_ascii_lowercase().contains(TERRA), "{body}");
+    }
     assert!(!body.contains("claude-to-terra"), "{body}");
     body
 }
@@ -970,7 +988,7 @@ fn answer_with_late_marker() -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn mapped_terra_thinking_uses_a_public_summary_when_native_text_is_missing() {
+async fn direct_and_mapped_terra_thinking_use_a_public_summary_when_native_text_is_missing() {
     let _http_guard = HTTP_TEST_LOCK.lock().await;
     let mock = MockServer::start().await;
     let (daemon, port) = mapped_terra(&mock).await;
@@ -981,11 +999,11 @@ async fn mapped_terra_thinking_uses_a_public_summary_when_native_text_is_missing
             let current = &wire["conversationState"]["currentMessage"]["userInputMessage"];
             assert_eq!(current["modelId"], TERRA);
             let prompt = current["content"].as_str().unwrap();
-            assert_eq!(prompt.matches("<thinking>").count(), 1);
             assert_eq!(
                 wire["additionalModelRequestFields"],
                 json!({"reasoning":{"effort":"high"}})
             );
+            assert_eq!(prompt.matches("<thinking>").count(), 1);
             let mut frames = Vec::new();
             if prompt.ends_with("dots") {
                 for part in [".", ".."] {
@@ -1030,9 +1048,16 @@ async fn mapped_terra_thinking_uses_a_public_summary_when_native_text_is_missing
                 .insert_header("content-type", "application/vnd.amazon.eventstream")
                 .set_body_bytes(frames)
         })
-        .expect(12)
+        .expect(24)
         .mount(&mock)
         .await;
+    for model in [CLIENT_MODEL, TERRA] {
+        check_terra_summary(&daemon, port, model).await;
+    }
+    daemon.stop().await;
+}
+
+async fn check_terra_summary(daemon: &Daemon, port: u16, model: &str) {
     for stream in [false, true] {
         for kind in [
             "late",
@@ -1043,11 +1068,11 @@ async fn mapped_terra_thinking_uses_a_public_summary_when_native_text_is_missing
             "signed-then-native",
         ] {
             let request = json!({
-                "model":CLIENT_MODEL,"max_tokens":8192,"stream":stream,
+                "model":model,"max_tokens":8192,"stream":stream,
                 "thinking":{"type":"adaptive","display":"updates"},
                 "messages":[{"role":"user","content":kind}]
             });
-            let body = terra_messages(&daemon, port, &request, 200).await;
+            let body = terra_messages(daemon, port, &request, 200).await;
             assert!(
                 !body.contains("<thinking>")
                     && !body.contains("</thinking>")
@@ -1068,6 +1093,11 @@ async fn mapped_terra_thinking_uses_a_public_summary_when_native_text_is_missing
                     .filter_map(|line| line.strip_prefix("data: "))
                     .map(|data| serde_json::from_str(data).unwrap())
                     .collect();
+                let start = events
+                    .iter()
+                    .find(|event| event["type"] == "message_start")
+                    .unwrap();
+                assert_eq!(start["message"]["model"], model);
                 let deltas = |field: &str| {
                     events
                         .iter()
@@ -1099,6 +1129,7 @@ async fn mapped_terra_thinking_uses_a_public_summary_when_native_text_is_missing
                 assert!(body.contains("event: message_stop"));
             } else {
                 let reply: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(reply["model"], model);
                 let blocks = reply["content"].as_array().unwrap();
                 assert_eq!(
                     blocks[0],
@@ -1112,12 +1143,21 @@ async fn mapped_terra_thinking_uses_a_public_summary_when_native_text_is_missing
             }
         }
     }
-    daemon.stop().await;
 }
 
 #[tokio::test]
 #[ignore = "requires CROSSLANE_CLAUDE_CODE_BIN with --bare and --output-format stream-json"]
 async fn real_claude_code_keeps_the_mapped_summary_as_the_last_thinking_block() {
+    check_claude_code_summary(CLIENT_MODEL).await;
+}
+
+#[tokio::test]
+#[ignore = "requires CROSSLANE_CLAUDE_CODE_BIN with --bare and --output-format stream-json"]
+async fn real_claude_code_keeps_the_direct_gpt_summary_as_the_last_thinking_block() {
+    check_claude_code_summary(TERRA).await;
+}
+
+async fn check_claude_code_summary(model: &str) {
     let _guard = HTTP_TEST_LOCK.lock().await;
     let cli = std::env::var("CROSSLANE_CLAUDE_CODE_BIN").unwrap();
     let isolated = tempfile::tempdir().unwrap();
@@ -1152,7 +1192,7 @@ async fn real_claude_code_keeps_the_mapped_summary_as_the_last_thinking_block() 
             "--bare",
             "-p",
             "--model",
-            CLIENT_MODEL,
+            model,
             "--setting-sources",
             "",
             "--tools",
@@ -1175,6 +1215,22 @@ async fn real_claude_code_keeps_the_mapped_summary_as_the_last_thinking_block() 
         .unwrap();
     daemon.stop().await;
     assert!(output.status.success());
+    let calls = mock.received_requests().await.unwrap();
+    let call = calls
+        .iter()
+        .find(|r| r.url.path() == "/generateAssistantResponse")
+        .unwrap();
+    let wire: Value = call.body_json().unwrap();
+    let input = &wire["conversationState"]["currentMessage"]["userInputMessage"];
+    assert_eq!(input["modelId"], TERRA);
+    assert!(
+        wire["additionalModelRequestFields"]["reasoning"]["effort"].is_string(),
+        "{model}"
+    );
+    assert!(
+        input["content"].as_str().unwrap().contains("<thinking>"),
+        "{model}"
+    );
     let events: Vec<Value> = output
         .stdout
         .split(|b| *b == b'\n')

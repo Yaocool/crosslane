@@ -1,4 +1,4 @@
-//! Interpret only the leading public summary requested for a Claude-to-GPT
+//! Interpret only the leading public summary requested for a Kiro GPT
 //! Messages turn. Later XML and Markdown examples are part of the answer.
 
 use super::{KiroEvent, THINKING_END_TAG, THINKING_START_TAG};

@@ -283,7 +283,7 @@ pub struct ModelRequestIntent {
     #[cfg(feature = "crs")]
     pub crs_tool_choice_none: bool,
     /// The original request used Anthropic Messages. Used for Claude tool
-    /// termination in CRS and for model-mapped summaries in both builds.
+    /// termination in CRS and for GPT public summaries in both builds.
     pub crs_native_messages: bool,
     /// Tool-free summary generation needs native completion/refusal metadata too.
     #[cfg(feature = "crs")]
@@ -416,8 +416,9 @@ impl KiroPayload {
             == Some("omitted")
     }
 
-    /// The actual attempt's thinking enablement is checked separately. A
-    /// retry can change targets after the initial request has been translated.
+    /// Direct GPT and Claude-to-GPT Messages both need a public summary
+    /// when native reasoning has no readable text. Check the actual target
+    /// on each attempt. Thinking enablement is checked separately.
     pub fn mapped_summary_requested(&self) -> bool {
         let Some(intent) = &self.model_request_intent else {
             return false;
@@ -439,7 +440,8 @@ impl KiroPayload {
             .current_message
             .user_input_message
             .model_id;
-        crosslane_core::model_policy::model_key(source).starts_with("claude-")
+        let source = crosslane_core::model_policy::model_key(source);
+        (source.starts_with("claude-") || source.starts_with("gpt-"))
             && target
                 .get(..4)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("gpt-"))

@@ -86,7 +86,7 @@ fail_closed = true
 会将映射和解析后的 Kiro 模型 ID 替换为请求的模型 ID。内部诊断保留实际路由信息。
 Crosslane 按实际使用的 Kiro 模型选择推理参数。目标 Claude 模型支持摘要展示时，
 Claude Code 的 `thinking.display: "updates"` 会映射为 `summarized`。
-映射到 GPT-5.6 Terra 时，Kiro 声明的是[推理强度](https://kiro.dev/docs/models/effort/)。
+使用 GPT-5.6 Terra 时，Kiro 声明的是[推理强度](https://kiro.dev/docs/models/effort/)。
 自适应思考默认转换为 `reasoning.effort: "high"`。提高强度并不保证返回可读摘要。
 
 开启思考时，Crosslane 将上游的摘要文字放入 `thinking` 块或 SSE `thinking_delta` 事件。
@@ -97,15 +97,17 @@ Claude Code 的 `thinking.display: "updates"` 会映射为 `summarized`。
 工具调用触发续轮时，Messages 会按轮次分别返回摘要、签名和脱敏块。
 如果上游摘要为空或只有省略号，无法从签名或不透明数据中还原摘要。
 
-当 Messages 请求从 Claude 映射到 Kiro GPT 且启用可见思考时，Crosslane 会请模型在
-回答开头用 `<thinking>` 块写一句面向用户的处理思路。它与正文在同一次请求中生成，
+在 `/v1/messages` 中直接指定 Kiro GPT，或将 Claude、GPT 请求映射到 Kiro GPT 时，
+如果启用了可见思考，Crosslane 会请模型在回答开头用 `<thinking>` 块写一句
+面向用户的处理思路。它与正文在同一次请求中生成，
 共用输出预算。原生摘要为空或仅有 `...`、`…` 时，这句话会作为一个无签名思考块返回。
 被替换的占位符所带的签名也会一并忽略，即使签名晚于正文到达，JSON 和 SSE
 都不会为它追加空思考块。
 已经收到的可读原生摘要优先。后到的可读原生摘要保留自己的签名。
 两种情况下都会从正文移除开头的完整摘要块，
 保留其他正文和后文的标签示例。模型没有按要求输出时保留原响应。
-直连 GPT、目标为 Claude、上下文压缩、隐藏或禁用思考的请求都不会追加这段指令。
+Chat Completions、Responses、目标为 Claude 的请求和上下文压缩都不会追加这段指令。
+未开启思考、隐藏摘要或目标不支持推理参数时也会跳过。
 本地 `/v1/messages/count_tokens` 估算也遵循相同规则。
 
 GPT 请求映射到 Kiro Claude 时，Crosslane 使用原生摘要。每次请求或重试都会先解析别名，

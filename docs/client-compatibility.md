@@ -121,8 +121,8 @@ generation keeps its own summary, signature and redacted blocks in Messages.
 An empty or ellipsis-only upstream summary cannot be expanded from the
 signature or opaque data.
 
-For Messages requests mapped from a Claude model to a Kiro GPT model with
-visible thinking enabled, Crosslane also asks for a one-sentence public
+When a Messages request selects Kiro GPT directly or maps a Claude or GPT
+model to Kiro GPT with visible thinking enabled, Crosslane asks for a one-sentence public
 overview in a leading `<thinking>` block. This uses the same generation and
 shares its output budget. If native text is absent or just `...` or `…`, the
 proxy returns the overview in a single unsigned thinking block. A signature
@@ -132,8 +132,9 @@ Native text already received takes precedence. If readable native text
 arrives later, it keeps its own signature. The proxy removes the complete
 leading block from the answer in both cases. It leaves ordinary text and
 later tag examples alone. If the model skips the requested block, Crosslane
-preserves the original response. Direct GPT requests, native Claude targets,
-compaction requests and hidden or disabled thinking skip the extra instruction.
+preserves the original response. Chat Completions, Responses, native Claude
+targets and compaction requests skip the extra instruction. Crosslane also
+skips it if thinking is off, the summary is hidden or the target lacks reasoning controls.
 The local `/v1/messages/count_tokens` estimate follows the same rule.
 
 For GPT requests mapped to Kiro Claude, Crosslane uses the native summary.

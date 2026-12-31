@@ -62,7 +62,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn tagged_summary_is_specific_to_enabled_mapped_messages_and_never_accumulates() {
+    fn tagged_summary_is_specific_to_visible_gpt_messages_and_never_accumulates() {
         let request = serde_json::from_value(json!({
             "model":"claude-opus-5-6","max_tokens":4096,
             "thinking":{"type":"adaptive"},
@@ -101,19 +101,31 @@ mod tests {
             .current_message
             .user_input_message
             .model_id = request.model.clone();
-        let mut direct = base.clone();
-        direct
-            .model_request_intent
-            .as_mut()
-            .unwrap()
-            .requested_model = "gpt-5.6-terra".into();
-        let mut openai = base.clone();
+        let with_source = |model: &str| {
+            let mut payload = base.clone();
+            payload
+                .model_request_intent
+                .as_mut()
+                .unwrap()
+                .requested_model = model.into();
+            payload
+        };
+        let direct = with_source("gpt-5.6-terra");
+        assert_eq!(content(&prepare(&direct)), content(&prepared));
+        assert_eq!(content(&prepare(&prepare(&direct))), content(&prepared));
+        let qualified = with_source("kiro/GPT-5.6-TERRA");
+        assert_eq!(content(&prepare(&qualified)), content(&prepared));
+        let mapped_gpt = with_source("gpt-5.6-sol");
+        assert_eq!(content(&prepare(&mapped_gpt)), content(&prepared));
+
+        let unrelated = with_source("auto");
+        let mut openai = direct.clone();
         openai
             .model_request_intent
             .as_mut()
             .unwrap()
             .crs_native_messages = false;
-        let mut omitted = base.clone();
+        let mut omitted = direct.clone();
         omitted
             .model_request_intent
             .as_mut()
@@ -122,9 +134,22 @@ mod tests {
             .as_mut()
             .unwrap()
             .display = Some("omitted".into());
-        let mut compaction = base;
+        let mut unrequested = direct.clone();
+        unrequested.model_request_intent.as_mut().unwrap().thinking = None;
+        let mut unsupported = direct.clone();
+        crate::model::apply_adaptive_thinking(&mut unsupported, None, true);
+        let mut compaction = direct;
         compaction.restore_summary_secrets = true;
-        for mut payload in [denied, native, direct, openai, omitted, compaction] {
+        for mut payload in [
+            denied,
+            native,
+            unrelated,
+            openai,
+            omitted,
+            unrequested,
+            unsupported,
+            compaction,
+        ] {
             assert_eq!(content(&prepare(&payload)), "first");
             // A client can quote the instruction itself in an ordinary request.
             payload
