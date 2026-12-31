@@ -352,6 +352,7 @@ impl Fixture {
             .await
             .unwrap()
             .iter()
+            .filter(|r| r.url.path() == "/generateAssistantResponse")
             .map(|r| {
                 let body: Value = serde_json::from_slice(&r.body).unwrap();
                 body.pointer("/conversationState/currentMessage/userInputMessage/modelId")

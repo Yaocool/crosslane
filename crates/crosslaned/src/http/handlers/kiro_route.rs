@@ -96,13 +96,38 @@ pub(super) fn classify(
     };
     let can_reselect = !class.is_empty()
         && key.is_some_and(|key| {
+            // Keep the original envelope for an unsent transfer even when
+            // only the mapped Claude primary is on the capacity allowlist.
+            // Inspect selectable branches without drawing a weighted target.
+            let source = &provider.upstream_model;
+            let mapping = std::cell::LazyCell::new(|| {
+                let context = ModelMappingContext {
+                    provider_id: "kiro",
+                    service_id: Some(&service.service.id),
+                    api_key_id: Some(&key.id),
+                    remaining_percent: None,
+                };
+                first_routing_mapping(source, &config, context, true, true)
+                    .map(|index| &config.model_mapping[index])
+                    .filter(|map| crosslane_translate::model::maps_claude(map, source))
+            });
+            let covers_primary = |rule: &FailoverConfig| {
+                let covered =
+                    |id: &str| crosslane_kiro::catalog::failover_source(rule, id).is_some();
+                covered(source)
+                    || rule.automatic
+                        && mapping.is_some_and(|map| {
+                            crosslane_translate::model::selectable_targets(map)
+                                .map(local_model)
+                                .any(covered)
+                        })
+            };
             policy.claude.failover.iter().any(|rule| {
                 rule.enabled
                     && rule.partial.allows_request_class(&class)
                     && rule.service_ids.contains(&service.service.id)
                     && rule.api_key_ids.contains(&key.id)
-                    && crosslane_kiro::catalog::failover_source(rule, &provider.upstream_model)
-                        .is_some()
+                    && covers_primary(rule)
                     && (!rule.automatic
                         || service
                             .app

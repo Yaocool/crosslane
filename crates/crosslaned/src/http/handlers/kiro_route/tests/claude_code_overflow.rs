@@ -106,12 +106,13 @@ async fn hold_claude(mut config: Config, enabled: bool, status: u16) -> (Fixture
             .request_classes
             .push("claude_code".into());
     }
+    let failover = policy.claude.failover.first().map(|rule| rule.name.clone());
     let fixture = Fixture::with_source(config, status, false).await;
     let route = RouteRequest {
         service: SERVICE.into(),
         key: KEY.into(),
         source: SOURCE.into(),
-        failover: Some("backup".into()),
+        failover,
         ..Default::default()
     };
     let ids = HashSet::from(["source".into(), "acc_route".into()]);
@@ -126,14 +127,13 @@ async fn hold_claude(mut config: Config, enabled: bool, status: u16) -> (Fixture
     (fixture, lease)
 }
 
-async fn single_connection() -> (Fixture, AccountLease) {
-    let mut config = overflow_settings();
+async fn single_connection(mut config: Config, claude_code: bool) -> (Fixture, AccountLease) {
     config.upstream.pool.stream_max_connections = 1;
     config.upstream.pool.stream_pipelining = 1;
     let queue = &mut config.pool.untagged.as_mut().unwrap().claude.queue;
     queue.wait_ms = 10_000;
     queue.review_after_ms = 10;
-    hold_claude(config, true, 200).await
+    hold_claude(config, claude_code, 200).await
 }
 
 fn refresh_limits(fixture: &Fixture, input: u32, output: u32) {
@@ -213,6 +213,39 @@ async fn check_waiting_transfer(
 }
 
 #[tokio::test]
+async fn mapped_only_capacity_reselects_the_same_primary_if_the_transfer_loses_its_window() {
+    let mut config = capacity_with_legacy_mapping();
+    config.pool.capacity_failover.source_models = vec![SOURCE.into()];
+    config.pool.capacity_failover.target_model = TARGET.into();
+    config.model_mapping[0].target_models = vec![TARGET.into()];
+    config.model_mapping.push(ModelMappingRule {
+        name: "specific".into(),
+        source_models: vec!["claude-opus*".into()],
+        target_models: vec![SOURCE.into()],
+        ..Default::default()
+    });
+    for (path, body) in [
+        ("/v1/messages", prompt("claude-opus-5")),
+        ("/v1/chat/completions", prompt("claude-opus-5")),
+        (
+            "/v1/responses",
+            json!({"model":"claude-opus-5","input":"hello","store":false,"max_output_tokens":32}),
+        ),
+    ] {
+        let (fixture, source) = single_connection(config.clone(), false).await;
+        check_waiting_transfer(
+            &fixture,
+            source,
+            path,
+            body,
+            || refresh_limits(&fixture, 65_536, 16),
+            SOURCE,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn waiting_transfer_rechecks_target_limits_before_posting() {
     for (input, output, limit_bytes, expected) in [
         (65_536, 2048, false, TARGET),
@@ -220,7 +253,7 @@ async fn waiting_transfer_rechecks_target_limits_before_posting() {
         (16, 4096, false, SOURCE),
         (65_536, 4096, true, SOURCE),
     ] {
-        let (fixture, source) = single_connection().await;
+        let (fixture, source) = single_connection(overflow_settings(), true).await;
         let (body, smaller_budget) = target_with_extra_controls(&fixture);
         check_waiting_transfer(
             &fixture,
@@ -264,7 +297,7 @@ async fn waiting_transfer_rechecks_openai_limits_and_preserves_omitted_output() 
         ),
         (chat, omitted, 65_536, 16, TARGET),
     ] {
-        let (fixture, source) = single_connection().await;
+        let (fixture, source) = single_connection(overflow_settings(), true).await;
         check_waiting_transfer(
             &fixture,
             source,
