@@ -306,7 +306,7 @@ status 看汇总，list 看账号明细。两者默认按 claude-opus-5 预览�
 默认调度无标签账号，--scope all 包含带标签账号，--tag prod 只选命中该标签的账号。服务和 Key 的授权保持不变。
 默认优先 Claude，容量不足或确认整组缺失时使用 gpt-5.6-terra，恢复后自动回切。
 observe 会退出执行并模拟调度。hold 暂停自动调整，enable 恢复。disable 退回观察并保留已有轮休。
-升级前可用 crosslane config migrate --dry-run 预览缺项。迁移不会自动启用调度。[pool.scheduling] 兼容旧的 [pool.untagged]，二者只配置一组。详见 crosslane guide config。"#,
+升级 crosslane 和 crosslaned 并启动新版服务后，可用 crosslane config migrate --dry-run 预览缺项。迁移不会自动启用调度。[pool.scheduling] 兼容旧的 [pool.untagged]，二者只配置一组。详见 crosslane guide config。"#,
         "model-map" => {
             "模型映射按 priority 从小到大匹配。Kiro/Copilot 都可用 `--provider <ID>` 指定规则范围。add 省略 --provider 时读取 CROSSLANE_PROVIDER，两者均未设置时仅允许 Kiro。edit 保留原有范围，除非显式传入 --provider 或 --clear-providers。source_models 支持 `*`。replace/alias 选首个目标，loadbalance 按 weights 随机。`--below-credits-percent` 仅适用于 Kiro，不能与 Copilot 规则或跨来源目标组合。用 `model-map list/test --provider copilot` 核对 Copilot 映射。跨来源映射另需显式开启 provider 的 allow_cross_provider_fallback。\n\
              服务可以用名称或 ID 指定。用 `crosslane model-map list --service team-api` 查看服务范围内的规则，用 `crosslane model-map list --exclude-service team-api` 查看明确排除它的规则。列表显示当前服务名称，--json 同时保留 ID。\n\
@@ -333,14 +333,14 @@ observe 会退出执行并模拟调度。hold 暂停自动调整，enable 恢复
   `config show` 默认脱敏且不显示原文件注释；只有显式使用 `--show-secrets` 才输出完整原文或生效配置。
 
 升级后补齐配置
-  1. 先升级并启动 crosslaned，用 `crosslane config path` 核对服务使用的文件。
-  2. 用 `crosslane config migrate --dry-run` 预览待补齐的默认字段和注释模板。预览不写文件、不备份、不重载。
+  1. 升级 crosslane 和 crosslaned 并启动新版服务，用 `crosslane config path` 核对服务使用的文件。
+  2. 用 `crosslane config migrate --dry-run` 预览全局配置、已有资源和手写分流规则中待补齐的默认字段。预览不写文件、不备份、不重载。
   3. 用 `crosslane config migrate` 执行。服务保留已有设置，核对磁盘和运行配置，有变化时备份原文件、写入并更新配置快照。未生效的磁盘编辑需要先单独处理。迁移不会重启服务。
   4. 再运行 `crosslane --json config migrate --dry-run`，确认 changed 为 false。
 
 JSON 中 changed 为 true 时，预览表示有待写入的变更，执行表示已写入变更。added 仅列出新增字段的完整路径，不显示配置值。backup_file 给出备份路径，needs_restart 列出待重启字段。
 
-scheduling_reference_added 表示是否追加账号调度示例注释。补齐 pool.capacity_failover 时，capacity_reference_added 为 true，新增字段计入 added。迁移不会自动启用调度。
+未配置账号调度时仅补齐或更新注释示例，scheduling_reference_added 表示示例是否变化。迁移不会自动启用调度。补齐容量分流默认配置时，capacity_reference_added 为 true，added 中会列出 pool.capacity_failover.* 字段。旧版服务仅追加容量分流注释时也会返回 true，请以 added 中的字段路径为准。
 
 Kiro Claude 容量分流默认配置可用 `crosslane config show pool --effective` 查看。`crosslane pool scheduling enable` 同时补齐默认配置并执行，优先 Claude，容量不足或整组缺失时转入 gpt-5.6-terra，恢复后自动回切。已有手写分流规则、目标预算或分流预设时沿用原策略。
 

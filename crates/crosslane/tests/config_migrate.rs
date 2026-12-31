@@ -106,7 +106,6 @@ async fn migrate_json_exposes_only_the_typed_summary_and_sends_an_explicit_mode(
 async fn migrate_distinguishes_comment_only_preview_applied_fields_and_no_change() {
     let mut preview = summary(true, true);
     preview["scheduling_reference_added"] = json!(true);
-    preview["capacity_reference_added"] = json!(true);
     let output = invoke(
         &["config", "migrate", "--dry-run"],
         true,
@@ -118,8 +117,7 @@ async fn migrate_distinguishes_comment_only_preview_applied_fields_and_no_change
     for hint in [
         "迁移预览",
         "未写入",
-        "将追加账号调度示例，仅为注释，不启用调度",
-        "将追加容量分流默认配置，仅在动态调度执行时生效",
+        "将更新账号调度示例，仅为注释，不启用调度",
     ] {
         assert!(text.contains(hint), "{text}");
     }
@@ -131,7 +129,8 @@ async fn migrate_distinguishes_comment_only_preview_applied_fields_and_no_change
     applied["capacity_reference_added"] = json!(true);
     applied["added"] = json!([
         "sso.login_timeout_secs",
-        "pool.scheduling.rotation.shortage_policy"
+        "pool.scheduling.rotation.shortage_policy",
+        "pool.capacity_failover.source_models"
     ]);
     applied["backup_file"] = json!("/daemon/config.toml.bak");
     applied["needs_restart"] = json!(["admin.socket"]);
@@ -142,15 +141,17 @@ async fn migrate_distinguishes_comment_only_preview_applied_fields_and_no_change
     for hint in [
         "配置已迁移",
         "已追加容量分流默认配置，仅在动态调度执行时生效",
-        "已补齐 2 个字段",
+        "已补齐 3 个字段",
         "sso.login_timeout_secs",
         "pool.scheduling.rotation.shortage_policy",
+        "pool.capacity_failover.source_models",
         "/daemon/config.toml.bak",
         "admin.socket 需重启",
     ] {
         assert!(text.contains(hint), "{text}");
     }
     assert!(!text.contains("账号调度示例"));
+    assert!(!text.contains("升级 crosslaned"));
 
     let output = invoke(
         &["config", "migrate"],
@@ -164,6 +165,31 @@ async fn migrate_distinguishes_comment_only_preview_applied_fields_and_no_change
     assert!(!text.contains("容量分流"));
     assert!(!text.contains("备份"));
     assert!(!text.contains("重载"));
+}
+
+#[tokio::test]
+async fn legacy_capacity_comments_are_not_reported_as_active_settings() {
+    for dry_run in [true, false] {
+        let mut args = vec!["config", "migrate"];
+        let mut reply = summary(dry_run, true);
+        reply["capacity_reference_added"] = json!(true);
+        if dry_run {
+            args.push("--dry-run");
+        } else {
+            reply["backup_file"] = json!("/daemon/config.toml.bak");
+            reply["added"] = json!(["pool.scheduling.claude.failover.0.partial.max_share"]);
+        }
+        let output = invoke(&args, dry_run, Response::ok(1, reply)).await;
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let append = if dry_run { "将追加" } else { "已追加" };
+        assert!(
+            text.contains(&format!("{append}容量分流模板，仅为注释")),
+            "{text}"
+        );
+        assert!(text.contains("升级 crosslaned"), "{text}");
+        assert!(!text.contains("容量分流默认配置"), "{text}");
+    }
 }
 
 #[tokio::test]

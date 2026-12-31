@@ -1062,7 +1062,7 @@ enum ConfigCommand {
     Path,
     /// 升级后补齐各模块缺少的默认字段，保留已有设置。
     #[command(
-        after_help = "由运行中的 crosslaned 迁移其 config.toml。先用 --dry-run 查看新增字段路径和待追加的模板，不显示配置值。缺少账号调度时仅追加注释示例。容量分流写入 [pool.capacity_failover] 默认字段，仅在动态调度执行时生效。执行时有改动才备份并写入文件，同步更新配置快照。不会自动重启服务。\n\n示例：\n  crosslane config migrate --dry-run\n  crosslane --json config migrate --dry-run\n  crosslane config migrate"
+        after_help = "升级 crosslane 和 crosslaned 并启动新版服务后，用 --dry-run 预览服务所用 config.toml 的新增字段路径和注释模板，不显示配置值。迁移补齐全局配置、已有资源和手写分流规则缺少的默认字段，保留已有值。未配置账号调度时仅追加注释示例或补齐已有示例。容量分流写入 [pool.capacity_failover] 默认字段，仅在动态调度执行时生效。执行时有改动才备份并写入文件，同步更新配置快照。不会自动重启服务。\n\n示例：\n  crosslane config migrate --dry-run\n  crosslane --json config migrate --dry-run\n  crosslane config migrate"
     )]
     Migrate {
         /// 仅预览变更，不写入、备份或重载配置。

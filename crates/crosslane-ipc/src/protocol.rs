@@ -1161,7 +1161,7 @@ pub struct ConfigMigrateResult {
     pub backup_file: Option<String>,
     /// 补齐的完整字段路径，注释不计入此列表。
     pub added: Vec<String>,
-    /// 调度参考仅以注释形式追加，不启用调度。
+    /// 调度示例注释已补齐或更新，不启用调度。
     pub scheduling_reference_added: bool,
     /// 已补齐容量分流配置。旧版服务可能仅追加说明或不返回此字段。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

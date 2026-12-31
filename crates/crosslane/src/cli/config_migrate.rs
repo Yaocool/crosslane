@@ -49,10 +49,22 @@ pub(crate) async fn run(client: &mut AdminClient, dry_run: bool, json: bool) -> 
     }
     let append = if dry_run { "将追加" } else { "已追加" };
     if result.scheduling_reference_added {
-        println!("{append}账号调度示例，仅为注释，不启用调度");
+        let action = if dry_run { "将更新" } else { "已更新" };
+        println!("{action}账号调度示例，仅为注释，不启用调度");
     }
     if result.capacity_reference_added {
-        println!("{append}容量分流默认配置，仅在动态调度执行时生效");
+        // v2.7.0 and v2.7.1 set the same flag for a commented template.
+        if result
+            .added
+            .iter()
+            .any(|path| path.starts_with("pool.capacity_failover."))
+        {
+            println!("{append}容量分流默认配置，仅在动态调度执行时生效");
+        } else {
+            println!(
+                "{append}容量分流模板，仅为注释。请升级 crosslaned 并启动新版本后重新预览迁移。"
+            );
+        }
     }
     if let Some(path) = &result.backup_file {
         println!("原配置备份  {path}");
