@@ -51,6 +51,10 @@ pub(super) struct Authority {
     grace_expired: bool,
     pub enabled: bool,
     explicitly_disabled: bool,
+    // Keep watching a displaced automatic selector without retaining its
+    // incident, grace or authority to send. Recheck the binding on return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowed_model: Option<String>,
     reactivated_ms: Option<u64>,
     pub prior_full: bool,
 }
@@ -151,6 +155,10 @@ impl Authority {
         self.authorized_sources.retain(|m| m == model);
     }
 
+    pub(super) fn tracks_model(&self, model: &str) -> bool {
+        self.models.contains_key(model) || self.shadowed_model.as_deref() == Some(model)
+    }
+
     pub fn new(input: &TransferInput, rule: &FailoverConfig, now: u64) -> Self {
         Self {
             rule: rule.name.clone(),
@@ -209,6 +217,7 @@ impl Authority {
     pub fn invalidate(&mut self, now: u64, explicitly_disabled: bool) {
         self.enabled = false;
         self.explicitly_disabled = explicitly_disabled;
+        self.shadowed_model = None;
         self.reactivated_ms = None;
         self.proof_after_ms = now;
         self.grace_until_ms = None;
@@ -251,6 +260,7 @@ impl Authority {
                 self.change();
             }
         } else if self.enabled
+            || self.shadowed_model.is_some()
             || self.reactivated_ms.is_some()
             || (rule.is_none() && !self.explicitly_disabled)
         {
@@ -332,8 +342,14 @@ impl Authority {
                 && self.enabled
                 && self.scope_version != input.scope_version
                 && self.target == input.target;
+            let restored_selector = rule.automatic
+                && self.shadowed_model.as_ref() == Some(&input.attempt.model)
+                && self.scope_version == input.scope_version
+                && self.target == input.target;
             let explicit_empty_start = rule.allow_empty_start
-                && (fresh_inventory || (!self.enabled && self.explicitly_disabled));
+                && (fresh_inventory
+                    || restored_selector
+                    || (!self.enabled && self.explicitly_disabled));
             let earliest = self.reactivated_ms.unwrap_or(now);
             // An account/tag edit invalidates samples, but never refreshes
             // the TTL of the operator's earlier quality acceptance.

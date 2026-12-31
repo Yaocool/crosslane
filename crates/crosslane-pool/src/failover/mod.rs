@@ -347,24 +347,49 @@ impl Failover {
     pub(crate) fn tracked_bindings(&self, rule: &str) -> Vec<(String, String, Vec<String>)> {
         self.scopes
             .values()
-            // Invalidation clears the model set. A newly reactivated binding
-            // needs to keep its proof boundary until a real request arrives.
-            .filter(|scope| scope.rule == rule && !scope.models.is_empty())
+            // Follow displaced selectors so restoration starts a new proof
+            // window even when no requests arrive. Revoked bindings stay out.
+            .filter(|s| s.rule == rule && (!s.models.is_empty() || s.shadowed_model.is_some()))
             .map(|s| {
                 (
                     s.service.clone(),
                     s.key.clone(),
-                    s.models.keys().cloned().collect(),
+                    s.models.keys().chain(&s.shadowed_model).cloned().collect(),
                 )
             })
             .collect()
+    }
+
+    /// Only automatic rules have a model suffix. Seek directly to this
+    /// binding's concrete models, skipping the old shared authority key.
+    pub(crate) fn pending_model_recheck(
+        &self,
+        rule: &str,
+        service: &str,
+        key: &str,
+    ) -> Option<u64> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let prefix = names(&[service, key, rule]);
+        self.scopes
+            .range::<str, _>((Excluded(prefix.as_str()), Unbounded))
+            .take_while(|(name, _)| name.starts_with(&prefix))
+            .filter(|(_, s)| {
+                s.enabled
+                    && !s.models.is_empty()
+                    && s.group_status == ProofStatus::Present
+                    && s.proof.status == ProofStatus::Pending
+                    && s.proof.seen_claude
+            })
+            .filter_map(|(_, s)| s.proof.pending_since_ms)
+            .min()
     }
 
     /// A disabled service, revoked key or missing mapping can prevent the
     /// scheduler from building even a background input. Such a missing
     /// binding is not operator approval of an empty-source startup.
     pub fn invalidate_scope(&mut self, now_ms: u64, service: &str, key: &str, rule: &str) {
-        self.invalidate_binding(now_ms, service, key, rule, None);
+        self.invalidate_binding(now_ms, service, key, rule, None, false);
     }
 
     pub(crate) fn invalidate_binding(
@@ -374,15 +399,19 @@ impl Failover {
         key: &str,
         rule: &str,
         model: Option<&str>,
+        shadowed: bool,
     ) {
         for scope in self.scopes.values_mut().filter(|s| {
             s.service == service
                 && s.key == key
                 && s.rule == rule
-                && model.is_none_or(|m| s.models.contains_key(m))
+                && model.is_none_or(|m| s.tracks_model(m))
         }) {
-            if scope.needs_invalidation() {
+            if scope.needs_invalidation() || (!shadowed && scope.shadowed_model.is_some()) {
                 scope.invalidate(now_ms.max(self.last_ms), false);
+                if shadowed {
+                    scope.shadowed_model = model.map(str::to_owned);
+                }
                 self.revision = self.revision.saturating_add(1);
             }
         }
@@ -584,7 +613,7 @@ impl Failover {
             && !self
                 .scopes
                 .get(key)
-                .is_some_and(|s| s.models.contains_key(&a.model))
+                .is_some_and(|s| s.tracks_model(&a.model))
             && (!input.eligible
                 || input.proof.status != ProofStatus::Absent
                 || self

@@ -882,6 +882,27 @@ impl AccountPool {
             .proof(&physical, &cfg.catalog, rule, scheduling_time_ms())
     }
 
+    /// Earliest completed first round for a known missing model. One
+    /// service scan can refresh all of its keys without granting a transfer.
+    pub fn pending_model_recheck(&self, rule: &str, service: &str) -> Option<u64> {
+        let live = lock(&self.scheduler.live);
+        let service = live
+            .policy
+            .proxy_service
+            .iter()
+            .find(|s| s.enabled && s.id == service)?;
+        let current = if live.configured()?.executing() {
+            &live.persistent.failover
+        } else {
+            &live.shadow_failover
+        };
+        service
+            .api_key_ids
+            .iter()
+            .filter_map(|key| current.pending_model_recheck(rule, &service.id, key))
+            .min()
+    }
+
     pub fn catalog_urgent_ids(&self) -> std::collections::HashSet<String> {
         self.refresh_candidates(false)
     }

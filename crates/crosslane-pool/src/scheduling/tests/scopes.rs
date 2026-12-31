@@ -698,7 +698,11 @@ async fn untagged_only_survives_a_tag_change_between_selection_and_send() {
 async fn group_loss_only_routes_to_an_independently_ready_gpt_identity() {
     for ready in [true, false] {
         let mut cfg = failover_config(3);
-        cfg.pool.untagged.as_mut().unwrap().claude.failover[0].allow_empty_start = false;
+        // Existing policies can retain the longer independent safeguards.
+        let policy = cfg.pool.untagged.as_mut().unwrap();
+        policy.catalog.confirmation_interval_seconds = 20;
+        policy.claude.failover[0].absence_recheck_seconds = 5;
+        policy.claude.failover[0].allow_empty_start = false;
         let mut accounts = vec![account("lost")];
         if ready {
             accounts.push(account("ready"));
@@ -1106,6 +1110,116 @@ async fn automatic_capacity_starts_with_only_new_authorized_claude_models() {
     assert!(!denied.transferred && !denied.visible, "{denied:?}");
 }
 
+fn temporary_fallback() -> crosslane_core::config::ModelMappingRule {
+    crosslane_core::config::ModelMappingRule {
+        name: "temporary".into(),
+        kind: "fallback".into(),
+        source_models: vec![OPUS.into()],
+        target_models: vec!["gpt-5.6-terra".into()],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn default_capacity_can_recover_after_a_temporary_fallback_override() {
+    let mut cfg = capacity_defaults();
+    let (pool, accounts) = takeover(&cfg).await;
+    let route = RouteRequest {
+        capacity_routing: true,
+        ..default_transfer()
+    };
+    let first = routed(&pool, &accounts, OPUS, &route).await.unwrap();
+    assert!(first.transferred());
+    cfg.model_mapping.push(temporary_fallback());
+    pool.apply_policy(&cfg);
+    assert_eq!(first.commit(), Err(PoolError::RouteChanged));
+    drop(first);
+    let temporary = RouteRequest {
+        capacity_routing: true,
+        failover: Some("temporary".into()),
+        target: Some("gpt-5.6-terra".into()),
+        ..default_transfer()
+    };
+    for request in [&route, &temporary] {
+        assert!(
+            !pool
+                .preview_route(OPUS, &all_ids(&accounts), request)
+                .await
+                .transferred
+        );
+    }
+
+    cfg.model_mapping.clear();
+    pool.apply_policy(&cfg);
+    assert_capacity_requires_fresh_rounds(&pool, &accounts, &route);
+}
+
+#[tokio::test]
+async fn a_temporary_fallback_cannot_hide_a_revoked_source_or_target() {
+    use super::super::policy::{PlanMode, Request};
+
+    for retained in [OPUS, GPT] {
+        let mut cfg = capacity_defaults();
+        // A positive catalog can also trigger overflow before a seat is staffed.
+        cfg.pool.capacity_failover.partial_mode = crosslane_core::config::PartialMode::Off;
+        let (pool, accounts) = takeover(&cfg).await;
+        let route = RouteRequest {
+            capacity_routing: true,
+            ..default_transfer()
+        };
+        let first = routed(&pool, &accounts, OPUS, &route).await.unwrap();
+        assert!(first.transferred());
+        drop(first);
+        cfg.model_mapping.push(temporary_fallback());
+        pool.apply_policy(&cfg);
+        cfg.api_key[0].allowed_models = vec![retained.into(), "gpt-5.6-terra".into()];
+        pool.apply_policy(&cfg);
+        cfg.api_key[0].allowed_models.clear();
+        cfg.model_mapping.clear();
+        pool.apply_policy(&cfg);
+
+        // Reinstalling the old ACL must not erase the intervening revocation.
+        // A new positive observation and two subsequent rounds can recover it.
+        let mut live = lock(&pool.scheduler.live);
+        let policy = live.policy.clone();
+        let cfg = policy.pool.untagged.as_ref().unwrap();
+        let now = scheduling_time_ms();
+        for (seconds, positive, expected) in [
+            (1, false, false),
+            (8, false, false),
+            (9, true, false),
+            (10, false, false),
+            (17, false, true),
+        ] {
+            let at = now + seconds * 1_000;
+            for (i, a) in accounts.iter().enumerate() {
+                let key = live.inventory[&a.id].key.clone();
+                let mut models = vec![GPT.into()];
+                if positive && i == 0 {
+                    models.push(OPUS.into());
+                }
+                assert!(live.persistent.catalog.record(
+                    &key,
+                    &cfg.catalog,
+                    CatalogSample::upstream(at - 1, at, models).in_round(at),
+                ));
+            }
+            let req = Request::new(&live, OPUS, &route, None, &HashSet::new());
+            let rows = live.inventory(at, false);
+            let input = live
+                .plan(&req, &rows, at, PlanMode::Dispatch)
+                .unwrap()
+                .transfer
+                .unwrap();
+            let decision = live.persistent.failover.evaluate(cfg, at, &input);
+            assert_eq!(
+                decision.allowed, expected,
+                "{retained} +{seconds}s {decision:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn automatic_capacity_reactivation_retains_approval_while_waiting_for_new_evidence() {
     let cfg = capacity_defaults();
@@ -1120,16 +1234,21 @@ async fn automatic_capacity_reactivation_retains_approval_while_waiting_for_new_
     pool.apply_policy(&off);
     pool.apply_policy(&cfg);
     pool.reconcile_schedule().await;
-    assert!(
-        !pool
-            .preview_route(OPUS, &all_ids(&accounts), &default_transfer())
-            .await
-            .transferred
-    );
+    assert_capacity_requires_fresh_rounds(&pool, &accounts, &default_transfer());
+}
+
+fn assert_capacity_requires_fresh_rounds(
+    pool: &AccountPool,
+    accounts: &[Account],
+    route: &RouteRequest,
+) {
     let mut live = lock(&pool.scheduler.live);
+    let cfg = live.policy.clone();
     let now = scheduling_time_ms();
+    let request = super::super::policy::Request::new(&live, OPUS, route, None, &HashSet::new());
+    assert!(!live.preview(&request, now).0.transferred);
     for at in [now + 1_000, now + 8_000] {
-        for a in &accounts {
+        for a in accounts {
             let key = live.inventory[&a.id].key.clone();
             assert!(live.persistent.catalog.record(
                 &key,
@@ -1137,11 +1256,9 @@ async fn automatic_capacity_reactivation_retains_approval_while_waiting_for_new_
                 CatalogSample::upstream(at - 1, at, vec![GPT.into()]).in_round(at)
             ));
         }
+        let (preview, _) = live.preview(&request, at + 1);
+        assert_eq!(preview.transferred, at == now + 8_000, "{preview:?}");
     }
-    let request =
-        super::super::policy::Request::new(&live, OPUS, &default_transfer(), None, &HashSet::new());
-    let (preview, _) = live.preview(&request, now + 8_001);
-    assert!(preview.transferred, "{preview:?}");
 }
 
 #[tokio::test]

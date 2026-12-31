@@ -122,6 +122,55 @@ fn wildcard_capacity_does_not_track_unknown_names_while_claude_is_present() {
     assert_eq!(ctrl.tracked_bindings(&q.rule)[0].2, [q.attempt.model]);
 }
 
+#[test]
+fn model_recheck_uses_the_earliest_live_exact_proof_in_the_binding() {
+    use ProofStatus::{Pending, Present};
+
+    let mut cfg = settings();
+    let mut ctrl = Failover::default();
+    let mut q = full();
+    q.background = true;
+    q.eligible = false;
+    q.group_status = Present;
+    q.proof = Proof {
+        status: Pending,
+        pending_since_ms: Some(START),
+        ..present(START - 100)
+    };
+    let anchor = |c: &Failover| c.pending_model_recheck("fallback", "first", "a");
+    // A shared authority with the same prefix has no exact-model proof.
+    ctrl.evaluate(&cfg, START, &q);
+    assert_eq!(anchor(&ctrl), None);
+    cfg.claude.failover[0].automatic = true;
+    ctrl.evaluate(&cfg, START, &q);
+    assert_eq!(anchor(&ctrl), Some(START));
+    assert_eq!(ctrl.pending_model_recheck("other", "first", "a"), None);
+    assert_eq!(ctrl.pending_model_recheck("fallback", "second", "a"), None);
+    assert_eq!(ctrl.pending_model_recheck("fallback", "first", "b"), None);
+
+    q.attempt.model = SECOND.into();
+    q.proof.pending_since_ms = Some(START - 1);
+    ctrl.evaluate(&cfg, START, &q);
+    assert_eq!(anchor(&ctrl), Some(START - 1));
+    ctrl.invalidate_binding(START, "first", "a", "fallback", Some(SECOND), true);
+    assert_eq!(anchor(&ctrl), Some(START));
+
+    q.attempt.model = SOURCE.into();
+    for (group, status, seen, at) in [
+        (Pending, Pending, true, Some(START)),
+        (Present, Present, true, Some(START)),
+        (Present, Pending, false, Some(START)),
+        (Present, Pending, true, None),
+    ] {
+        q.group_status = group;
+        q.proof.status = status;
+        q.proof.seen_claude = seen;
+        q.proof.pending_since_ms = at;
+        ctrl.evaluate(&cfg, START, &q);
+        assert_eq!(anchor(&ctrl), None);
+    }
+}
+
 fn send(ctrl: &mut Failover, cfg: &UntaggedConfig, q: &TransferInput, id: u64, now: u64) {
     let mut q = q.clone();
     q.attempt.root = id;
@@ -2850,6 +2899,33 @@ fn automatic_capacity_requires_fresh_proof_after_last_claude_leaves_the_pool() {
         assert_eq!(
             c.evaluate(&cfg, START + 9_000, &q).allowed,
             automatic && empty_start
+        );
+    }
+}
+
+#[test]
+fn restored_selector_cannot_extend_approval_or_bypass_a_changed_binding() {
+    for (changed, empty_start) in [(false, true), (true, true), (false, false)] {
+        let mut cfg = settings();
+        cfg.claude.failover[0].automatic = true;
+        cfg.claude.failover[0].allow_empty_start = empty_start;
+        let mut c = Failover::default();
+        let mut q = full();
+        assert!(c.evaluate(&cfg, START, &q).allowed);
+        let key = scope_key(&cfg, &q.attempt, &q.rule);
+        let deadline = c.scopes[&key].quality_deadline(u64::MAX);
+        c.invalidate_binding(START + 1, "first", "a", &q.rule, Some(SOURCE), true);
+        if changed {
+            q.scope_version += 1;
+        }
+        q.proof.seen_claude = false;
+        assert!(!c.evaluate(&cfg, START + 2, &q).allowed);
+        assert_eq!(c.scopes[&key].quality_deadline(u64::MAX), deadline);
+        q.proof = absent(START + 9_000);
+        q.proof.seen_claude = false;
+        assert_eq!(
+            c.evaluate(&cfg, START + 9_000, &q).allowed,
+            !changed && empty_start
         );
     }
 }

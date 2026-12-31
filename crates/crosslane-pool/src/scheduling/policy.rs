@@ -1278,15 +1278,13 @@ impl Live {
     /// A catalog refresh can run in the task of an unrelated proxy request.
     /// Always evaluate each service and key with its own authorization and
     /// unlocked route, even when a task-local request budget exists.
-    fn transfer_snapshot(
+    fn transfer_request(
         &self,
-        now: u64,
-        rows: &Inventory,
         rule: &FailoverConfig,
         service: &str,
         key: &str,
         model: &str,
-    ) -> Option<TransferInput> {
+    ) -> Request {
         let route = RouteRequest {
             service: service.into(),
             key: key.into(),
@@ -1296,8 +1294,16 @@ impl Live {
             root: super::RequestBudget::new(),
             ..Default::default()
         };
-        let req = Request::new(self, model, &route, None, &HashSet::new());
-        self.plan(&req, rows, now, PlanMode::Background)
+        Request::new(self, model, &route, None, &HashSet::new())
+    }
+
+    fn transfer_snapshot(
+        &self,
+        now: u64,
+        rows: &Inventory,
+        req: &Request,
+    ) -> Option<TransferInput> {
+        self.plan(req, rows, now, PlanMode::Background)
             .ok()?
             .transfer
     }
@@ -1337,7 +1343,8 @@ impl Live {
                             scope,
                         )
                         .any(|model| {
-                            self.transfer_snapshot(now, rows, rule, &service.id, key, model)
+                            let req = self.transfer_request(rule, &service.id, key, model);
+                            self.transfer_snapshot(now, rows, &req)
                                 .is_some_and(|input| {
                                     input.proof.status == ProofStatus::Absent
                                         && rows.iter().any(|row| {
@@ -1364,29 +1371,44 @@ impl Live {
                     s.id == service && s.enabled && s.api_key_ids.iter().any(|id| id == key)
                 });
                 let mut valid = false;
-                for model in models.iter().filter(|_| bound) {
-                    let Some(input) = self.transfer_snapshot(now, rows, rule, service, key, model)
-                    else {
-                        continue;
-                    };
-                    valid = true;
-                    if cfg.mode == UntaggedMode::Observe {
-                        self.shadow_failover.simulate(cfg, now, &input);
-                    } else {
-                        self.persistent.failover.evaluate(cfg, now, &input);
-                    }
-                }
-                if !valid && rule.automatic {
-                    for model in models {
+                for model in models {
+                    let req = bound.then(|| self.transfer_request(rule, service, key, model));
+                    if let Some(input) = req
+                        .as_ref()
+                        .and_then(|r| self.transfer_snapshot(now, rows, r))
+                    {
+                        valid = true;
+                        if cfg.mode == UntaggedMode::Observe {
+                            self.shadow_failover.simulate(cfg, now, &input);
+                        } else {
+                            self.persistent.failover.evaluate(cfg, now, &input);
+                        }
+                    } else if rule.automatic {
+                        // A competing selector can hide a simultaneous ACL
+                        // revocation. Check the displaced binding itself,
+                        // including both model permissions, before tracking it.
+                        let shadowed = req.is_some_and(|req| {
+                            req.rule(self).is_some()
+                                && crosslane_kiro::catalog::selected_failover(
+                                    cfg,
+                                    model,
+                                    context(&req.route),
+                                )
+                                .is_some_and(|(winner, _)| {
+                                    winner.automatic && winner.name != rule.name
+                                })
+                        });
                         self.persistent.failover.invalidate_binding(
                             now,
                             service,
                             key,
                             &rule.name,
                             Some(model),
+                            shadowed,
                         );
                     }
-                } else if !valid {
+                }
+                if !valid && !rule.automatic {
                     self.persistent
                         .failover
                         .invalidate_scope(now, service, key, &rule.name);
