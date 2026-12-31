@@ -1,13 +1,10 @@
 //! Add documented defaults without reserializing user resources or inventing
 //! scheduling / failover authority. The preview and commit use the same plan.
-use std::collections::HashSet;
-
 use anyhow::{anyhow, ensure, Result};
 use crosslane_core::config::{
-    expanded_scheduling_fields, Config, FailoverConfig, FailoverQualityConfig, PartialTrigger,
-    TransferTargetConfig, UntaggedConfig, DEFAULT_CONFIG_TOML,
+    expanded_scheduling_fields, Config, FailoverConfig, FailoverQualityConfig,
+    TransferTargetConfig, UntaggedConfig,
 };
-use crosslane_core::model_policy::model_key;
 use toml::{Table, Value};
 use toml_edit::{DocumentMut, Item, TableLike};
 
@@ -43,10 +40,54 @@ fn checked(raw: &str) -> Result<Config> {
     Ok(config)
 }
 
-/// Only use default objects here. A user's routes, tags, budgets, array items
-/// and service-specific keys must never become a source of migration fields.
-fn policy_defaults() -> Result<Value> {
-    let p = UntaggedConfig::default();
+/// Let the same serde defaults as the loader supply all field values. Only
+/// required fields are specified here. Each table array describes one row,
+/// never a resource to create or a source of values from another user's row.
+fn default_fields() -> Result<Table> {
+    let config: Config = toml::from_str(
+        r#"
+        [[provider]]
+        [[api_key]]
+        name = ""
+        key = ""
+        [[proxy_service]]
+        id = ""
+        name = ""
+        host = ""
+        port = 0
+        [[model_mapping]]
+        name = ""
+        type = ""
+        [model_mapping.schedule]
+        [[webhook]]
+        name = ""
+        kind = ""
+        url = ""
+        [[admin.rest.tokens]]
+        id = ""
+        name = ""
+        token_sha256 = ""
+        "#,
+    )?;
+    let mut defaults = Table::try_from(config)?;
+    // The socket follows the installation directory. Do not pin a local path.
+    defaults["admin"].as_table_mut().unwrap().remove("socket");
+    defaults["model_mapping"][0]
+        .as_table_mut()
+        .unwrap()
+        .insert("excluded_service_ids".into(), Value::Array(Vec::new()));
+    Ok(defaults)
+}
+
+fn policy_defaults(single_slot: bool) -> Result<Value> {
+    let p = if single_slot {
+        // Same initial policy as `pool scheduling observe` for a one-slot pool.
+        let fields = expanded_scheduling_fields(serde_json::json!({"target_concurrency": 1}))
+            .map_err(|_| anyhow!("调度配置无法展开"))?;
+        serde_json::from_value(fields)?
+    } else {
+        UntaggedConfig::default()
+    };
     let mut settings = Value::try_from(&p)?;
     // These scalar settings are omitted from IPC serialization for older
     // consumers. The on-disk migration should still make them visible.
@@ -85,25 +126,58 @@ fn fill(
 ) -> Result<()> {
     for (name, value) in defaults {
         let path = format!("{prefix}{name}");
-        if let Some(fields) = value.as_table() {
-            if fields.is_empty() {
-                continue;
-            }
-            let mut missing = toml_edit::Table::new();
-            let table = match current.get_mut(name) {
-                Some(entry) => entry
-                    .as_table_like_mut()
-                    .ok_or_else(|| anyhow!("配置表 {path} 的类型不正确"))?,
-                None => &mut missing,
-            };
-            fill(table, fields, &implied[name], &format!("{path}."), added)?;
-            if !missing.is_empty() {
-                current.insert(name, Item::Table(missing));
-            }
-        } else if (!value.is_array() || prefix == "pool.capacity_failover.")
-            && !current.contains_key(name)
-            && implied.get(name).is_none()
+        if let Some(row) = value
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_table)
         {
+            // Both [[arrays.of.tables]] and inline arrays expose indexed items.
+            let Some(rows) = current.get_mut(name) else {
+                continue;
+            };
+            let mut i = 0;
+            while let Some(item) = rows.get_mut(i) {
+                if let Some(table) = item.as_table_like_mut() {
+                    fill(
+                        table,
+                        row,
+                        &implied[name][i],
+                        &format!("{path}.{i}."),
+                        added,
+                    )?;
+                }
+                i += 1;
+            }
+        } else if let Some(fields) = value.as_table() {
+            match current.get_mut(name) {
+                Some(entry) => {
+                    // The loader also accepts positional arrays. They have
+                    // no field names to edit. Leave just that subtree intact.
+                    if let Some(table) = entry.as_table_like_mut() {
+                        fill(table, fields, &implied[name], &format!("{path}."), added)?;
+                    }
+                }
+                // A missing schedule or quality approval is distinct from
+                // an explicitly configured table with its fields defaulted.
+                None if matches!(name.as_str(), "schedule" | "quality") => {}
+                None => {
+                    let mut missing = toml_edit::Table::new();
+                    fill(
+                        &mut missing,
+                        fields,
+                        &implied[name],
+                        &format!("{path}."),
+                        added,
+                    )?;
+                    if fields.is_empty() {
+                        added.push(path);
+                    }
+                    if fields.is_empty() || !missing.is_empty() {
+                        current.insert(name, Item::Table(missing));
+                    }
+                }
+            }
+        } else if !current.contains_key(name) && implied.get(name).is_none() {
             current.insert(name, value_to_item(value.clone())?);
             added.push(path);
         }
@@ -111,137 +185,32 @@ fn fill(
     Ok(())
 }
 
-// Match explicit capacity rules to the shorthand expansion by index. Do not
-// create resources or change unrelated failover policies on legacy installs.
-fn fill_capacity(
-    policy: &mut dyn TableLike,
-    config: &Config,
-    implied: &serde_json::Value,
-    prefix: &str,
-    added: &mut Vec<String>,
-) -> Result<()> {
-    let uses_preset = policy.contains_key("failover");
-    let Some(rules) = policy
-        .get_mut("claude")
-        .and_then(Item::as_table_like_mut)
-        .and_then(|c| c.get_mut("failover"))
-    else {
-        return Ok(());
-    };
-    let active = config.pool.untagged.as_ref().unwrap();
-    let mut defaults = Table::try_from(FailoverConfig::default())?;
+// Only supply templates for existing rows. Never generate targets or grants
+// from fallback_model, a built-in capacity rule or an unrelated mapping.
+fn add_rule_defaults(policy: &mut Value, uses_preset: bool) -> Result<()> {
+    let mut rule = Table::try_from(FailoverConfig::default())?;
     if uses_preset {
-        // Keep the shorthand editable even when it is currently "off".
-        defaults["partial"].as_table_mut().unwrap().remove("mode");
+        // Keep the master switch editable, including when currently "off".
+        let partial = rule["partial"].as_table_mut().unwrap();
+        partial.remove("mode");
+        partial.remove("triggers");
     }
-    let quality = Table::try_from(FailoverQualityConfig::default())?;
-    let mut missing_budgets = HashSet::new();
-    for (i, rule) in active.claude.failover.iter().enumerate() {
-        if !rule
-            .partial
-            .triggers
-            .contains(&PartialTrigger::CapacityShortage)
-        {
-            continue;
-        }
-        // Validation guarantees one concrete Kiro GPT target per mapping.
-        let model = config
-            .model_mapping
-            .iter()
-            .find(|m| m.name == rule.target_mapping)
-            .and_then(|m| m.target_models.first())
-            .ok_or_else(|| anyhow!("无法定位容量分流目标"))?;
-        missing_budgets.insert(model_key(model.strip_prefix("kiro/").unwrap_or(model)));
-        // The policy deserializer also accepts positional arrays. They have
-        // no field names to edit, so keep them intact.
-        let Some(existing) = rules.get_mut(i).and_then(Item::as_table_like_mut) else {
-            continue;
-        };
-        if existing.get("partial").is_some_and(Item::is_array) {
-            continue;
-        }
-        let path = format!("{prefix}claude.failover.{i}.");
-        let expanded = &implied["claude"]["failover"][i];
-        fill(existing, &defaults, expanded, &path, added)?;
-        // Only the new template includes Claude Code. An omitted list on a
-        // deployed rule still means stateless text only.
-        if let Some(partial) = existing
-            .get_mut("partial")
-            .and_then(Item::as_table_like_mut)
-        {
-            if !partial.contains_key("request_classes") {
-                partial.insert(
-                    "request_classes",
-                    value_to_item(defaults["partial"]["request_classes"].clone())?,
-                );
-                added.push(format!("{path}partial.request_classes"));
-            }
-        }
-        // An absent quality approval is distinct from an explicit rejection.
-        if let Some(q) = existing
-            .get_mut("quality")
-            .and_then(Item::as_table_like_mut)
-        {
-            fill(
-                q,
-                &quality,
-                &expanded["quality"],
-                &format!("{path}quality."),
-                added,
-            )?;
-        }
-    }
-    if missing_budgets.is_empty() {
-        return Ok(());
-    }
-    let defaults = Table::try_from(TransferTargetConfig::default())?;
-    for (i, target) in active.transfer_target.iter().enumerate() {
-        if !missing_budgets.remove(&model_key(&target.model)) {
-            continue;
-        }
-        // fallback_model already supplies a budget without an explicit row.
-        if let Some(targets) = policy.get_mut("transfer_target") {
-            let Some(existing) = targets.get_mut(i).and_then(Item::as_table_like_mut) else {
-                continue;
-            };
-            fill(
-                existing,
-                &defaults,
-                &implied["transfer_target"][i],
-                &format!("{prefix}transfer_target.{i}."),
-                added,
-            )?;
-        }
-    }
+    rule.insert(
+        "quality".into(),
+        Value::try_from(FailoverQualityConfig::default())?,
+    );
+    policy["claude"]
+        .as_table_mut()
+        .unwrap()
+        .insert("failover".into(), Value::Array(vec![Value::Table(rule)]));
+    policy.as_table_mut().unwrap().insert(
+        "transfer_target".into(),
+        Value::Array(vec![Value::try_from(TransferTargetConfig::default())?]),
+    );
     Ok(())
 }
 
-fn comment(line: &str) -> Option<&str> {
-    Some(line.trim().strip_prefix('#')?.trim())
-}
-
-fn scheduling_reference(raw: &str) -> Option<&'static str> {
-    let mut offset = 0;
-    raw.split_inclusive('\n').find_map(|line| {
-        let start = offset;
-        offset += line.len();
-        let name = match comment(line)?.split('#').next()?.trim() {
-            "[pool.scheduling]" => "scheduling",
-            "[pool.untagged]" => "untagged",
-            _ => return None,
-        };
-        let has_mode = raw[offset..]
-            .lines()
-            .map_while(comment)
-            .take_while(|s| !s.starts_with('['))
-            .any(|s| {
-                s.split_once('=')
-                    .is_some_and(|(key, _)| matches!(key.trim(), "mode" | "strategy"))
-            });
-        // A matching fragment can be part of a multiline notice.
-        (has_mode && raw[..start].parse::<Table>().is_ok()).then_some(name)
-    })
-}
+mod reference;
 
 /// Compare complete effective settings, including the scheduling policy whose
 /// default-valued fields may be absent in serialized form.
@@ -279,6 +248,26 @@ pub fn enable_capacity_defaults(preset: &mut Table) -> Result<()> {
     Ok(())
 }
 
+// Inline TOML tables cannot be extended with [pool.scheduling]. Keep the
+// original values and comments when making room for the optional example.
+fn open_inline_pool(root: &mut toml_edit::Table) -> bool {
+    let Some(inline) = root.get("pool").and_then(Item::as_inline_table) else {
+        return false;
+    };
+    let mut table = inline.clone().into_table();
+    if let Some(suffix) = inline.decor().suffix() {
+        table.decor_mut().set_suffix(suffix.clone());
+    }
+    if let Some(mut key) = root.key_mut("pool") {
+        if let Some(prefix) = key.leaf_decor().prefix() {
+            table.decor_mut().set_prefix(prefix.clone());
+        }
+        key.leaf_decor_mut().clear();
+    }
+    root["pool"] = Item::Table(table);
+    true
+}
+
 pub fn plan(raw: &str) -> Result<Migration> {
     let original = checked(raw)?;
     let mut document = raw
@@ -286,7 +275,7 @@ pub fn plan(raw: &str) -> Result<Migration> {
         .map_err(|_| anyhow!("配置文件 TOML 无效"))?;
     let mut added = Vec::new();
     let root = document.as_table_mut();
-    let mut defaults = DEFAULT_CONFIG_TOML.parse::<Table>()?;
+    let mut defaults = default_fields()?;
     let before = raw
         .parse::<Table>()
         .map_err(|_| anyhow!("无法读取配置表"))?;
@@ -297,26 +286,24 @@ pub fn plan(raw: &str) -> Result<Migration> {
     {
         defaults["pool"]["capacity_failover"] = Value::Table(capacity_fields(preset, false)?);
     }
-    // An omitted socket follows the installation directory at runtime.
-    // Never freeze a machine-specific path in a portable config.
-    if let Some(admin) = defaults.get_mut("admin").and_then(Value::as_table_mut) {
-        admin.remove("socket");
-    }
+    let opened_pool = original.pool.untagged.is_none() && open_inline_pool(root);
     fill(root, &defaults, &serde_json::Value::Null, "", &mut added)?;
+    if added.iter().any(|path| path == "models.disabled") {
+        reference::update_disabled_hint(root);
+    }
 
-    let policy = policy_defaults()?;
-    let commented = scheduling_reference(raw);
-    let reference = original.pool.untagged.is_none() && commented.is_none();
-    let mut name = commented.unwrap_or("scheduling");
+    let mut policy = policy_defaults(
+        original.pool.untagged.is_none() && original.pool.max_concurrent_per_account == 1,
+    )?;
     let capacity_reference = added
         .iter()
         .any(|path| path.starts_with("pool.capacity_failover."));
-    if original.pool.untagged.is_some() {
+    if original.pool.untagged.is_some() && before["pool"].is_table() {
         let pool = root
             .get_mut("pool")
             .and_then(Item::as_table_like_mut)
             .ok_or_else(|| anyhow!("无法定位 pool 表"))?;
-        name = if pool.contains_key("scheduling") {
+        let name = if pool.contains_key("scheduling") {
             "scheduling"
         } else {
             "untagged"
@@ -327,6 +314,7 @@ pub fn plan(raw: &str) -> Result<Migration> {
             .ok_or_else(|| anyhow!("无法定位调度表"))?;
         let implied = expanded_scheduling_fields(serde_json::to_value(&before["pool"][name])?)
             .map_err(|_| anyhow!("调度配置无法展开"))?;
+        add_rule_defaults(&mut policy, existing.contains_key("failover"))?;
         let prefix = format!("pool.{name}.");
         fill(
             existing,
@@ -335,28 +323,15 @@ pub fn plan(raw: &str) -> Result<Migration> {
             &prefix,
             &mut added,
         )?;
-        fill_capacity(existing, &original, &implied, &prefix, &mut added)?;
     }
-    let mut text = if added.is_empty() {
+    let mut text = if added.is_empty() && !opened_pool {
         raw.to_owned()
     } else {
         document.to_string()
     };
-    if reference {
-        text.push_str(
-            "\n# 可选 Kiro 调度，以下均为注释。使用 crosslane pool scheduling observe 开始观察。\n",
-        );
-        let document = Table::from_iter([(
-            "pool".into(),
-            Value::Table(Table::from_iter([(name.into(), policy)])),
-        )]);
-        for line in toml::to_string(&document)?.lines() {
-            if line.starts_with("[pool.") || (!line.is_empty() && !line.starts_with('[')) {
-                text.push_str("# ");
-                text.push_str(line);
-                text.push('\n');
-            }
-        }
+    let reference = original.pool.untagged.is_none() && reference::complete(&mut text, policy)?;
+    if opened_pool && added.is_empty() && !reference {
+        text = raw.to_owned();
     }
     if raw.contains("\r\n") && !raw.replace("\r\n", "").contains('\n') {
         text = text.replace("\r\n", "\n").replace('\n', "\r\n");

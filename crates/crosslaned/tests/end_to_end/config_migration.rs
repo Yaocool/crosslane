@@ -75,6 +75,13 @@ async fn migration_previews_without_writing_and_concurrent_commits_back_up_once(
         .added
         .iter()
         .any(|key| key == "server.max_connections"));
+    for field in [
+        "models.disabled",
+        "model_thinking_mode",
+        "api_key.0.skip_user_agent_check",
+    ] {
+        assert!(preview.added.iter().any(|path| path == field), "{field}");
+    }
     assert!(preview.backup_file.is_none() && preview.needs_restart.is_empty());
     assert_eq!(fs::read_to_string(&file).unwrap(), raw);
     assert_eq!(backups(&daemon), 0);
@@ -179,7 +186,17 @@ max_concurrency = 3
     assert!(text.contains("active_minutes = 90 # custom shift"));
     let doc: toml::Value = toml::from_str(&text).unwrap();
     let policy = &doc["pool"]["scheduling"];
-    assert!(policy["catalog"].get("max_requests_per_second").is_some());
+    let catalog = &policy["catalog"];
+    assert_eq!(catalog["max_requests_per_second"].as_integer(), Some(80));
+    assert_eq!(
+        catalog["confirmation_interval_seconds"].as_integer(),
+        Some(2)
+    );
+    assert_eq!(catalog["refresh_seconds"].as_integer(), Some(5));
+    assert_eq!(
+        doc["pool"]["capacity_failover"]["absence_recheck_seconds"].as_integer(),
+        Some(1)
+    );
     assert!(policy["rotation"].get("active_minutes").is_none());
     let saved: Config = toml::from_str(&text).unwrap();
     let original: Config = toml::from_str(&raw).unwrap();

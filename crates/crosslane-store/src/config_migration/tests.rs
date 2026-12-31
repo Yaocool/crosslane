@@ -1,6 +1,6 @@
 use super::*;
 use crate::bootstrap::render_default_config;
-use crosslane_core::config::CAPACITY_FAILOVER_TEMPLATE;
+use crosslane_core::config::{CAPACITY_FAILOVER_TEMPLATE, DEFAULT_CONFIG_TOML};
 
 const SCHEDULING: &str = include_str!("../../../crosslane/tests/fixtures/scheduling.toml");
 
@@ -80,7 +80,9 @@ target_models = ["gpt-5.6-sol"]
     ] {
         let raw = format!("{maps}\n{policy}\n");
         let result = migrate(&raw);
-        assert!(result.text.contains(maps));
+        for line in maps.lines() {
+            assert!(result.text.contains(line));
+        }
         assert_eq!(
             result.config.pool.capacity_failover.source_models,
             ["claude*"]
@@ -232,23 +234,39 @@ fn existing_failover_and_tag_permissions_are_unchanged() {
             .len(),
         2
     );
-    let old: Value = raw.parse().unwrap();
     let next: Value = result.text.parse().unwrap();
-    for field in ["api_key", "proxy_service", "model_mapping"] {
-        assert_eq!(next.get(field), old.get(field));
+    let policy = &next["pool"]["untagged"];
+    let rules = &policy["claude"]["failover"];
+    for i in 0..2 {
+        assert_eq!(rules[i]["absence_recheck_seconds"].as_integer(), Some(1));
+        assert_eq!(rules[i]["max_round_seconds"].as_integer(), Some(60));
+        assert_eq!(
+            rules[i]["partial"]["request_classes"],
+            Value::try_from(["stateless_text"]).unwrap()
+        );
+        assert_eq!(
+            policy["transfer_target"][i]["starts_per_second"].as_integer(),
+            Some(5)
+        );
+        assert_eq!(
+            policy["transfer_target"][i]["max_inflight"].as_integer(),
+            Some([20, 10][i])
+        );
+        assert_eq!(rules[i]["service_ids"], Value::try_from(["svc"]).unwrap());
+        assert_eq!(rules[i]["api_key_ids"], Value::try_from(["ak"]).unwrap());
     }
+    assert!(rules[0].get("quality").is_none());
+    assert_eq!(rules[1]["quality"]["accepted"].as_bool(), Some(true));
     assert_eq!(
-        next["pool"]["untagged"]["claude"]["failover"],
-        old["pool"]["untagged"]["claude"]["failover"]
+        next["proxy_service"][0]["api_key_ids"],
+        Value::try_from(["ak"]).unwrap()
     );
-    assert_eq!(
-        next["pool"]["untagged"]["transfer_target"],
-        old["pool"]["untagged"]["transfer_target"]
-    );
+    assert!(next["model_mapping"][0].get("api_key_ids").is_none());
+    assert!(next["model_mapping"][0].get("schedule").is_none());
 }
 
 #[test]
-fn fill_only_capacity_rules_and_their_budgets_without_extending_permissions() {
+fn fill_mixed_rules_and_their_budgets_without_extending_permissions() {
     let raw = SCHEDULING
         .replace("pool.untagged", "pool.scheduling")
         .replace(
@@ -274,15 +292,20 @@ fn fill_only_capacity_rules_and_their_budgets_without_extending_permissions() {
         .added
         .iter()
         .any(|path| path == "pool.scheduling.claude.failover.1.partial.request_classes"));
-    let old: Value = raw.parse().unwrap();
     let next: Value = result.text.parse().unwrap();
-    let before = &old["pool"]["scheduling"];
     let after = &next["pool"]["scheduling"];
+    let first = &after["claude"]["failover"][0];
+    assert_eq!(first["when"].as_str(), Some("claude_group_empty"));
+    assert_eq!(first["partial"]["max_share"].as_float(), Some(0.25));
+    assert_eq!(first["absence_recheck_seconds"].as_integer(), Some(1));
     assert_eq!(
-        after["claude"]["failover"][0],
-        before["claude"]["failover"][0]
+        after["transfer_target"][1]["max_inflight"].as_integer(),
+        Some(10)
     );
-    assert_eq!(after["transfer_target"][1], before["transfer_target"][1]);
+    assert_eq!(
+        after["transfer_target"][1]["starts_per_second"].as_integer(),
+        Some(5)
+    );
     let rule = &after["claude"]["failover"][1];
     assert_eq!(rule["enabled"].as_bool(), Some(true));
     assert_eq!(rule["partial"]["max_share"].as_float(), Some(0.75));
@@ -402,5 +425,288 @@ fn migration_errors_never_repeat_input_values() {
     ] {
         let error = plan(raw).err().expect("invalid config");
         assert!(!format!("{error:#}").contains("private-value"));
+    }
+}
+
+#[test]
+fn missing_sections_match_the_runtime_and_fresh_installation() {
+    let result = migrate("");
+    let mut defaults = Table::try_from(Config::default()).unwrap();
+    // Empty sets of resources must remain absent so [[...]] can be appended.
+    defaults.retain(|_, v| !v.is_array());
+    defaults["admin"].as_table_mut().unwrap().remove("socket");
+    let mut fresh = DEFAULT_CONFIG_TOML.parse::<Table>().unwrap();
+    fresh["admin"].as_table_mut().unwrap().remove("socket");
+    assert_eq!(fresh, defaults);
+    assert_eq!(result.text.parse::<Table>().unwrap(), defaults);
+    assert!(result.added.iter().any(|p| p == "models.disabled"));
+    assert!(result.added.iter().any(|p| p == "model_thinking_mode"));
+}
+
+#[test]
+fn existing_resources_receive_only_their_own_defaults() {
+    let raw = r#"
+api_key = [
+    { id = 'ak', name = 'private-name', key = 'private-value', allowed_models = ['kiro/*'] }, # first
+    { name = 'other', key = 'private-other', enabled = false },
+]
+[[provider]]
+id = "kiro"
+[provider.settings]
+private_option = "private-string"
+[provider.pool]
+max_concurrent_per_account = 3 # per-provider override
+
+[[proxy_service]]
+id = "svc"
+name = "local"
+host = "127.0.0.1"
+port = 6201
+api_key_ids = ["ak"]
+
+[[model_mapping]]
+name = "mapping"
+type = "replace"
+source_models = ["fast"]
+target_models = ["gpt-5.6-terra"]
+schedule = {}
+
+[[admin.rest.tokens]]
+id = "adm_0123456789abcdef"
+name = "private-token"
+token_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+role = "read_only"
+
+[[webhook]]
+name = "private-hook"
+kind = "custom"
+url = "https://example.org/private"
+"#;
+    let result = migrate(raw);
+    let doc = result.text.parse::<Value>().unwrap();
+    assert!(result.text.contains("# first"));
+    assert!(result
+        .text
+        .contains("max_concurrent_per_account = 3 # per-provider override"));
+    assert!(!result.added.iter().any(|p| p.contains("private")));
+    assert_eq!(doc["api_key"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["api_key"][0]["format"].as_str(), Some("sk"));
+    assert_eq!(doc["api_key"][0]["enabled"].as_bool(), Some(true));
+    assert_eq!(doc["api_key"][1]["enabled"].as_bool(), Some(false));
+    assert_eq!(
+        doc["api_key"][1]["allowed_models"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        doc["api_key"][1]["skip_user_agent_check"].as_bool(),
+        Some(false)
+    );
+    assert!(doc["api_key"][0].get("credits_limit").is_none());
+    assert!(doc["api_key"][1].get("id").is_none());
+    let provider = &doc["provider"][0];
+    assert_eq!(provider["kind"].as_str(), Some("kiro"));
+    assert_eq!(provider["settings"].as_table().unwrap().len(), 1);
+    assert_eq!(
+        provider["pool"]["balance"]["weight_active"].as_float(),
+        Some(0.8)
+    );
+    assert_eq!(
+        provider["routing"]["failover_timeout_ms"].as_integer(),
+        Some(300000)
+    );
+    assert_eq!(
+        provider["models"]["max_stale_ms"].as_integer(),
+        Some(1800000)
+    );
+    assert_eq!(doc["proxy_service"][0]["enabled"].as_bool(), Some(true));
+    assert_eq!(
+        doc["model_mapping"][0]["schedule"]["mode"].as_str(),
+        Some("always")
+    );
+    assert_eq!(doc["model_mapping"][0]["priority"].as_integer(), Some(0));
+    assert_eq!(doc["webhook"][0]["enabled"].as_bool(), Some(true));
+    assert_eq!(doc["webhook"][0]["events"].as_array().unwrap().len(), 0);
+    let token = &doc["admin"]["rest"]["tokens"][0];
+    assert_eq!(token["role"].as_str(), Some("read_only"));
+    assert_eq!(token["enabled"].as_bool(), Some(true));
+    assert!(token.get("created_at").is_none());
+}
+
+#[test]
+fn positional_subtrees_do_not_block_other_defaults() {
+    let raw = "server = ['127.0.0.1', 6001]\n[pool.scheduling]\ncatalog = [2,20,30,12,900]\nshared = [1,1,0,0]\n";
+    let result = migrate(raw);
+    for line in raw.lines() {
+        assert!(result.text.contains(line));
+    }
+    assert!(result
+        .added
+        .iter()
+        .any(|p| p == "pool.scheduling.rotation.rest_minutes"));
+    assert!(!result.added.iter().any(|p| p.starts_with("server.")));
+}
+
+#[test]
+fn partial_commented_examples_are_completed_without_enabling_or_duplicating_them() {
+    for name in ["untagged", "scheduling"] {
+        let raw = format!("# [pool.{name}]\n# mode = 'observe' # keep this\n\n# [pool.{name}.catalog]\n# refresh_seconds = 90 # leave alone");
+        let result = migrate(&raw);
+        assert!(result.scheduling_reference_added);
+        assert!(result.config.pool.untagged.is_none());
+        assert_eq!(result.text.matches(&format!("# [pool.{name}]")).count(), 1);
+        assert_eq!(
+            result
+                .text
+                .matches(&format!("# [pool.{name}.catalog]"))
+                .count(),
+            1
+        );
+        assert!(result.text.contains("# mode = 'observe' # keep this"));
+        assert!(result.text.contains("# refresh_seconds = 90 # leave alone"));
+        assert!(result
+            .text
+            .contains("# confirmation_interval_seconds = 2\n"));
+        assert!(result.text.contains("# max_requests_per_second = 80\n"));
+        let example = result
+            .text
+            .lines()
+            .map(|line| line.strip_prefix("# ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let config = checked(&example).unwrap();
+        assert_eq!(config.pool.untagged.unwrap().catalog.refresh_seconds, 90);
+    }
+}
+
+#[test]
+fn new_reference_is_usable_for_one_slot_pools() {
+    let result = migrate("[pool]\nmax_concurrent_per_account = 1\n");
+    let example = result.text.split_once("# [pool.scheduling]").unwrap().1;
+    let raw = format!(
+        "[pool]\nmax_concurrent_per_account = 1\n[pool.scheduling]{}",
+        example.replace("# ", "")
+    );
+    let config = checked(&raw).unwrap();
+    assert_eq!(config.pool.untagged.unwrap().claude.target_concurrency, 1);
+}
+
+#[test]
+fn refresh_only_the_stock_catalog_comment_and_leave_live_legacy_values_alone() {
+    let old = DEFAULT_CONFIG_TOML
+        .replace(
+            "# confirmation_interval_seconds = 2\n",
+            "# confirmation_interval_seconds = 20\n",
+        )
+        .replace("# refresh_seconds = 5\n", "# refresh_seconds = 30\n")
+        .replace(
+            "# max_requests_per_second = 80 ",
+            "# max_requests_per_second = 12 ",
+        );
+    for newline in ["\n", "\r\n"] {
+        let result = migrate(&old.replace('\n', newline));
+        assert!(result.scheduling_reference_added);
+        assert!(result.added.is_empty());
+        assert_eq!(result.text, DEFAULT_CONFIG_TOML.replace('\n', newline));
+    }
+    let catalog = old
+        .split_once("# [pool.untagged.catalog]")
+        .unwrap()
+        .1
+        .split_once("\n\n")
+        .unwrap()
+        .0;
+    let short = format!("# [pool.untagged]\n# mode = 'observe'\n# active_minutes = 90\n# target_concurrency = 1\n# [pool.untagged.catalog]{catalog}\n");
+    let result = migrate(&short);
+    let example = result
+        .text
+        .lines()
+        .map(|line| line.strip_prefix("# ").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let policy = checked(&example).unwrap().pool.untagged.unwrap();
+    assert_eq!(policy.rotation.active_minutes, 90);
+    assert_eq!(policy.rotation.batch_interval_minutes, 15);
+    assert_eq!(policy.claude.adaptive.min_limit, 1);
+    assert_eq!(policy.catalog.refresh_seconds, 5);
+
+    let custom = old.replace("# refresh_seconds = 30", "# refresh_seconds = 31 # custom");
+    assert_eq!(migrate(&custom).text, custom);
+    let active = "[pool.untagged.catalog]\nconfirmation_interval_seconds = 20\nrefresh_seconds = 30\nmax_requests_per_second = 12\n[pool.capacity_failover]\nabsence_recheck_seconds = 5\n";
+    let result = migrate(active);
+    let catalog = result.config.pool.untagged.unwrap().catalog;
+    assert_eq!(catalog.confirmation_interval_seconds, 20);
+    assert_eq!(catalog.refresh_seconds, 30);
+    assert_eq!(catalog.max_requests_per_second, 12);
+    assert_eq!(
+        result.config.pool.capacity_failover.absence_recheck_seconds,
+        5
+    );
+}
+
+#[test]
+fn positional_pool_with_a_policy_remains_intact() {
+    let raw = "pool = [{mode = 'observe'}]\n";
+    let result = migrate(raw);
+    assert!(result.text.contains(raw));
+    assert!(!result.scheduling_reference_added);
+    assert!(result.added.iter().any(|p| p == "models.disabled"));
+}
+
+#[test]
+fn stock_disabled_hint_does_not_suggest_declaring_the_new_key_twice() {
+    let old = "# 默认不禁用模型；取消下一行注释可启用示例规则。\n# disabled = [\"claude-sonnet-4.6\", \"gpt-4.1\"]";
+    let raw = format!("[models]\n{old}\ndynamic_discovery = true\n");
+    for newline in ["\n", "\r\n"] {
+        let result = migrate(&raw.replace('\n', newline));
+        assert!(result.text.contains("disabled = []"));
+        assert!(!result.text.contains("取消下一行注释"));
+        assert!(result.text.contains("claude-sonnet-4.6"));
+    }
+    let custom = raw.replace("gpt-4.1", "custom");
+    assert!(migrate(&custom).text.contains(&custom));
+}
+
+#[test]
+fn scheduling_example_can_be_enabled_after_an_inline_pool() {
+    let raw = "# local pool\npool = { max_queue_size = 4_000 } # keep this\n";
+    let result = migrate(raw);
+    assert!(result.text.contains("# local pool"));
+    assert!(result.text.contains("# keep this"));
+    assert!(result.text.contains("4_000"));
+    let (before, example) = result.text.split_once("# [pool.scheduling]").unwrap();
+    let enabled = format!("{before}[pool.scheduling]{}", example.replace("# ", ""));
+    assert!(checked(&enabled).unwrap().pool.untagged.is_some());
+}
+
+#[test]
+fn commented_nested_settings_keep_the_same_effective_policy() {
+    for settings in [
+        "[pool.scheduling.rotation]\nactive_minutes = 17",
+        "[pool.scheduling.rotation]\nbatch_interval_minutes = 45",
+        "[pool.scheduling.rotation]\nshortage_policy = 'strict'",
+        "[pool.scheduling.rotation]\n\"active_minutes\" = 90",
+        "[pool.scheduling]\ncatalog = {refresh_seconds = 31}",
+        "[pool.scheduling]\ncatalog.refresh_seconds = 35",
+        "[pool.scheduling]\nclaude = {adaptive = {manual_limit = 3}}",
+        "[pool.scheduling.claude]\nadaptive = {manual_limit = 3}",
+    ] {
+        let raw = settings
+            .lines()
+            .map(|line| format!("# {line}\n"))
+            .collect::<String>();
+        let original = checked(settings).unwrap();
+        let result = migrate(&raw);
+        assert!(result.config.pool.untagged.is_none());
+        let example = result
+            .text
+            .lines()
+            .map(|line| line.strip_prefix("# ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let active = checked(&example).unwrap_or_else(|error| panic!("{settings}: {error}"));
+        assert_eq!(active.pool.untagged, original.pool.untagged, "{settings}");
     }
 }

@@ -2978,8 +2978,8 @@ default_model_id = ""
 [models]
 # 全局禁用的模型 ID（不带 provider 前缀），覆盖 Kiro/Copilot 与所有内部探测、回退。
 # 公共模型列表隐藏；CLI model list 标记不可用；model enable 解除，热更新生效。
-# 默认不禁用模型；取消下一行注释可启用示例规则。
-# disabled = ["claude-sonnet-4.6", "gpt-4.1"]
+# 默认不禁用模型。需要时可填入 ["claude-sonnet-4.6", "gpt-4.1"]。
+disabled = []
 # 是否从 Kiro 上游动态发现可用模型。
 dynamic_discovery = true
 # 模型发现结果的缓存时间；启用动态发现时必须大于 0。
