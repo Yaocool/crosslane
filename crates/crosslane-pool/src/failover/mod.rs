@@ -446,6 +446,14 @@ impl Failover {
             .count()
     }
 
+    /// A preview uses the new inventory in its plan. Only carry over
+    /// identity deadlines, not the previous inventory's membership.
+    pub(crate) fn transfer_in_backoff(&self, model: &str, identity: &str, now: u64) -> bool {
+        self.targets
+            .get(self.target_key(model))
+            .is_some_and(|t| t.in_backoff(identity, now))
+    }
+
     pub fn target_accepting(&self, cfg: &UntaggedConfig, now_ms: u64, model: &str) -> bool {
         let model = self.target_key(model);
         cfg.executing()
@@ -1122,12 +1130,12 @@ impl Failover {
                 self.revision = self.revision.saturating_add(1);
             }
         }
-        if let Some(limits) = target(cfg, &attempt.model) {
-            let Some(t) = self.targets.get_mut(&attempt.model) else {
-                return;
-            };
+        if let Some(t) = self.targets.get_mut(&attempt.model) {
+            // Removing a target while its POST is in flight stops quality
+            // sampling, but the upstream can still impose a retry deadline.
+            let limits = target(cfg, &attempt.model);
             let stamp = t.stamp();
-            if a.generation == t.generation {
+            if limits.is_some() && a.generation == t.generation {
                 if let Some(q) = &a.limits {
                     if !matches!(outcome, Outcome::Local | Outcome::Cancelled) {
                         t.record_judgment(Judgment::measure(

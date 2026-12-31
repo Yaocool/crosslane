@@ -1123,6 +1123,7 @@ fn pool_reason_label(reason: &str) -> &str {
         "legacy" => "常规调度",
         "policy_changed" => "策略已变更",
         "transfer_available" => "可接收分流",
+        "transfer_backoff" => "分流退避中",
         "primary_available" => "主模型可用",
         "primary_not_selected" => "已选用备用模型",
         _ => reason,

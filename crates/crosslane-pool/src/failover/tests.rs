@@ -2485,6 +2485,76 @@ fn overlapping_failures_preserve_the_longest_identity_backoff_during_a_pause() {
 }
 
 #[test]
+fn late_retry_after_survives_the_transition_from_pause_to_trial() {
+    for outcome in [
+        Outcome::Capacity {
+            retry_after_ms: 60_000,
+        },
+        Outcome::Shared {
+            retry_after_ms: 60_000,
+        },
+    ] {
+        let cfg = settings();
+        let mut c = Failover::default();
+        let q = full();
+        send(&mut c, &cfg, &q, 1, START);
+        send(&mut c, &cfg, &q, 2, START);
+        c.finish(&cfg, START + 1, 1, Outcome::Shared { retry_after_ms: 0 });
+        let trial = paused_until(&c, START + 1);
+        c.tick(&cfg, trial);
+        assert_eq!(c.snapshot(trial).targets[0].status, "trial");
+        // The other POST predates the pause, but its response gives a new
+        // deadline relative to receipt. Only a shared error blocks y too.
+        let now = trial + 1;
+        c.finish(&cfg, now, 2, outcome);
+        assert!(!c.reserve(&cfg, now, &q, 3, "x").allowed, "{outcome:?}");
+        let shared = matches!(outcome, Outcome::Shared { .. });
+        assert_eq!(c.reserve(&cfg, now, &q, 4, "y").allowed, !shared);
+        c.cancel(4);
+        assert!(!c.reserve(&cfg, now + 59_999, &q, 5, "x").allowed);
+        let ready = if shared {
+            paused_until(&c, now)
+        } else {
+            now + 60_000
+        };
+        assert!(ready >= now + 60_000);
+        assert!(c.reserve(&cfg, ready, &q, 6, "x").allowed);
+    }
+}
+
+#[test]
+fn removing_a_target_during_a_post_cannot_erase_its_retry_after() {
+    let mut cfg = settings();
+    cfg.claude.failover[0].allow_empty_start = true;
+    let mut off = cfg.clone();
+    off.transfer_target.clear();
+    off.claude.failover.clear();
+    for outcome in [
+        Outcome::Capacity {
+            retry_after_ms: 60_000,
+        },
+        Outcome::Shared {
+            retry_after_ms: 60_000,
+        },
+    ] {
+        let mut c = Failover::default();
+        let mut q = full();
+        send(&mut c, &cfg, &q, 1, START);
+        c.tick(&off, START + 1);
+        c.finish(&off, START + 2, 1, outcome);
+        c.tick(&cfg, START + 3);
+        let now = START + 10_000;
+        q.proof = absent(now);
+        q.arrived_ms = now;
+        assert!(!c.reserve(&cfg, now, &q, 2, "x").allowed, "{outcome:?}");
+        assert_eq!(
+            c.reserve(&cfg, now, &q, 3, "y").allowed,
+            matches!(outcome, Outcome::Capacity { .. })
+        );
+    }
+}
+
+#[test]
 fn identity_retry_after_cannot_lock_a_new_healthy_target_for_an_hour() {
     let cfg = settings();
     let mut c = Failover::default();

@@ -41,6 +41,38 @@ async fn fill(pool: &AccountPool, accounts: &[Account], n: usize) -> Vec<Account
 }
 
 #[tokio::test]
+async fn preview_excludes_a_backed_off_transfer_identity_without_disabling_native_gpt() {
+    let (pool, accounts) = takeover(&failover_config(3)).await;
+    let failed = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+        .await
+        .unwrap();
+    let blocked = failed.account_id();
+    failed.commit().unwrap();
+    failed.finish(LeaseOutcome::TransferFailure {
+        retry_after_ms: 60_000,
+    });
+
+    let (preview, scores) = pool
+        .explain_route(OPUS, &all_ids(&accounts), &transfer(OPUS))
+        .await;
+    assert!(preview.transferred);
+    assert_eq!(preview.eligible, accounts.len() - 1);
+    for score in scores {
+        assert_eq!(score.eligible, score.account_id != blocked, "{score:?}");
+        if score.account_id == blocked {
+            assert_eq!(score.reason, "transfer_backoff");
+        }
+    }
+    let next = routed(&pool, &accounts, OPUS, &transfer(OPUS))
+        .await
+        .unwrap();
+    assert_ne!(next.account_id(), blocked);
+    let native = pool.acquire(GPT, 0., &[blocked]).await.unwrap();
+    assert!(!native.transferred());
+    native.commit().unwrap();
+}
+
+#[tokio::test]
 async fn a_blocked_standby_cannot_authorize_a_spike_transfer() {
     let (pool, accounts) = seeded(&member_only(1), 6, 2).await;
     let active = fill(&pool, &accounts, 2).await;

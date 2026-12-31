@@ -198,7 +198,11 @@ impl Target {
     }
 
     pub fn usable(&self, id: &str, now: u64) -> bool {
-        self.identities.contains(id) && self.blocked.get(id).is_none_or(|at| *at <= now)
+        self.identities.contains(id) && !self.in_backoff(id, now)
+    }
+
+    pub fn in_backoff(&self, id: &str, now: u64) -> bool {
+        self.blocked.get(id).is_some_and(|at| *at > now)
     }
 
     // Settle elapsed time with the policy that was in force. Raising the
@@ -588,7 +592,7 @@ impl Target {
 
     pub fn terminal(
         &mut self,
-        cfg: &TransferTargetConfig,
+        cfg: Option<&TransferTargetConfig>,
         recovery: &RecoveryConfig,
         result: Completion<'_>,
     ) {
@@ -603,24 +607,23 @@ impl Target {
             within_slo,
         } = result;
         let current = generation == self.generation;
-        if let Some(old) = self.retry_at_ms {
-            // A sibling request can return a longer Retry-After after the
-            // first failure closed admission. Preserve its exact scope, but
-            // don't count it toward a new failure or recovery window.
+        let Some(cfg) =
+            cfg.filter(|_| self.retry_at_ms.is_none() && generation >= self.failure_floor)
+        else {
+            // A sibling POST can return a longer Retry-After during a
+            // pause, after a trial starts or while the target is disabled.
+            // Preserve its scope without counting stale votes.
             match outcome {
-                Outcome::Shared { retry_after_ms } => {
-                    self.retry_at_ms = Some(old.max(now.saturating_add(retry_after_ms)));
-                }
                 Outcome::Capacity { retry_after_ms } if retry_after_ms > 0 => {
                     self.block_identity(identity, now.saturating_add(retry_after_ms));
+                }
+                Outcome::Shared { retry_after_ms } if retry_after_ms > 0 => {
+                    self.pause(now, recovery, retry_after_ms);
                 }
                 _ => {}
             }
             return;
-        }
-        if generation < self.failure_floor {
-            return;
-        }
+        };
         if let Outcome::Shared { retry_after_ms } = outcome {
             self.pause(now, recovery, retry_after_ms);
             return;

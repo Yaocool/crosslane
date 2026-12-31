@@ -963,6 +963,96 @@ fn default_transfer() -> RouteRequest {
     }
 }
 
+async fn fail_only_target(
+    cfg: &Config,
+    had_claude: bool,
+    outcome: LeaseOutcome,
+) -> (AccountPool, [Account; 1]) {
+    let accounts = [account("only")];
+    let pool = AccountPool::new(accounts.to_vec(), cfg.pool.clone());
+    pool.apply_policy(cfg);
+    let now = scheduling_time_ms();
+    if had_claude {
+        sample(&pool, &accounts[0], &[OPUS, GPT], now - 50_000);
+    }
+    for at in [now - 30_000, now - 10] {
+        sample(&pool, &accounts[0], &[GPT], at);
+    }
+    pool.reconcile_schedule().await;
+    let first = routed(&pool, &accounts, OPUS, &default_transfer())
+        .await
+        .unwrap();
+    assert!(first.transferred());
+    first.commit().unwrap();
+    first.finish(outcome);
+    (pool, accounts)
+}
+
+#[tokio::test]
+async fn a_cold_start_target_cooldown_keeps_the_authorized_source_retryable() {
+    for outcome in [
+        LeaseOutcome::Shared {
+            retry_after_ms: 60_000,
+        },
+        LeaseOutcome::Region {
+            retry_after_ms: 60_000,
+        },
+        LeaseOutcome::Capacity {
+            retry_after_ms: 60_000,
+        },
+    ] {
+        let (pool, accounts) = fail_only_target(&capacity_defaults(), false, outcome).await;
+        let retry = routed(&pool, &accounts, OPUS, &default_transfer())
+            .await
+            .err();
+        assert!(
+            matches!(&retry, Some(PoolError::Unavailable(reason)) if reason != "model_unavailable"),
+            "{outcome:?}: {retry:?}"
+        );
+        let unknown = "claude-never-advertised";
+        let route = RouteRequest {
+            source: unknown.into(),
+            ..default_transfer()
+        };
+        assert_eq!(
+            routed(&pool, &accounts, unknown, &route).await.err(),
+            Some(PoolError::Unavailable("model_unavailable".into()))
+        );
+        assert_eq!(pool.queued(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_shared_outage_does_not_reveal_the_blocked_target_to_an_unauthorized_key() {
+    let mut cfg = capacity_defaults();
+    let shared = LeaseOutcome::Shared {
+        retry_after_ms: 60_000,
+    };
+    let (pool, accounts) = fail_only_target(&cfg, true, shared).await;
+    let strict = RouteRequest {
+        target: None,
+        require_original: true,
+        class: String::new(),
+        transfer_blocked: Some("original_required"),
+        ..default_transfer()
+    };
+    assert_eq!(
+        routed(&pool, &accounts, OPUS, &strict).await.err(),
+        Some(PoolError::Unavailable("shared_unavailable".into()))
+    );
+    cfg.api_key[0].allowed_models = vec![OPUS.into()];
+    pool.apply_policy(&cfg);
+    let denied = RouteRequest {
+        target: None,
+        transfer_blocked: Some("target_unauthorized"),
+        ..default_transfer()
+    };
+    assert_eq!(
+        routed(&pool, &accounts, OPUS, &denied).await.err(),
+        Some(PoolError::Unavailable("model_unavailable".into()))
+    );
+}
+
 #[tokio::test]
 async fn capacity_grant_rechecks_new_mapping_before_sending() {
     let mut cfg = capacity_defaults();

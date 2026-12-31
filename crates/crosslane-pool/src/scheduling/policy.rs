@@ -1104,6 +1104,20 @@ impl Live {
                     proof.status = ProofStatus::Unknown;
                 }
             }
+            let shared_failure = self.model_backoff(target, now).is_some();
+            // After the last Claude identity is released, a model-wide
+            // target cooldown leaves no candidates on either side. Keep
+            // this retryable for a known source without making it visible
+            // or authorizing a transfer.
+            if shared_failure
+                && result.preview.absent
+                && known_model
+                && proof.seen_claude
+                && proof.status == ProofStatus::Absent
+                && model_allowed(&self.policy, &req.route, target)
+            {
+                result.preview.reason = "shared_unavailable".into();
+            }
             let waiting = self
                 .queue
                 .iter()
@@ -1236,7 +1250,7 @@ impl Live {
                 burst_ready: result.normal.iter().any(|r| r.burst && !r.last_resort),
                 native_waiting: self.shared.native_waiting > 0,
                 shared_blocked: self.shared.other == 0,
-                shared_failure: self.model_backoff(target, now).is_some(),
+                shared_failure,
                 source_faster: false,
                 source_wait_ms: if scope_available > 0 {
                     Some(0)

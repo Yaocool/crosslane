@@ -254,13 +254,13 @@ impl Live {
             }
         }
         let applied = plan.simulate(scenario, now);
+        let controller = if self.enforcing() {
+            &self.persistent.failover
+        } else {
+            &self.shadow_failover
+        };
         let decision = self.configured().and_then(|cfg| {
             plan.transfer.as_ref().map(|input| {
-                let controller = if cfg.executing() {
-                    &self.persistent.failover
-                } else {
-                    &self.shadow_failover
-                };
                 if applied && scenario == RouteScenario::Recovered {
                     crate::failover::TransferDecision {
                         reason: "primary_available",
@@ -281,6 +281,19 @@ impl Live {
                 }
             })
         });
+        // Admission checks the identity again in reserve(). A read-only
+        // preview must apply the same backoff before reporting candidates.
+        if let Some(input) = &plan.transfer {
+            plan.targets.retain(|target| {
+                if controller.transfer_in_backoff(&input.target, &target.identity, now) {
+                    if let Some(reasons) = &mut plan.reasons {
+                        reasons.insert(target.id.clone(), "transfer_backoff");
+                    }
+                    return false;
+                }
+                true
+            });
+        }
         if detail {
             let mut routing = plan.diagnosis(req, now, self.policy_generation, decision.as_ref());
             routing["scenario"] = json!(scenario);
@@ -302,11 +315,6 @@ impl Live {
                 routing["capacity"]["remaining"] = Value::Null;
             }
             if let (Some(input), Some(cfg)) = (&plan.transfer, self.configured()) {
-                let controller = if cfg.executing() {
-                    &self.persistent.failover
-                } else {
-                    &self.shadow_failover
-                };
                 routing["history"] = json!(controller.history(cfg, input));
             }
             plan.preview.diagnostics = Some(routing);

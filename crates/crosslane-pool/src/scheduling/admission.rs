@@ -9,6 +9,7 @@ use super::policy::{Choice, Plan, PlanMode, Request};
 use super::{
     lock, next_id, scheduling_time_ms, Inventory, Live, RoutePreview, RouteRequest, WaitGuard,
 };
+use crate::failover::TransferPath;
 use crate::{AccountLease, AccountPool, PoolError};
 use crosslane_core::config::UntaggedConfig;
 
@@ -431,10 +432,22 @@ impl Live {
                     }
                 }
             }
+            // A cooldown can remove every target before admission, even for
+            // a proven full transfer that previously served this model.
+            // Keep that failure retryable without queueing a missing target.
+            let unavailable = decision.path == Some(TransferPath::Full)
+                && matches!(
+                    decision.reason,
+                    "target_paused" | "shared_unavailable" | "target_unavailable"
+                );
+            if input.eligible
+                && !decision.allowed
+                && plan.normal.is_empty()
+                && (!plan.targets.is_empty() || unavailable)
+            {
+                plan.preview.reason = decision.reason.into();
+            }
             if !plan.targets.is_empty() && input.eligible {
-                if !decision.allowed && plan.normal.is_empty() {
-                    plan.preview.reason = decision.reason.into();
-                }
                 if decision.allowed && !priority
                     || decision.reason == "target_full"
                     // An unsent reservation owns the last token. Its commit
