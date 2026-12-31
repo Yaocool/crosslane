@@ -39,43 +39,39 @@ fn proof(catalog: &Catalog, scope: &[&str], now: u64) -> Proof {
 fn group_confirmation_is_not_identity_release_and_survives_restart() {
     let mut catalog = Catalog::default();
     observe(&mut catalog, "claude", sample(0, 1, &[OPUS, GPT]));
-    for (start, end) in [(10, 20), (5020, 5030)] {
+    for (start, end) in [(10, 20), (1020, 1030)] {
         for id in ["claude", "gpt"] {
             observe(&mut catalog, id, sample(start, end, &[GPT]));
         }
     }
     assert_eq!(
-        proof(&catalog, &["claude", "gpt"], 5030).status,
+        proof(&catalog, &["claude", "gpt"], 1030).status,
         ProofStatus::Absent
     );
     assert_eq!(
-        view(&catalog, "gpt", 5030).group,
+        view(&catalog, "gpt", 1030).group,
         Some(AccountGroup::NonClaude)
     );
-    let pending = view(&catalog, "claude", 5030);
+    let pending = view(&catalog, "claude", 1030);
     assert_eq!(pending.status, CatalogStatus::Pending);
     assert!(pending.protected && pending.group.is_none());
     assert_eq!(pending.confirmations, 1);
     assert_eq!(pending.models, [GPT]);
     let mut catalog: Catalog =
         serde_json::from_slice(&serde_json::to_vec(&catalog).unwrap()).unwrap();
-    assert!(!view(&catalog, "claude", 20_019).refresh_due);
-    assert!(view(&catalog, "claude", 20_020).refresh_due);
-    observe(&mut catalog, "claude", sample(20_019, 20_020, &[GPT]));
+    assert!(!view(&catalog, "claude", 2_019).refresh_due);
+    assert!(view(&catalog, "claude", 2_020).refresh_due);
+    observe(&mut catalog, "claude", sample(2_019, 2_020, &[GPT]));
     assert_eq!(
-        view(&catalog, "claude", 20_020).status,
+        view(&catalog, "claude", 2_020).status,
         CatalogStatus::Pending
     );
-    observe(&mut catalog, "claude", sample(20_020, 20_100, &[GPT]));
-    let released = view(&catalog, "claude", 20_100);
+    observe(&mut catalog, "claude", sample(2_020, 2_100, &[GPT]));
+    let released = view(&catalog, "claude", 2_100);
     assert_eq!(released.group, Some(AccountGroup::NonClaude));
     assert!(!released.protected && released.seen_claude);
-    observe(
-        &mut catalog,
-        "claude",
-        sample(20_101, 20_200, &[HAIKU, GPT]),
-    );
-    let restored = view(&catalog, "claude", 20_200);
+    observe(&mut catalog, "claude", sample(2_101, 2_200, &[HAIKU, GPT]));
+    let restored = view(&catalog, "claude", 2_200);
     assert_eq!(restored.group, Some(AccountGroup::Claude));
     assert_eq!(restored.confirmations, 0);
     assert!(!restored.models.iter().any(|model| model == OPUS));
@@ -106,22 +102,22 @@ fn shorter_gap_preserves_stronger_evidence_but_cannot_be_reused_as_a_long_gap() 
         CatalogStatus::NonClaude
     );
 
-    observe(&mut catalog, "pending", sample(20_003, 20_004, &[GPT]));
+    observe(&mut catalog, "pending", sample(2_003, 2_004, &[GPT]));
     assert_eq!(
-        view(&catalog, "pending", 20_004).status,
+        view(&catalog, "pending", 2_004).status,
         CatalogStatus::Pending
     );
-    observe(&mut catalog, "pending", sample(20_004, 20_005, &[GPT]));
+    observe(&mut catalog, "pending", sample(2_004, 2_005, &[GPT]));
     assert_eq!(
-        view(&catalog, "pending", 20_005).status,
+        view(&catalog, "pending", 2_005).status,
         CatalogStatus::NonClaude
     );
     assert_eq!(
-        catalog.view("pending", &old, 20_005).status,
+        catalog.view("pending", &old, 2_005).status,
         CatalogStatus::Pending
     );
-    assert!(catalog.record("pending", &old, sample(20_006, 20_007, &[GPT])));
-    assert_eq!(catalog.view("pending", &old, 20_007).confirmations, 1);
+    assert!(catalog.record("pending", &old, sample(2_006, 2_007, &[GPT])));
+    assert_eq!(catalog.view("pending", &old, 2_007).confirmations, 1);
 }
 
 #[test]
@@ -197,21 +193,21 @@ fn ordered_rounds_need_full_coverage_and_an_end_to_start_gap() {
     observe(&mut catalog, "a", sample(0, 100, &[GPT]).in_round(1));
     observe(&mut catalog, "b", sample(101, 200, &[GPT]).in_round(1));
     assert_eq!(proof(&catalog, scope, 200).pending_since_ms, Some(200));
-    observe(&mut catalog, "a", sample(5199, 5201, &[GPT]).in_round(2));
-    observe(&mut catalog, "b", sample(5200, 5202, &[GPT]).in_round(2));
-    assert_eq!(proof(&catalog, scope, 5202).status, ProofStatus::Pending);
+    observe(&mut catalog, "a", sample(1199, 1201, &[GPT]).in_round(2));
+    observe(&mut catalog, "b", sample(1200, 1202, &[GPT]).in_round(2));
+    assert_eq!(proof(&catalog, scope, 1202).status, ProofStatus::Pending);
     for id in scope {
-        observe(&mut catalog, id, sample(5300, 5301, &[GPT]).scoped());
+        observe(&mut catalog, id, sample(1300, 1301, &[GPT]).scoped());
     }
-    assert_eq!(proof(&catalog, scope, 5301).status, ProofStatus::Pending);
-    observe(&mut catalog, "a", sample(5400, 5500, &[GPT]).in_round(3));
-    assert_eq!(proof(&catalog, scope, 5500).status, ProofStatus::Pending);
-    observe(&mut catalog, "b", sample(5600, 5700, &[GPT]).in_round(3));
-    let confirmed = proof(&catalog, scope, 5700);
+    assert_eq!(proof(&catalog, scope, 1301).status, ProofStatus::Pending);
+    observe(&mut catalog, "a", sample(1400, 1500, &[GPT]).in_round(3));
+    assert_eq!(proof(&catalog, scope, 1500).status, ProofStatus::Pending);
+    observe(&mut catalog, "b", sample(1600, 1700, &[GPT]).in_round(3));
+    let confirmed = proof(&catalog, scope, 1700);
     assert_eq!(confirmed.status, ProofStatus::Absent);
     assert_eq!(confirmed.started_ms, Some(0));
-    assert_eq!(confirmed.finished_ms, Some(5700));
-    assert_eq!(confirmed.valid_until_ms, Some(905_500));
+    assert_eq!(confirmed.finished_ms, Some(1700));
+    assert_eq!(confirmed.valid_until_ms, Some(901_500));
     observe(
         &mut catalog,
         "a",
@@ -219,9 +215,9 @@ fn ordered_rounds_need_full_coverage_and_an_end_to_start_gap() {
     );
     assert_eq!(
         proof(&catalog, scope, 200_100).valid_until_ms,
-        Some(905_500)
+        Some(901_500)
     );
-    assert_ne!(proof(&catalog, scope, 905_500).status, ProofStatus::Absent);
+    assert_ne!(proof(&catalog, scope, 901_500).status, ProofStatus::Absent);
 }
 
 #[test]
@@ -579,11 +575,11 @@ fn auto_never_certifies_a_named_claude_or_an_unprotected_gpt_account() {
 fn auto_return_interrupts_both_absence_checks_without_claiming_claude_recovery() {
     let mut catalog = Catalog::default();
     observe(&mut catalog, "a", sample(0, 1, &["auto", OPUS, GPT]));
-    for at in [10, 5010] {
+    for at in [10, 1010] {
         observe(&mut catalog, "a", sample(at, at, &[GPT]));
     }
-    assert_eq!(view(&catalog, "a", 5010).status, CatalogStatus::Pending);
-    assert_eq!(proof(&catalog, &["a"], 5010).status, ProofStatus::Absent);
+    assert_eq!(view(&catalog, "a", 1010).status, CatalogStatus::Pending);
+    assert_eq!(proof(&catalog, &["a"], 1010).status, ProofStatus::Absent);
     observe(
         &mut catalog,
         "a",

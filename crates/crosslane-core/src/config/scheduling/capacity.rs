@@ -43,7 +43,7 @@ impl Default for CapacityFailoverConfig {
             allow_zero_on_duty: true,
             allow_empty_start: true,
             allow_recovery_probe: true,
-            absence_recheck_seconds: 5,
+            absence_recheck_seconds: 1,
             recovery_stable_seconds: 120,
             recovery_grace_seconds: 300,
             max_inflight: 50,

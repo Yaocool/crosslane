@@ -453,7 +453,8 @@ async fn two_throttled_accounts_reduce_the_page_rate_without_marking_claude_abse
         .await;
     let now = scheduling_time_ms();
     let mut ids = Vec::new();
-    for (account, limit) in [(&first, 12), (&other, 6)] {
+    let rate = crosslane_core::config::CatalogConfig::DEFAULT_RATE;
+    for (account, limit) in [(&first, rate), (&other, rate / 2)] {
         ids.push(identity_key(account));
         assert!(pool.record_catalog(
             account,

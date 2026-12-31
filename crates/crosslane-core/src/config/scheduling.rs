@@ -624,7 +624,7 @@ pub struct CatalogConfig {
 }
 
 impl CatalogConfig {
-    pub const DEFAULT_RATE: u64 = 12;
+    pub const DEFAULT_RATE: u64 = 80;
 
     fn default_rate(value: &u64) -> bool {
         *value == Self::DEFAULT_RATE
@@ -638,10 +638,10 @@ impl Default for CatalogConfig {
     fn default() -> Self {
         Self {
             absence_confirmations: 2,
-            // Independent confirmations run alongside the service-wide
-            // recheck. Leave time for both scans within a typical minute.
-            confirmation_interval_seconds: 20,
-            refresh_seconds: 30,
+            // Identity release and whole-scope absence each require two
+            // independent observations. Their timers run in parallel.
+            confirmation_interval_seconds: 2,
+            refresh_seconds: 5,
             max_requests_per_second: Self::DEFAULT_RATE,
             max_stale_seconds: Self::MAX_STALE_SECONDS,
         }
@@ -727,7 +727,7 @@ impl Default for FailoverConfig {
             source_models: Vec::new(),
             when: FailoverWhen::default(),
             target_mapping: String::new(),
-            absence_recheck_seconds: 5,
+            absence_recheck_seconds: 1,
             max_round_seconds: 60,
             recovery_stable_seconds: 120,
             recovery_grace_seconds: 300,

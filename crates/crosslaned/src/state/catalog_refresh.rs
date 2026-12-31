@@ -17,7 +17,7 @@ use super::{lock, read_lock, AppState};
 #[cfg(test)]
 mod tests;
 
-const MAX_DISCOVERY_CALLS: usize = 8;
+pub(crate) const MAX_DISCOVERY_CALLS: usize = 20;
 type Discovery = Result<(Vec<ModelInfo>, ModelSource), KiroError>;
 
 pub(crate) struct CatalogFlight {

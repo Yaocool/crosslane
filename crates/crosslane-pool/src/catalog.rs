@@ -119,6 +119,9 @@ pub struct Proof {
     pub status: ProofStatus,
     pub scope_size: usize,
     pub confirmed: usize,
+    /// Scheduling hint only. A mixed sweep cannot authorize a transfer.
+    #[serde(skip)]
+    pub pending_losses: usize,
     pub seen_claude: bool,
     pub first_positive_ms: Option<u64>,
     pub last_positive_ms: Option<u64>,
@@ -974,6 +977,12 @@ impl Catalog {
             };
             proof.last_positive_ms = proof.last_positive_ms.max(last);
             let status = entry.status(cfg, now_ms);
+            if status == CatalogStatus::Pending
+                && last.is_some()
+                && entry.source == CatalogSource::Upstream
+            {
+                proof.pending_losses += 1;
+            }
             let offered = model.is_none_or(|key| {
                 entry
                     .verified

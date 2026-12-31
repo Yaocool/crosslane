@@ -264,6 +264,9 @@ fn capacity_fields(preset: &Table, upgrade: bool) -> Result<Table> {
                 return Ok(Table::new());
             }
         } else if upgrade {
+            // The v7 migration widens only the original model list. In
+            // particular, keep its explicit five-second confirmation gap.
+            fields.retain(|key, _| key == "source_models" || !preset.contains_key(key));
             return Ok(fields);
         }
     }

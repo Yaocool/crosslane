@@ -720,7 +720,7 @@ async fn refresh_models_in(
                 // independent, bounded Kiro absence-confirmation schedule.
                 refreshed.push("kiro: scheduled independently".into());
             } else {
-                match refresh_kiro_models(state, account_ids, None, false).await {
+                match refresh_kiro_models(state, account_ids, None, false, None).await {
                     Ok(result) => refreshed.push(format!("kiro: {result}")),
                     Err(error) => failures.push(format!("kiro: {error}")),
                 }
@@ -770,6 +770,7 @@ async fn refresh_kiro_models(
     account_ids: Option<&HashSet<String>>,
     round: Option<u64>,
     timer: bool,
+    background: Option<&mut tokio::task::JoinSet<anyhow::Result<String>>>,
 ) -> anyhow::Result<String> {
     let pool = state.pool();
     let revision = state.catalog_refresh.revision();
@@ -801,7 +802,17 @@ async fn refresh_kiro_models(
             catalog::priority(&config, &pool, account, urgent.contains(&account.id))
         });
     }
-    let parallelism = if scheduled { 8 } else { 1 };
+    // Only a periodic full scan has a background worker. Priority puts all
+    // managed accounts first, without changing the original metadata order.
+    let tail = background.and_then(|tasks| {
+        let managed = accounts.partition_point(|(_, account)| config.pool.schedules(&account.tags));
+        (managed > 0 && managed < accounts.len()).then(|| (tasks, accounts.split_off(managed)))
+    });
+    let parallelism = if scheduled {
+        crate::state::MAX_DISCOVERY_CALLS
+    } else {
+        1
+    };
     // Reserve the whole timer round before applying the concurrency bound.
     // A batch reaching a later member first can supply its one observation.
     let jobs = accounts
@@ -842,24 +853,61 @@ async fn refresh_kiro_models(
             Err(error) => failures.push(format!("{account_id}: {error}")),
         }
     }
-    let discovered = discovered.finish();
-    if discovered.is_empty() && !failures.is_empty() {
-        anyhow::bail!("model discovery failed: {}", failures.join("; "));
-    }
-    let count = discovered.len();
-    // A scoped refresh only saw one service's accounts, so merge to keep models
-    // discovered through accounts outside that scope.
-    let merge = partial || (scheduled && !failures.is_empty());
-    anyhow::ensure!(
-        state.publish_model_catalog(revision, scan, discovered, merge),
-        "discarded model discovery from a superseded configuration"
-    );
-    if scheduled {
+    // Merge the managed portion immediately. Keep its original indices and
+    // scan fence for the final replacement, even if a newer scan intervenes.
+    let merge = partial || tail.is_some() || (scheduled && !failures.is_empty());
+    let ready = if tail.is_some() {
+        discovered.clone()
+    } else {
+        std::mem::take(&mut discovered)
+    };
+    let result = publish_kiro_models(state, revision, scan, ready, &failures, merge);
+    if scheduled && result.is_ok() {
         // Publish capacity, proof and handoff changes as part of the same
         // completed sweep. An immediate admin read must not mix the new
         // directory with the previous second's staffing or backup approval.
         pool.reconcile_schedule().await;
     }
+    if let Some((tasks, accounts)) = tail {
+        let state = Arc::clone(state);
+        let pool = pool.clone();
+        tasks.spawn(async move {
+            // Queue at most one page at a time on the shared rate limiter
+            // so a large unrelated inventory can't crowd out managed scans.
+            for (index, account) in accounts {
+                anyhow::ensure!(
+                    state.catalog_refresh.revision() == revision,
+                    "discarded model discovery from a superseded configuration"
+                );
+                match state.discover_account_models(&pool, &account).await {
+                    Ok(models) => discovered.add(index, models),
+                    Err(error) => failures.push(format!("{}: {error}", account.id)),
+                }
+            }
+            let merge = !failures.is_empty();
+            publish_kiro_models(&state, revision, scan, discovered, &failures, merge)
+        });
+    }
+    result
+}
+
+fn publish_kiro_models(
+    state: &AppState,
+    revision: u64,
+    scan: u64,
+    discovered: DiscoveredModels,
+    failures: &[String],
+    merge: bool,
+) -> anyhow::Result<String> {
+    let discovered = discovered.finish();
+    if discovered.is_empty() && !failures.is_empty() {
+        anyhow::bail!("model discovery failed: {}", failures.join("; "));
+    }
+    let count = discovered.len();
+    anyhow::ensure!(
+        state.publish_model_catalog(revision, scan, discovered, merge),
+        "discarded model discovery from a superseded configuration"
+    );
     Ok(format!("ok: {count} models, {} failures", failures.len()))
 }
 
@@ -867,7 +915,7 @@ type DiscoveryOrder = (usize, usize);
 
 /// Keep just one copy per real ID, even when hundreds of accounts serve it.
 /// Priority and network completion order cannot change metadata precedence.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct DiscoveredModels {
     models: HashMap<String, (DiscoveryOrder, crosslane_kiro::ModelInfo)>,
     schemas: HashMap<String, (DiscoveryOrder, serde_json::Value)>,

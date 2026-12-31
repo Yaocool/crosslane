@@ -53,7 +53,12 @@ async fn read_config(daemon: &Daemon) -> Config {
     cfg
 }
 
-async fn configure(daemon: &Daemon, claude_count: usize, gpt_only: usize) {
+async fn configure(
+    daemon: &Daemon,
+    claude_count: usize,
+    gpt_only: usize,
+    confirmation_gaps: Option<(u64, u64)>,
+) {
     let mut cfg = read_config(daemon).await;
     let example =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/kiro-scheduling.toml");
@@ -82,6 +87,10 @@ async fn configure(daemon: &Daemon, claude_count: usize, gpt_only: usize) {
     rule.service_ids.clone_from(&mapping.service_ids);
     rule.api_key_ids = vec![key_id];
     rule.when = FailoverWhen::ClaudeGroupEmpty;
+    if let Some((identity, group)) = confirmation_gaps {
+        policy.catalog.confirmation_interval_seconds = identity;
+        rule.absence_recheck_seconds = group;
+    }
     rule.quality.as_mut().unwrap().accepted = true;
     cfg.pool.untagged = Some(policy);
     publish(daemon, &cfg).await;
@@ -208,20 +217,26 @@ async fn fixture(
     count: Arc<AtomicUsize>,
     delay: Duration,
 ) -> (MockServer, Daemon, u16) {
-    timed_fixture(accounts, count, delay, Arc::default()).await
+    timed_fixture(accounts, count, delay, Duration::ZERO, Arc::default()).await
 }
+
+type CatalogStarts = Arc<std::sync::Mutex<Vec<(Instant, usize)>>>;
 
 async fn timed_fixture(
     accounts: usize,
     count: Arc<AtomicUsize>,
-    delay: Duration,
-    starts: Arc<std::sync::Mutex<Vec<Instant>>>,
+    generation_delay: Duration,
+    catalog_delay: Duration,
+    starts: CatalogStarts,
 ) -> (MockServer, Daemon, u16) {
     let upstream = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/ListAvailableModels"))
         .respond_with(move |request: &wiremock::Request| {
-            starts.lock().unwrap().push(Instant::now());
+            starts
+                .lock()
+                .unwrap()
+                .push((Instant::now(), account_index(request)));
             let inventory = count.load(Ordering::SeqCst);
             let ids = if inventory == WITHOUT_SONNET && account_index(request) == 0 {
                 vec![SOURCE, FUTURE, "auto", TARGET, TERRA]
@@ -240,16 +255,22 @@ async fn timed_fixture(
                 .into_iter()
                 .map(|id| json!({"modelId":id,"creditMultiplier":1.0}))
                 .collect::<Vec<_>>();
-            ResponseTemplate::new(200).set_body_json(json!({"models":models}))
+            ResponseTemplate::new(200)
+                .set_delay(catalog_delay)
+                .set_body_json(json!({"models":models}))
         })
         .mount(&upstream)
         .await;
     Mock::given(method("POST"))
         .and(path("/generateAssistantResponse"))
-        .respond_with(ResponseTemplate::new(200).set_delay(delay).set_body_raw(
-            generation_body("pong"),
-            "application/vnd.amazon.eventstream",
-        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(generation_delay)
+                .set_body_raw(
+                    generation_body("pong"),
+                    "application/vnd.amazon.eventstream",
+                ),
+        )
         .mount(&upstream)
         .await;
     let port = unused_tcp_port();
@@ -536,10 +557,18 @@ async fn default_capacity_can_start_on_verified_terra_only_and_respects_key_perm
         explain(&daemon, &cfg, SOURCE, "current").await["predicted_model"],
         TERRA
     );
+    // Even without Claude history this is a proven, previously successful
+    // transfer. A temporary target outage must not turn into a permanent 400.
+    reject_target_once(&upstream, TERRA).await;
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 503);
+    assert_eq!(generate(&daemon, port, SOURCE, false).await, 503);
     cfg.api_key[0].allowed_models = vec![SOURCE.into()];
     publish(&daemon, &cfg).await;
     assert_ne!(generate(&daemon, port, SOURCE, false).await, 200);
-    assert_eq!(posted_models(&upstream).await, [(0, TERRA.into())]);
+    assert_eq!(
+        posted_models(&upstream).await,
+        [(0, TERRA.into()), (0, TERRA.into())]
+    );
     daemon.stop().await;
 }
 
@@ -693,6 +722,55 @@ mode = "{mode}"
 }
 
 #[tokio::test]
+async fn slow_unmanaged_catalog_does_not_block_the_managed_timer() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let count = Arc::new(AtomicUsize::new(1));
+    let (upstream, daemon, _) = fixture(2, Arc::clone(&count), Duration::ZERO).await;
+    expect_ok(
+        daemon
+            .call(
+                "account.tag",
+                json!({"ids":["acc_00000002"],"add":["outside"]}),
+            )
+            .await,
+    );
+    let started = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&started);
+    Mock::given(method("GET"))
+        .and(path("/ListAvailableModels"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer test-scheduling-1",
+        ))
+        .respond_with(move |_: &wiremock::Request| {
+            signal.notify_one();
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(5))
+                .set_body_json(json!({"models":[{"modelId":TERRA,"creditMultiplier":1.0}]}))
+        })
+        .with_priority(1)
+        .mount(&upstream)
+        .await;
+    let mut cfg = read_config(&daemon).await;
+    cfg.pool
+        .untagged
+        .get_or_insert_default()
+        .catalog
+        .refresh_seconds = 1;
+    publish(&daemon, &cfg).await;
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .unwrap();
+    until(&daemon, |s| s["claude_accounts"] == 1).await;
+    count.store(0, Ordering::SeqCst);
+    until_for(&daemon, Duration::from_secs(3), |s| {
+        s["pending_accounts"] == 1
+    })
+    .await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn selected_scope_keeps_the_service_boundary_and_shows_pending_catalogs() {
     use crosslane_core::config::ServiceAccountTags;
     let _guard = HTTP_TEST_LOCK.lock().await;
@@ -795,7 +873,9 @@ async fn verified_loss_uses_an_authorized_target_once_and_recovery_prefers_claud
     let _guard = HTTP_TEST_LOCK.lock().await;
     let claude = Arc::new(AtomicUsize::new(6));
     let (upstream, daemon, port) = fixture(8, Arc::clone(&claude), Duration::ZERO).await;
-    configure(&daemon, 6, 2).await;
+    // A longer, explicitly configured identity gap must keep newly
+    // affected accounts out of the target pool until they are reverified.
+    configure(&daemon, 6, 2, Some((20, 5))).await;
     assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
     assert_eq!(generate(&daemon, port, "kiro-fast", false).await, 200);
     let pool = expect_ok(
@@ -821,7 +901,7 @@ async fn verified_loss_uses_an_authorized_target_once_and_recovery_prefers_claud
         detected.duration_since(removed),
         detected.elapsed()
     );
-    // The example explicitly requires a five-second end-to-start gap.
+    // This policy explicitly requires a five-second end-to-start gap.
     assert!(removed.elapsed() >= Duration::from_secs(5));
     until(&daemon, |s| {
         s["failover"]["scopes"][0]["first_success_ms"].is_number()
@@ -856,37 +936,72 @@ async fn verified_loss_uses_an_authorized_target_once_and_recovery_prefers_claud
 }
 
 #[tokio::test]
-#[ignore = "real catalog clock, two automatic failover scenarios"]
-async fn automatic_claude_loss_reaches_gpt_within_a_minute_without_manual_refresh() {
+#[ignore = "real catalog clock, four automatic failover scenarios"]
+async fn automatic_claude_loss_reaches_gpt_within_ten_seconds_without_manual_refresh() {
     let _guard = HTTP_TEST_LOCK.lock().await;
-    for ready in [2, 0] {
+    for (ready, mid_sweep, excluded) in [(2, true, 2), (2, false, 0), (0, false, 0), (0, true, 0)] {
         let original = 120 - ready;
         let claude = Arc::new(AtomicUsize::new(original));
         let starts = Arc::default();
+        // Also cover positive responses in flight at the time of the loss.
+        let catalog_delay = if mid_sweep {
+            Duration::from_millis(200)
+        } else {
+            Duration::ZERO
+        };
         let (upstream, daemon, port) = timed_fixture(
             120,
             Arc::clone(&claude),
-            Duration::ZERO,
+            catalog_delay,
+            catalog_delay,
             Arc::clone(&starts),
         )
         .await;
-        configure(&daemon, original, ready).await;
+        if excluded > 0 {
+            // Keep the last accounts in the scheduled pool but outside this
+            // service. A scoped recheck cannot replace their regular scan.
+            let mut cfg = read_config(&daemon).await;
+            cfg.proxy_service[0].excluded_account_ids = (120 - excluded..120)
+                .map(|i| format!("acc_{:08}", i + 1))
+                .collect();
+            publish(&daemon, &cfg).await;
+        }
+        configure(&daemon, original, ready, None).await;
         assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
         assert_eq!(generate(&daemon, port, "auto", false).await, 200);
+        if mid_sweep {
+            // Leave the first few accounts with a positive observation in
+            // this sweep. They must be checked promptly in the next one.
+            let target = starts.lock().unwrap().len() + 10;
+            until_for(&daemon, Duration::from_secs(12), |_| {
+                starts.lock().unwrap().len() >= target
+            })
+            .await;
+        }
         // No config change or manual refresh after the upstream change.
         let removed = Instant::now();
         claude.store(0, Ordering::SeqCst);
-        until_for(&daemon, Duration::from_secs(45), |s| {
-            s["pending_accounts"] == original
-                && s["refresh_seconds"] == 30
-                && s["confirmation_interval_seconds"] == 20
-                && s["current_requests_per_second_limit"] == 12
+        let budget = Duration::from_secs(10);
+        until_for(&daemon, budget, |s| {
+            // During a mixed sweep some accounts can finish both identity
+            // checks before others get their first negative observation.
+            s["claude_accounts"] == 0
+                && s["pending_accounts"].as_u64().unwrap()
+                    + s["non_claude_accounts"].as_u64().unwrap()
+                    == 120
+                && s["refresh_seconds"] == 5
+                && s["confirmation_interval_seconds"] == 2
+                && s["current_requests_per_second_limit"] == 80
         })
         .await;
         let detected = removed.elapsed();
+        assert!(
+            detected < Duration::from_secs(10),
+            "detection took {detected:?}"
+        );
         assert_eq!(generate(&daemon, port, SOURCE, false).await, 503);
         assert_ne!(generate(&daemon, port, "auto", false).await, 200);
-        until_for(&daemon, Duration::from_secs(35), |s| {
+        until_for(&daemon, budget.saturating_sub(removed.elapsed()), |s| {
             s["failover"]["scopes"][0]["approved"] == true
                 && s["accounts"]
                     .as_array()
@@ -896,11 +1011,15 @@ async fn automatic_claude_loss_reaches_gpt_within_a_minute_without_manual_refres
         })
         .await;
         assert_ne!(generate(&daemon, port, SOURCE, true).await, 200);
+        let before_transfer = Instant::now();
         assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
         let elapsed = removed.elapsed();
-        eprintln!("Kiro mock, {original} lost / {ready} GPT-only, automatic detection {detected:?}, first GPT response {elapsed:?}");
-        assert!(elapsed >= Duration::from_secs(if ready > 0 { 5 } else { 20 }));
-        assert!(elapsed < Duration::from_secs(60));
+        eprintln!("Kiro mock, {original} lost / {ready} GPT-only, {excluded} excluded, mid-sweep={mid_sweep}, catalog delay {catalog_delay:?}, automatic detection {detected:?}, first GPT response {elapsed:?}");
+        assert!(elapsed >= Duration::from_secs(if ready > 0 { 1 } else { 2 }));
+        assert!(
+            elapsed < budget,
+            "first successful GPT response took {elapsed:?}"
+        );
         // The approved source is the exact Claude ID. Loss of the auto
         // router must not widen that permission to another request.
         assert_ne!(generate(&daemon, port, "auto", false).await, 200);
@@ -909,8 +1028,8 @@ async fn automatic_claude_loss_reaches_gpt_within_a_minute_without_manual_refres
             .lock()
             .unwrap()
             .iter()
-            .copied()
-            .filter(|&t| t >= removed)
+            .map(|&(t, _)| t)
+            .filter(|&t| t >= removed && t < before_transfer)
             .collect::<Vec<_>>();
         assert!(pages.len() >= 240);
         let peak = pages
@@ -926,7 +1045,7 @@ async fn automatic_claude_loss_reaches_gpt_within_a_minute_without_manual_refres
             .unwrap();
         eprintln!("ListAvailableModels: {} pages, peak {peak}/s", pages.len());
         // Measure at the mock, allowing for scheduler and loopback jitter.
-        assert!(pages[119].duration_since(pages[0]) >= Duration::from_millis(9800));
+        assert!(pages[119].duration_since(pages[0]) >= Duration::from_millis(1400));
         let calls = requests
             .iter()
             .filter(|r| r.url.path() == "/generateAssistantResponse")
@@ -940,21 +1059,38 @@ async fn automatic_claude_loss_reaches_gpt_within_a_minute_without_manual_refres
                 expected
             );
         }
-        assert!(ready == 0 || account_index(calls[2]) >= original);
+        // A former Claude account may now qualify alongside a GPT-only
+        // account. Independently check its wire observations before sending.
+        let selected = account_index(calls[2]);
+        assert!(selected < 120 - excluded);
+        for outside in 120 - excluded..120 {
+            assert!(
+                starts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|&(at, id)| { id == outside && at >= removed && at < before_transfer }),
+                "regular refresh omitted account {outside}"
+            );
+        }
+        if selected < original {
+            let samples = starts.lock().unwrap();
+            let mut checks = samples.iter().filter_map(|&(at, id)| {
+                (id == selected && at >= removed && at + catalog_delay <= before_transfer)
+                    .then_some(at)
+            });
+            let first = checks.next().unwrap();
+            assert!(checks.any(|at| at >= first + catalog_delay + Duration::from_secs(2)));
+        }
         daemon.stop().await;
     }
 }
 
-#[tokio::test]
-async fn simultaneous_loss_stops_target_replays_and_lets_claude_return_independently() {
-    let _guard = HTTP_TEST_LOCK.lock().await;
-    let claude = Arc::new(AtomicUsize::new(6));
-    let (upstream, daemon, port) = fixture(8, Arc::clone(&claude), Duration::ZERO).await;
-    configure(&daemon, 6, 2).await;
+async fn reject_target_once(upstream: &MockServer, model: &str) {
     Mock::given(method("POST"))
         .and(path("/generateAssistantResponse"))
         .and(wiremock::matchers::body_partial_json(json!({
-            "conversationState":{"currentMessage":{"userInputMessage":{"modelId":TARGET}}}
+            "conversationState":{"currentMessage":{"userInputMessage":{"modelId":model}}}
         })))
         .respond_with(
             ResponseTemplate::new(503)
@@ -963,9 +1099,17 @@ async fn simultaneous_loss_stops_target_replays_and_lets_claude_return_independe
         )
         .with_priority(1)
         .expect(1)
-        .mount(&upstream)
+        .mount(upstream)
         .await;
+}
 
+#[tokio::test]
+async fn simultaneous_loss_stops_target_replays_and_lets_claude_return_independently() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let claude = Arc::new(AtomicUsize::new(6));
+    let (upstream, daemon, port) = fixture(8, Arc::clone(&claude), Duration::ZERO).await;
+    configure(&daemon, 6, 2, None).await;
+    reject_target_once(&upstream, TARGET).await;
     claude.store(0, Ordering::SeqCst);
     refresh(&daemon).await;
     until(&daemon, |s| s["failover"]["scopes"][0]["approved"] == true).await;
@@ -982,10 +1126,14 @@ async fn simultaneous_loss_stops_target_replays_and_lets_claude_return_independe
     let client = reqwest::Client::new();
     for _ in 0..12 {
         let request = chat_request(&client, &daemon, port, SOURCE).timeout(Duration::from_secs(8));
-        wave.spawn(async move { request.send().await.unwrap().status().as_u16() });
+        wave.spawn(async move {
+            let response = request.send().await.unwrap();
+            let status = response.status().as_u16();
+            assert_eq!(status, 503, "{}", response.text().await.unwrap());
+        });
     }
     while let Some(result) = wave.join_next().await {
-        assert_eq!(result.unwrap(), 503);
+        result.unwrap();
     }
     assert_eq!(generate(&daemon, port, SOURCE, true).await, 503);
     claude.store(6, Ordering::SeqCst);
@@ -1308,11 +1456,7 @@ async fn mapped_scheduling_single_model_outage_custom_target_acl_and_recovery() 
     let count = Arc::new(AtomicUsize::new(1));
     let (upstream, daemon, port) = fixture(2, Arc::clone(&count), Duration::ZERO).await;
     let mut cfg = read_config(&daemon).await;
-    cfg.pool
-        .untagged
-        .get_or_insert_default()
-        .catalog
-        .refresh_seconds = 3;
+    cfg.pool.untagged = Some(Default::default());
     cfg.model_mapping = vec![
         routing_map("old", "replace", "claude*", TERRA),
         routing_map("specific", "replace", "claude-opus*", SONNET),
@@ -1328,8 +1472,9 @@ async fn mapped_scheduling_single_model_outage_custom_target_acl_and_recovery() 
     publish(&daemon, &cfg).await;
     until(&daemon, |s| s["on_duty"] == 1).await;
     assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    let lost = Instant::now();
     count.store(WITHOUT_SONNET, Ordering::SeqCst);
-    until(&daemon, |s| {
+    until_for(&daemon, Duration::from_secs(10), |s| {
         s["failover"]["scopes"].as_array().is_some_and(|rows| {
             rows.iter()
                 .any(|r| r["model"] == SONNET && r["proof_status"] == "absent")
@@ -1341,6 +1486,7 @@ async fn mapped_scheduling_single_model_outage_custom_target_acl_and_recovery() 
     assert_eq!(v["evidence"]["group_status"], "present");
     assert_eq!(v["predicted_model"], TARGET, "{v}");
     assert_eq!(generate(&daemon, port, SOURCE, false).await, 200);
+    assert!(lost.elapsed() < Duration::from_secs(10));
     let bad = explain(&daemon, &cfg, "claude-typo-9", "current").await;
     assert!(bad["predicted_model"].is_null(), "{bad}");
     cfg.api_key[0].allowed_models = vec!["claude*".into(), TERRA.into()];

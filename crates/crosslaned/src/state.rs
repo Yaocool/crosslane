@@ -41,6 +41,7 @@ use crate::tasks::TaskRegistry;
 mod catalog_refresh;
 mod maintenance;
 use catalog_refresh::CatalogRefresh;
+pub(crate) use catalog_refresh::MAX_DISCOVERY_CALLS;
 pub(crate) use maintenance::RefreshTarget;
 
 pub struct TokenRefreshReport {

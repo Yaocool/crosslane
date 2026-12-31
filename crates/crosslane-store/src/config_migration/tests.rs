@@ -186,7 +186,7 @@ fn old_and_new_spelling_keep_shorthand_and_never_double_apply_it() {
             assert!(result.text.contains("# keep"));
             let doc: Value = result.text.parse().unwrap();
             let p = &doc["pool"][name];
-            assert_eq!(p["catalog"]["max_requests_per_second"].as_integer(), Some(12));
+            assert_eq!(p["catalog"]["max_requests_per_second"].as_integer(), Some(80));
             assert_eq!(p["catalog"]["refresh_seconds"].as_integer(), Some(300));
             let applied = result.config.pool.untagged.unwrap();
             assert!(applied.claude.failover.is_empty());

@@ -97,11 +97,11 @@ rotation_enabled = false
 
 [pool.untagged.catalog]
 absence_confirmations = 2
-# 账号转组复核与整组缺失复查并行。两次可信目录至少相隔 20 秒。
-confirmation_interval_seconds = 20
-refresh_seconds = 30
+# 账号转组复核与整组缺失复查并行。两次可信目录至少相隔 2 秒。
+confirmation_interval_seconds = 2
+refresh_seconds = 5
 # 全实例共享目录请求速率，包含分页、手动刷新和后台复查。
-# max_requests_per_second = 12
+# max_requests_per_second = 80
 # 目录和整组缺失证明的有效期均不能超过 900 秒。
 max_stale_seconds = 900
 
@@ -149,7 +149,7 @@ api_key_ids = ["ak_example"]
 source_models = ["claude-opus-5"]
 when = "never"
 target_mapping = "sol-non-claude"
-absence_recheck_seconds = 5
+absence_recheck_seconds = 1
 max_round_seconds = 60
 recovery_stable_seconds = 120
 recovery_grace_seconds = 300

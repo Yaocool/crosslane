@@ -34,7 +34,7 @@ triggers = ["capacity_shortage"]
 allow_zero_on_duty = true
 allow_empty_start = true
 allow_recovery_probe = true
-absence_recheck_seconds = 5
+absence_recheck_seconds = 1
 recovery_stable_seconds = 120
 recovery_grace_seconds = 300
 # 所有服务共享的转入预算。正常名额和可借名额优先给原 Claude 型号。

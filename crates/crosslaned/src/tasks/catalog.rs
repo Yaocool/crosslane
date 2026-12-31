@@ -76,11 +76,14 @@ pub(super) fn priority(config: &Config, pool: &AccountPool, account: &Account, u
     let view = pool.catalog_view(account);
     if !view.blocked.is_empty() || !view.trials.is_empty() || (urgent && view.refresh_due) {
         0
-    } else if view.status == CatalogStatus::Pending || view.group.is_none() {
+    } else if view.group.is_none() && view.status != CatalogStatus::Pending {
         1
     } else if view.refresh_due {
         2
     } else {
+        // Keep recently checked pending and healthy accounts in sweep order.
+        // After a mid-sweep outage, promoting the pending tail would delay
+        // the first missing sample for the still-healthy head by another scan.
         3
     }
 }
@@ -285,10 +288,13 @@ impl Recheck {
     /// sweeps. New independent first-round evidence restarts the minimum gap.
     fn due(&mut self, after_round: Option<u64>, gap_ms: u64, now_ms: u64) -> bool {
         if self.after_round != after_round {
+            // Keep the first unconsumed deadline. Otherwise regular scans
+            // slightly closer than the gap can postpone a recheck forever.
+            let waiting = self.after_round.is_some() && self.attempts == 0;
             self.after_round = after_round;
             // Only a completed first round warrants an expedited second.
             // Losing an anchor to another failure must not clear backoff.
-            if let Some(end) = after_round {
+            if let Some(end) = after_round.filter(|_| !waiting) {
                 self.not_before_ms = end.saturating_add(gap_ms);
                 self.attempts = 0;
             }
@@ -307,9 +313,12 @@ struct RefreshSchedule {
     next_regular_ms: u64,
     next_full_ms: u64,
     last_regular_ms: u64,
+    earliest_wake_ms: u64,
     revision: u64,
     policy_since_ms: u64,
     checking: HashMap<(String, String), Recheck>,
+    // Own the non-managed tail of a full scan so shutdown cancels it.
+    background: tokio::task::JoinSet<anyhow::Result<String>>,
     booked_since: HashMap<String, u64>,
 }
 
@@ -335,35 +344,68 @@ impl RefreshSchedule {
     fn wake(&mut self) {
         // A batch of account-file edits can wake the worker repeatedly. Each
         // new unverified member is still picked up by the urgent branch.
-        self.next_regular_ms = self
-            .next_regular_ms
-            .min(self.last_regular_ms.saturating_add(15_000));
-        // Account edits may add an account outside the scheduled tags.
+        self.next_regular_ms = self.next_regular_ms.min(self.earliest_wake_ms);
+        // Let a same-revision tail finish. Restarting from its first account
+        // on every edit starves later accounts. The owner and scan fences
+        // still discard stale results; coalesce edits into one follow-up.
         self.next_full_ms = 0;
+    }
+
+    fn begin_full(&mut self, now: u64, timing: Cadence) -> bool {
+        if now < self.next_regular_ms || now < self.next_full_ms || !self.background.is_empty() {
+            return false;
+        }
+        self.next_full_ms = now.saturating_add(timing.full_ms);
+        true
     }
 
     fn completed(&mut self, started: u64, finished: u64, timing: Cadence) {
         self.last_regular_ms = started;
-        if started >= self.next_full_ms {
-            self.next_full_ms = started.saturating_add(timing.full_ms);
-        }
         // Start-to-start cadence avoids adding the full sweep duration to
-        // every cycle. Never spin trying to catch up after a slow scan.
-        self.next_regular_ms = started
-            .saturating_add(timing.managed_ms)
-            .min(self.next_full_ms);
+        // every cycle. An overdue full scan is waiting for its worker, not
+        // a reason to spin or move the full deadline past the pending edit.
+        self.next_regular_ms = started.saturating_add(timing.managed_ms);
+        if self.next_full_ms > started {
+            self.next_regular_ms = self.next_regular_ms.min(self.next_full_ms);
+        }
+        let cooldown = finished.saturating_add((timing.managed_ms / 4).clamp(250, 1_000));
         if self.next_regular_ms <= finished {
-            self.next_regular_ms =
-                finished.saturating_add((timing.managed_ms / 4).clamp(250, 1_000));
+            self.next_regular_ms = cooldown;
+        }
+        // File edits during a slow scan must not bypass its cooldown.
+        self.earliest_wake_ms = started.saturating_add(15_000).max(cooldown);
+    }
+
+    fn completed_scope(&mut self, finished: u64, timing: Cadence) {
+        // A scoped scan finishing just before the regular sweep cannot
+        // count as its first observation unless there is at least a second
+        // between them. Keep the next sweep whole for overlapping services.
+        // Only defer once per period, and never past a full-cache deadline.
+        if self.next_regular_ms <= self.last_regular_ms.saturating_add(timing.managed_ms) {
+            self.next_regular_ms = self
+                .next_regular_ms
+                .max(finished.saturating_add(1_000).min(self.next_full_ms));
         }
     }
 
     async fn tick(&mut self, state: &Arc<AppState>) {
+        while let Some(result) = self.background.try_join_next() {
+            let status = match result {
+                Ok(Ok(status)) => status,
+                Ok(Err(_)) => "catalog evidence incomplete".into(),
+                Err(_) => "background catalog refresh failed".into(),
+            };
+            state.task_registry.record("kiro_catalog", status);
+            if self.next_full_ms <= scheduling_time_ms() {
+                self.wake();
+            }
+        }
         let config = state.config.routing();
         let Some(timing) = cadence(&config) else {
             self.next_regular_ms = 0;
             self.next_full_ms = 0;
             self.checking.clear();
+            self.background = Default::default();
             self.booked_since.clear();
             state.task_registry.record("kiro_catalog", "idle");
             return;
@@ -373,6 +415,7 @@ impl RefreshSchedule {
         let revision = state.catalog_refresh.revision();
         if revision != self.revision {
             self.checking.clear();
+            self.background = Default::default();
             self.booked_since.clear();
             self.revision = revision;
             if revision > 1 {
@@ -382,7 +425,8 @@ impl RefreshSchedule {
             self.next_full_ms = 0;
         }
         let regular = now >= self.next_regular_ms;
-        let full = regular && now >= self.next_full_ms;
+        let full = self.begin_full(now, timing);
+        let mut covers_managed = regular;
         let (ids, round) = if full {
             (None, Some(now))
         } else {
@@ -400,6 +444,9 @@ impl RefreshSchedule {
                 })
             };
             if regular || !sweep.is_empty() {
+                // An expedited scan of every managed account also satisfies
+                // the regular scan. Never postpone a due full-cache refresh.
+                covers_managed |= sweep.len() == active.len() && now < self.next_full_ms;
                 (Some(sweep), Some(now))
             } else {
                 let upcoming = pool.catalog_urgent_ids();
@@ -432,15 +479,29 @@ impl RefreshSchedule {
         let result = if ids.as_ref().is_some_and(HashSet::is_empty) {
             Ok("idle".into())
         } else {
-            refresh_kiro_models(state, ids.as_ref(), round, true).await
+            refresh_kiro_models(
+                state,
+                ids.as_ref(),
+                round,
+                true,
+                full.then_some(&mut self.background),
+            )
+            .await
         };
-        if regular {
+        if covers_managed {
             self.completed(now, scheduling_time_ms(), timing);
+        } else if round.is_some() && result.is_ok() {
+            self.completed_scope(scheduling_time_ms(), timing);
         }
-        state.task_registry.record(
-            "kiro_catalog",
-            result.unwrap_or_else(|_| "catalog evidence incomplete".into()),
-        );
+        if full && !self.background.is_empty() {
+            // The full scan is counted once, when its final merge completes.
+            state.task_registry.catalog_progress();
+        } else {
+            state.task_registry.record(
+                "kiro_catalog",
+                result.unwrap_or_else(|_| "catalog evidence incomplete".into()),
+            );
+        }
     }
 
     fn confirmations(
@@ -482,6 +543,24 @@ impl RefreshSchedule {
                 let proof = pool.catalog_proof(&identities, rule);
                 let key = (rule.name.clone(), service.id.clone());
                 let anchor = match proof.status {
+                    // A loss mid-sweep leaves earlier positive results in
+                    // place. Start a fresh round on a cluster of losses, but
+                    // never use that mixed sweep as an absence observation.
+                    ProofStatus::Present
+                        if proof.confirmed == proof.scope_size
+                            && proof.pending_losses >= policy.claude.incident.loss_identities =>
+                    {
+                        None
+                    }
+                    ProofStatus::Present
+                        if rule.automatic && proof.confirmed == proof.scope_size =>
+                    {
+                        let Some(at) = pool.pending_model_recheck(&rule.name, &service.id) else {
+                            self.checking.remove(&key);
+                            continue;
+                        };
+                        Some(at)
+                    }
                     ProofStatus::Pending => proof.pending_since_ms,
                     ProofStatus::Absent if proof.renewal_due => proof.pending_since_ms,
                     // The pool fences old evidence on reapproval. Start a
@@ -527,7 +606,7 @@ mod tests {
         let mut cfg = Config::default();
         assert!(interval_ms(&cfg).is_none());
         cfg.pool.untagged = Some(UntaggedConfig::default());
-        assert_eq!(interval_ms(&cfg), Some(30_000));
+        assert_eq!(interval_ms(&cfg), Some(5_000));
         cfg.pool.untagged.as_mut().unwrap().catalog.refresh_seconds = 300;
         assert_eq!(interval_ms(&cfg), Some(300_000));
         cfg.pool.untagged.as_mut().unwrap().catalog.refresh_seconds = 7;
@@ -540,15 +619,18 @@ mod tests {
     fn fast_managed_sweeps_do_not_accelerate_unrelated_tags_or_delay_cache_expiry() {
         let mut cfg = Config::default();
         cfg.pool.untagged = Some(UntaggedConfig::default());
+        cfg.pool.untagged.as_mut().unwrap().catalog.refresh_seconds = 30;
         let timing = cadence(&cfg).unwrap();
         assert_eq!(timing.full_ms, 300_000);
         let mut schedule = RefreshSchedule::default();
         for i in 0..10 {
             let start = i * 30_000;
             assert_eq!(schedule.next_regular_ms, start);
+            assert_eq!(schedule.begin_full(start, timing), i == 0);
             schedule.completed(start, start + 100, timing);
             assert_eq!(schedule.next_full_ms, 300_000);
         }
+        assert!(schedule.begin_full(300_000, timing));
         schedule.completed(300_000, 300_100, timing);
         assert_eq!(schedule.next_full_ms, 600_000);
         schedule.wake();
@@ -557,10 +639,48 @@ mod tests {
         cfg.models.cache_ttl_ms = 75_000;
         let timing = cadence(&cfg).unwrap();
         for start in [315_000, 345_000, 375_000] {
+            assert_eq!(schedule.begin_full(start, timing), start == 315_000);
             schedule.completed(start, start + 100, timing);
         }
         assert_eq!(schedule.next_regular_ms, 390_000);
         assert_eq!(schedule.next_full_ms, 390_000);
+    }
+
+    #[tokio::test]
+    async fn repeated_edits_let_the_tail_finish_and_coalesce_into_one_full_rescan() {
+        let timing = Cadence {
+            managed_ms: 5_000,
+            full_ms: 300_000,
+        };
+        let mut schedule = RefreshSchedule::default();
+        assert!(schedule.begin_full(0, timing));
+        let (release, pending) = tokio::sync::oneshot::channel();
+        schedule.background.spawn(async move {
+            pending.await?;
+            Ok("tail completed".into())
+        });
+        schedule.completed(0, 100, timing);
+        for start in [5_000, 10_000] {
+            for _ in 0..100 {
+                schedule.wake();
+            }
+            assert_eq!(schedule.next_regular_ms, start);
+            assert!(!schedule.begin_full(start, timing));
+            schedule.completed(start, start + 100, timing);
+            assert_eq!(schedule.next_full_ms, 0);
+        }
+        release.send(()).unwrap();
+        let result = schedule.background.join_next().await.unwrap().unwrap();
+        assert_eq!(result.unwrap(), "tail completed");
+        assert!(!schedule.begin_full(14_999, timing));
+        assert!(schedule.begin_full(15_000, timing));
+        schedule.completed(15_000, 15_100, timing);
+        assert!(!schedule.begin_full(20_000, timing));
+        assert_eq!(schedule.next_full_ms, 315_000);
+        schedule.completed(20_000, 40_000, timing);
+        schedule.wake();
+        assert!(!schedule.begin_full(40_000, timing));
+        assert!(schedule.begin_full(41_000, timing));
     }
 
     #[test]
@@ -583,21 +703,21 @@ mod tests {
         let timing = cadence(&cfg).unwrap();
         assert_eq!(timing.managed_ms, 4_000);
         let mut schedule = RefreshSchedule::default();
+        assert!(schedule.begin_full(90_000, timing));
         schedule.completed(90_000, 91_500, timing);
         assert_eq!(schedule.next_regular_ms, 94_000);
         // Even the last response in another 1.5 second sweep can arrive
         // before the earliest previous snapshot expires.
         assert!(schedule.next_regular_ms + 1_500 < 96_000);
+        assert!(schedule.begin_full(94_000, timing));
         schedule.completed(94_000, 100_000, timing);
         assert!(schedule.next_regular_ms > 100_000);
-        schedule.completed(
-            110_000,
-            111_000,
-            Cadence {
-                managed_ms: 300_000,
-                full_ms: 300_000,
-            },
-        );
+        let timing = Cadence {
+            managed_ms: 300_000,
+            full_ms: 300_000,
+        };
+        assert!(schedule.begin_full(110_000, timing));
+        schedule.completed(110_000, 111_000, timing);
         for _ in 0..100 {
             schedule.wake();
         }
@@ -686,22 +806,34 @@ mod tests {
     }
 
     #[test]
-    fn whole_scope_confirmation_includes_exhausted_accounts_and_new_policy_boundaries() {
-        let mut cfg = Config::default();
-        let mut policy = UntaggedConfig::default();
-        policy.claude.failover.push(FailoverConfig {
-            name: "scope".into(),
-            enabled: true,
-            when: FailoverWhen::ClaudeGroupEmpty,
-            service_ids: vec!["service".into()],
-            ..Default::default()
-        });
-        cfg.pool.untagged = Some(policy);
-        cfg.proxy_service.push(ProxyServiceConfig {
-            id: "service".into(),
-            ..Default::default()
-        });
-        let members = (1..=2)
+    fn a_newer_scan_does_not_postpone_an_outstanding_recheck() {
+        let mut check = Recheck::default();
+        assert!(!check.due(Some(100), 5_000, 1_100));
+        assert!(!check.due(Some(100), 5_000, 5_099));
+        assert!(check.due(Some(5_100), 5_000, 6_100));
+        assert!(!check.due(Some(5_100), 5_000, 6_101));
+    }
+
+    #[test]
+    fn overlapping_scopes_keep_a_complete_regular_round_after_a_scoped_scan() {
+        let timing = Cadence {
+            managed_ms: 5_000,
+            full_ms: 300_000,
+        };
+        let mut schedule = RefreshSchedule::default();
+        assert!(schedule.begin_full(0, timing));
+        schedule.completed(0, 1_900, timing);
+        schedule.completed_scope(4_900, timing);
+        assert_eq!(schedule.next_regular_ms, 5_900);
+        schedule.completed_scope(5_800, timing);
+        assert_eq!(schedule.next_regular_ms, 5_900);
+        schedule.completed(295_000, 297_000, timing);
+        schedule.completed_scope(299_800, timing);
+        assert_eq!(schedule.next_regular_ms, 300_000);
+    }
+
+    fn catalog_members(count: usize) -> Vec<Account> {
+        (1..=count)
             .map(|i| {
                 serde_json::from_value::<Account>(serde_json::json!({
                     "id":format!("acc_{i:08}"), "email":format!("{i}@example.com"), "created_at":1,
@@ -711,7 +843,100 @@ mod tests {
                 }))
                 .unwrap()
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    #[test]
+    fn a_fresh_pending_sample_does_not_jump_ahead_of_unchecked_members() {
+        let mut cfg = Config::default();
+        cfg.pool.untagged = Some(UntaggedConfig::default());
+        let members = catalog_members(2);
+        let pool = AccountPool::new(members.clone(), cfg.pool.clone());
+        let now = scheduling_time_ms();
+        for account in &members {
+            assert!(pool.record_catalog(
+                account,
+                CatalogSample::upstream(now - 1_000, now - 900, vec!["claude-opus-5".into()])
+            ));
+        }
+        assert!(pool.record_catalog(
+            &members[1],
+            CatalogSample::upstream(now - 100, now, vec!["gpt-5.6-sol".into()])
+        ));
+        assert_eq!(pool.catalog_view(&members[0]).status, CatalogStatus::Claude);
+        assert_eq!(
+            pool.catalog_view(&members[1]).status,
+            CatalogStatus::Pending
+        );
+        assert_eq!(
+            priority(&cfg, &pool, &members[0], false),
+            priority(&cfg, &pool, &members[1], false)
+        );
+    }
+
+    fn whole_scope_config(gap: u64) -> Config {
+        let mut cfg = Config::default();
+        let mut policy = UntaggedConfig::default();
+        policy.claude.failover.push(FailoverConfig {
+            name: "scope".into(),
+            enabled: true,
+            absence_recheck_seconds: gap,
+            when: FailoverWhen::ClaudeGroupEmpty,
+            service_ids: vec!["service".into()],
+            ..Default::default()
+        });
+        cfg.pool.untagged = Some(policy);
+        cfg.proxy_service.push(ProxyServiceConfig {
+            id: "service".into(),
+            ..Default::default()
+        });
+        cfg
+    }
+
+    #[test]
+    fn mixed_sweep_expedites_a_fresh_round_without_granting_failover_or_bypassing_backoff() {
+        let cfg = whole_scope_config(1);
+        let members = catalog_members(3);
+        let accounts = members.iter().collect::<Vec<_>>();
+        let pool = AccountPool::new(members.clone(), cfg.pool.clone());
+        let mut schedule = RefreshSchedule::default();
+        let now = scheduling_time_ms();
+        let record = |account: &Account, at, model: &str| {
+            assert!(
+                pool.record_catalog(account, CatalogSample::upstream(at, at, vec![model.into()]))
+            );
+        };
+        for account in &members {
+            record(account, now - 1_000, "claude-opus-5");
+        }
+        record(&members[1], now - 200, "gpt-5.6-sol");
+        assert!(schedule
+            .confirmations(&cfg, &pool, &accounts, now, |_| true)
+            .is_empty());
+        record(&members[2], now - 100, "gpt-5.6-sol");
+        let ids = members.iter().map(identity_key).collect::<Vec<_>>();
+        assert_eq!(
+            pool.catalog_proof(&ids, &FailoverConfig::default()).status,
+            ProofStatus::Present
+        );
+        assert!(schedule
+            .confirmations(&cfg, &pool, &accounts, now, |a| a.id != members[1].id)
+            .is_empty());
+        assert_eq!(
+            schedule
+                .confirmations(&cfg, &pool, &accounts, now, |_| true)
+                .len(),
+            3
+        );
+        assert!(schedule
+            .confirmations(&cfg, &pool, &accounts, now + 1, |_| true)
+            .is_empty());
+    }
+
+    #[test]
+    fn whole_scope_confirmation_includes_exhausted_accounts_and_new_policy_boundaries() {
+        let cfg = whole_scope_config(5);
+        let members = catalog_members(2);
         let pool = AccountPool::new(members.clone(), cfg.pool.clone());
         let accounts = members.iter().collect::<Vec<_>>();
         let start = scheduling_time_ms() - 20_000;
