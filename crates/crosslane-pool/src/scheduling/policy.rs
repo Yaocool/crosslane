@@ -213,7 +213,7 @@ impl Request {
         ids: Option<&HashSet<String>>,
         excluded: &HashSet<String>,
     ) -> Self {
-        let frozen = live
+        let frozen: HashMap<_, _> = live
             .inventory
             .iter()
             .filter(|(id, row)| {
@@ -222,8 +222,20 @@ impl Request {
             })
             .map(|(id, row)| (id.clone(), row.key.clone()))
             .collect();
+        let model = local(model);
+        // Credit conditions run after the first account was selected. Resolve
+        // the new target against that same identity for previews and sends.
+        let credit_model = if route.legacy_credit.is_some()
+            && !route.exact_model
+            && model_allowed(&live.policy, route, model)
+        {
+            let models = live.catalog_ids(model, frozen.keys(), true);
+            crosslane_translate::model::resolve_dynamic_model(model, &models)
+        } else {
+            None
+        };
         Self {
-            model: local(model).to_owned(),
+            model: credit_model.unwrap_or_else(|| model.to_owned()),
             route: route.clone(),
             ids: Arc::new(frozen),
             excluded: Arc::new(excluded.clone()),
@@ -340,8 +352,10 @@ impl Request {
             let rule = &config.model_mapping[index];
             if rule.target_account_group.is_some()
                 || r.mapped_primary.as_ref().is_some_and(|mapped| {
-                    !crosslane_translate::model::maps_claude(rule, &r.source)
-                        || !equivalent(mapped, &self.model)
+                    (r.failover.is_some()
+                        && !crosslane_translate::model::maps_claude(rule, &r.source))
+                        || !model_allowed(config, r, mapped)
+                        || (!r.auxiliary && !equivalent(r.primary_model(), &self.model))
                         || !rule.target_models.iter().enumerate().any(|(i, m)| {
                             equivalent(local(m), mapped)
                                 && rule.weights.as_ref().and_then(|w| w.get(i)) != Some(&0)
@@ -396,13 +410,8 @@ impl Request {
                 && r.api_key_ids.contains(&route.key)
                 && r.matches_source(&self.model)
         })?;
-        if !equivalent(
-            route
-                .mapped_primary
-                .as_deref()
-                .unwrap_or_else(|| local(&route.source)),
-            &self.model,
-        ) || !model_allowed(config, route, &self.model)
+        if !equivalent(local(route.primary_model()), &self.model)
+            || !model_allowed(config, route, &self.model)
         {
             return None;
         }
@@ -526,6 +535,36 @@ impl Plan {
 }
 
 impl Live {
+    pub(super) fn catalog_ids<'a>(
+        &self,
+        model: &str,
+        ids: impl Iterator<Item = &'a String>,
+        scheduled: bool,
+    ) -> Vec<String> {
+        let mut models = HashSet::new();
+        let cfg = self.configured().filter(|_| scheduled);
+        let now = super::scheduling_time_ms();
+        for row in ids.filter_map(|id| self.inventory.get(id)) {
+            if !row.info.enabled || row.duplicate {
+                continue;
+            }
+            if let Some(cfg) = cfg.filter(|_| self.manages(&row.info.tags)) {
+                let catalog = self.verified_catalog(row, &cfg.catalog, now);
+                if catalog.group.is_some() {
+                    models.extend(catalog.models);
+                }
+            } else if let Ok(cache) = row.state.supported_models.try_read() {
+                models.extend(cache.iter().flat_map(|cache| cache.ids.iter().cloned()));
+            }
+            if models.contains(model) {
+                return vec![model.to_owned()];
+            }
+        }
+        let mut models: Vec<_> = models.into_iter().collect();
+        models.sort_unstable();
+        models
+    }
+
     pub(super) fn model_backoff(&self, model: &str, now: u64) -> Option<u64> {
         if self.persistent.model_backoff.is_empty() {
             return None;
@@ -743,11 +782,13 @@ impl Live {
                 let model = if req.model.is_empty() {
                     Some(String::new())
                 } else if let Some(models) = row.legacy_models.as_ref() {
-                    if req.route.exact_model {
+                    if req.route.exact_catalog_match(&req.model) {
                         resolve_model_alias(&req.model, models)
                     } else {
                         crosslane_translate::model::resolve_dynamic_model(&req.model, models)
                     }
+                } else if req.route.catalog_selected(&req.model) {
+                    None
                 } else {
                     row.state
                         .account

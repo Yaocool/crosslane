@@ -591,7 +591,7 @@ async fn dispatch_upstream(
                         || policy.legacy_credit != context.remaining_percent
                         || lease.model() != mapped_model
                     {
-                        policy.bind_credit_mapping(&rule.name, context.remaining_percent);
+                        policy.bind_credit_mapping(rule, context.remaining_percent);
                         policy
                             .root
                             .record_credit_mapping(rule, requested_model, &mapped_model);

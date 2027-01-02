@@ -368,6 +368,19 @@ impl AccountPool {
         self.scheduler.enabled() && lock(&self.scheduler.live).enforcing()
     }
 
+    /// Resolve once across this service's current catalogs. A busy account
+    /// still advertises its version, so queue pressure cannot change the ID.
+    /// The scheduler then measures capacity for that single version.
+    pub fn resolve_kiro_model(
+        &self,
+        model: &str,
+        ids: &HashSet<String>,
+        scheduled: bool,
+    ) -> Option<String> {
+        let models = lock(&self.scheduler.live).catalog_ids(model, ids.iter(), scheduled);
+        crosslane_translate::model::resolve_dynamic_model(model, &models)
+    }
+
     /// Preserve discovered names when a service temporarily loses Claude.
     /// The serving layer still checks visibility and the key's model ACL.
     pub fn claude_source_ids(&self, ids: &HashSet<String>) -> Vec<String> {
@@ -402,7 +415,7 @@ impl AccountPool {
         route: &RouteRequest,
         scenario: RouteScenario,
     ) -> (RoutePreview, Vec<ScoreExplanation>) {
-        let mut scores = self.explain_legacy(model).await;
+        let mut scores = self.explain_legacy(model, route).await;
         scores.retain(|s| ids.contains(&s.account_id));
         if !self.scheduler.enabled() {
             return (self.legacy_preview(model, ids).await, scores);
@@ -434,7 +447,7 @@ impl AccountPool {
 
     pub async fn explain(&self, model: &str) -> Vec<ScoreExplanation> {
         if !self.scheduler.enabled() {
-            return self.explain_legacy(model).await;
+            return self.explain_legacy(model, &RouteRequest::default()).await;
         }
         let ids = self
             .accounts

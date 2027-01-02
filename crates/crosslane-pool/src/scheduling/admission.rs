@@ -702,10 +702,12 @@ impl AccountPool {
         let narrowed = legacy_scope
             .or_else(|| ids.map(|all| all.difference(excluded).cloned().collect::<HashSet<_>>()));
         let mut lease = self.acquire_legacy(model, narrowed.as_ref(), route).await?;
-        if route.exact_model && !model.is_empty() {
+        if route.exact_catalog_match(model) && !model.is_empty() {
             if let Some(cache) = lease.state.supported_models.read().await.as_ref() {
                 lease.model = crosslane_translate::model::resolve_model_alias(model, &cache.ids)
                     .ok_or(PoolError::RouteChanged)?;
+            } else if route.catalog_selected(model) {
+                return Err(PoolError::RouteChanged);
             }
         }
         Ok(lease)

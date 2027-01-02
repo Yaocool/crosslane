@@ -494,6 +494,59 @@ async fn feedback_during_an_account_write_preserves_throttling_only_for_the_same
 }
 
 #[tokio::test]
+async fn version_resolution_uses_only_the_scoped_catalog_and_pins_one_version() {
+    let request = "claude-opus-5.6";
+    let lower = "claude-opus-5.5";
+    for scheduled in [false, true] {
+        let mut config = fixed(3, 1);
+        if !scheduled {
+            config.pool.untagged = None;
+        }
+        let accounts = [account("a"), account("b"), account("c")];
+        let pool = AccountPool::new(accounts.to_vec(), config.pool);
+        for (account, model) in accounts.iter().zip([OPUS, lower, request]) {
+            let state = pool.get(&account.id).await.unwrap();
+            if scheduled {
+                sample(&pool, account, &[model], scheduling_time_ms() - 10);
+                // An unverified account cache must never win over scheduling evidence.
+                state.set_supported_models([request.into()]).await;
+            } else {
+                state.set_supported_models([model.into()]).await;
+            }
+        }
+        pool.reconcile_schedule().await;
+        assert_eq!(
+            pool.resolve_kiro_model(request, &all_ids(&accounts), scheduled)
+                .as_deref(),
+            Some(request)
+        );
+        let scope = &accounts[..2];
+        let primary = pool
+            .resolve_kiro_model(request, &all_ids(scope), scheduled)
+            .unwrap();
+        assert_eq!(primary, lower);
+        let route = RouteRequest {
+            source: request.into(),
+            resolved_primary: Some(primary.clone()),
+            ..Default::default()
+        };
+        // The only 5.5 account may be off duty. A 5-only account
+        // cannot count toward its capacity even then.
+        let (view, scores) = pool.explain_route(&primary, &all_ids(scope), &route).await;
+        assert!(view.visible && view.model == lower, "{view:?}");
+        assert_eq!(
+            scores.iter().find(|s| s.account_id == "a").unwrap().reason,
+            "model_unavailable"
+        );
+        if !scheduled {
+            let lease = routed(&pool, scope, &primary, &route).await.unwrap();
+            assert_eq!(lease.account_id(), "b");
+            assert_eq!(lease.model(), lower);
+        }
+    }
+}
+
+#[tokio::test]
 async fn exact_model_is_enforced_for_tagged_and_mixed_scopes_through_commit() {
     for mixed in [false, true] {
         let mut tagged = account("tagged");

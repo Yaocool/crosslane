@@ -1878,8 +1878,7 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
             } else if let Some(rule) = credit_rule {
                 // Match the real quota remap's same-identity reacquisition.
                 let mut remap = policy.clone();
-                remap.bind_credit_mapping(&rule.name, context.remaining_percent);
-                remap.exact_model |= rule.kind == "direct";
+                remap.bind_credit_mapping(rule, context.remaining_percent);
                 let result = pool
                     .preview_route(
                         &route.mapped,

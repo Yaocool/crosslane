@@ -10,11 +10,20 @@ use std::sync::{Arc, Mutex};
 
 /// A tagged account may lose the exact wire model while waiting for a
 /// connection. Never resolve to a different family member at this point.
-fn exact_model_current(state: &AccountState, account: &Account, model: &str) -> bool {
+fn exact_model_current(
+    route: &RouteRequest,
+    state: &AccountState,
+    account: &Account,
+    model: &str,
+) -> bool {
     model.is_empty()
+        || !route.exact_catalog_match(model)
         || state.supported_models.try_read().is_ok_and(|cache| {
             cache.as_ref().map_or_else(
-                || crate::pool::can_serve_subscription(account, model),
+                || {
+                    !route.catalog_selected(model)
+                        && crate::pool::can_serve_subscription(account, model)
+                },
                 |models| models.ids.iter().any(|id| id == model),
             )
         })
@@ -285,7 +294,7 @@ impl Live {
                 return Err(PoolError::RouteChanged);
             }
         } else if self.over_legacy_limit(row.active)
-            || req.route.exact_model && !exact_model_current(owner, account, &a.model)
+            || !exact_model_current(&req.route, owner, account, &a.model)
         {
             return Err(PoolError::RouteChanged);
         }
@@ -655,7 +664,7 @@ impl AccountLease {
             )
             || (!current.enabled && (!self.probe || guarded))
             || expected.is_some_and(|a| !Self::same_credentials(&current, a))
-            || (self.route.exact_model && !exact_model_current(&self.state, &current, self.model()))
+            || !exact_model_current(&self.route, &self.state, &current, self.model())
         {
             return Err(PoolError::RouteChanged);
         }

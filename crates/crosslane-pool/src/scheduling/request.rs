@@ -520,9 +520,11 @@ pub struct RouteRequest {
     /// This request could use automatic routing if the service became fully
     /// managed. An unqualified multi-provider request never opts into it.
     pub capacity_eligible: bool,
-    /// Exact Claude primary after the one ordinary rewrite. The source
-    /// remains the client input for authorization and mapping revalidation.
+    /// Target of the ordinary rewrite, before version resolution.
+    /// The source remains the client input for authorization and revalidation.
     pub mapped_primary: Option<String>,
+    /// Concrete catalog ID used for capacity, transfer approval and pricing.
+    pub resolved_primary: Option<String>,
     /// An ordinary request can still match a credit condition once its
     /// primary account is known. Never override a strict or transferred route.
     pub allow_capacity_credit_override: bool,
@@ -542,13 +544,36 @@ pub struct RouteRequest {
 }
 
 impl RouteRequest {
+    pub fn primary_model(&self) -> &str {
+        self.resolved_primary
+            .as_deref()
+            .or(self.mapped_primary.as_deref())
+            .unwrap_or(&self.source)
+    }
+
+    /// A catalog choice is shared by the whole request scope. Do not
+    /// substitute again on an account with a different set of versions.
+    pub fn exact_catalog_match(&self, model: &str) -> bool {
+        self.exact_model || self.catalog_selected(model)
+    }
+
+    pub(crate) fn catalog_selected(&self, model: &str) -> bool {
+        !self.auxiliary
+            && self
+                .resolved_primary
+                .as_deref()
+                .is_some_and(|id| super::policy::equivalent(id, model))
+    }
+
     /// An account-specific mapping needs a fresh permit for the same account.
     /// Do not carry the previous conditional transfer into that reservation.
-    pub fn bind_credit_mapping(&mut self, name: &str, remaining: Option<f64>) {
-        self.legacy_mapping = Some(name.to_owned());
+    pub fn bind_credit_mapping(&mut self, rule: &ModelMappingRule, remaining: Option<f64>) {
+        self.legacy_mapping = Some(rule.name.clone());
         self.legacy_credit = remaining;
+        self.exact_model = self.require_original || rule.kind == "direct";
         self.allow_capacity_credit_override = false;
         self.mapped_primary = None;
+        self.resolved_primary = None;
         self.failover = None;
         self.target = None;
         self.transfer_blocked = None;

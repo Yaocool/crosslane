@@ -310,7 +310,7 @@ impl AccountPool {
         let notified = self.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let candidates = self.candidates(model, allowed_ids, route.exact_model).await;
+        let candidates = self.candidates(model, allowed_ids, route).await;
         if candidates.is_empty() {
             return Err(PoolError::NoAvailableAccount(model.into()));
         }
@@ -355,7 +355,7 @@ impl AccountPool {
             }
             notified.set(self.notify.notified());
             notified.as_mut().enable();
-            let candidates = self.candidates(model, allowed_ids, route.exact_model).await;
+            let candidates = self.candidates(model, allowed_ids, route).await;
             if let Some(lease) = self
                 .try_acquire_candidates(candidates, model, route)
                 .await?
@@ -459,7 +459,7 @@ impl AccountPool {
         &self,
         model: &str,
         allowed_ids: Option<&HashSet<String>>,
-        exact_model: bool,
+        route: &RouteRequest,
     ) -> Vec<(f64, Arc<AccountState>)> {
         // Match immutable map keys before taking per-account locks, and release
         // the pool lock before eligibility/scoring can wait on an account update.
@@ -479,7 +479,7 @@ impl AccountPool {
         };
         let mut output = Vec::new();
         for state in accounts {
-            if self.eligible(&state, model, true, exact_model).await {
+            if self.eligible(&state, model, true, route).await {
                 let jitter = rand::thread_rng().gen_range(0.0..f64::EPSILON * 1024.0);
                 output.push((self.score(&state).await.score + jitter, state));
             }
@@ -492,7 +492,7 @@ impl AccountPool {
         state: &Arc<AccountState>,
         model: &str,
         activate: bool,
-        exact_model: bool,
+        route: &RouteRequest,
     ) -> bool {
         if state.scheduling_health(activate) != AccountHealth::Available {
             return false;
@@ -509,12 +509,14 @@ impl AccountPool {
         }
         if let Some(models) = state.supported_models.read().await.as_ref() {
             let models = &models.ids;
-            if exact_model {
+            if route.exact_catalog_match(model) {
                 return crosslane_translate::model::resolve_model_alias(model, models).is_some();
             }
             return crosslane_translate::model::can_resolve_dynamic_model(model, models);
         }
-        can_serve_subscription(&account, model)
+        // A subscription is a cold-start hint, not evidence that this
+        // account offers the concrete version found in another catalog.
+        !route.catalog_selected(model) && can_serve_subscription(&account, model)
     }
 
     async fn score(&self, state: &Arc<AccountState>) -> ScoreExplanation {
@@ -555,11 +557,15 @@ impl AccountPool {
         }
     }
 
-    pub(crate) async fn explain_legacy(&self, model: &str) -> Vec<ScoreExplanation> {
+    pub(crate) async fn explain_legacy(
+        &self,
+        model: &str,
+        route: &RouteRequest,
+    ) -> Vec<ScoreExplanation> {
         let accounts = self.accounts.read().await;
         let mut explanations = Vec::new();
         for state in accounts.values() {
-            if self.eligible(state, model, false, false).await {
+            if self.eligible(state, model, false, route).await {
                 explanations.push(self.score(state).await);
             } else {
                 let account = state.account.read().await;
@@ -1139,6 +1145,47 @@ mod tests {
             max_queue_wait_ms: 0,
             ..PoolConfig::default()
         }
+    }
+
+    #[tokio::test]
+    async fn resolved_version_requires_a_catalog_and_uses_the_accounts_wire_alias() {
+        let pool = AccountPool::new(
+            vec![
+                account("known", 55.0, SubscriptionKind::Pro),
+                account("cold", 0.0, SubscriptionKind::Pro),
+            ],
+            immediate_config(),
+        );
+        let known = pool.get("known").await.unwrap();
+        known.set_supported_models(["claude-opus-5-5".into()]).await;
+        let ids = HashSet::from(["known".into(), "cold".into()]);
+        let model = "claude-opus-5.5";
+        let route = RouteRequest {
+            source: "claude-opus-5.6".into(),
+            resolved_primary: Some(model.into()),
+            ..Default::default()
+        };
+        let (_, scores) = pool.explain_route(model, &ids, &route).await;
+        assert!(
+            !scores
+                .iter()
+                .find(|s| s.account_id == "cold")
+                .unwrap()
+                .eligible
+        );
+        let lease = pool
+            .acquire_routed(model, 0.0, &ids, &HashSet::new(), &route)
+            .await
+            .unwrap();
+        assert_eq!(lease.account_id(), "known");
+        assert_eq!(lease.model(), "claude-opus-5-5");
+
+        // The model can disappear between admission and the first send.
+        known.set_supported_models(["claude-opus-5".into()]).await;
+        assert!(matches!(
+            pool.commit_legacy(&lease, &lease.account().await),
+            Err(PoolError::RouteChanged)
+        ));
     }
 
     #[tokio::test]
