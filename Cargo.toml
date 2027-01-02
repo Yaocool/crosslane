@@ -47,7 +47,7 @@ dotenvy = "=0.15.7"
 chromiumoxide = { version = "=0.9.1", default-features = false }
 notify = "=6.1.1"
 notify-debouncer-full = "=0.3.2"
-rand = "=0.8.5"
+rand = "=0.9.5"
 ring = "=0.17.14"
 regex = "=1.13.1"
 fancy-regex = "=0.12.0"
