@@ -1071,7 +1071,8 @@ impl AccountPool {
     }
 }
 
-pub(crate) fn can_serve_subscription(account: &Account, model: &str) -> bool {
+/// Check cold-start eligibility only when this account has no discovered catalog.
+pub fn can_serve_subscription(account: &Account, model: &str) -> bool {
     if account.credentials.auth_method == crosslane_core::account::AuthMethod::ApiKey {
         return true;
     }

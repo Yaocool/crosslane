@@ -127,36 +127,63 @@ pub(in crate::http) fn resolve_static_model(
     resolve_dynamic_model(model, &available)
 }
 
-pub(in crate::http) fn find_model_fallback(
-    model: &str,
-    models: &[crosslane_kiro::ModelInfo],
-) -> Option<String> {
-    let (family, version) = model_family(model)?;
-    models
-        .iter()
-        .filter_map(|candidate| {
-            let (candidate_family, candidate_version) = model_family(&candidate.model_id)?;
-            (candidate_family == family && candidate_version < version)
-                .then_some((candidate_version, candidate.model_id.clone()))
+/// Resolve a new stream account against a single catalog snapshot. A retry
+/// cannot hand the stream off to a different provider. Without discovery,
+/// only pass through a new ID if the account's subscription permits it.
+pub(in crate::http) async fn resolve_stream_retry_model(
+    config: &crosslane_core::config::Config,
+    runtime: &crosslane_pool::AccountState,
+    account: &crosslane_core::account::Account,
+    mapped: &str,
+) -> Option<(String, bool)> {
+    if dispatch::configured_cross_provider_target(config, "kiro", mapped).is_some() {
+        return None;
+    }
+    if let Some(catalog) = runtime.model_catalog().await {
+        return resolve_dynamic_model(mapped, &catalog.ids)
+            .map(|id| (id, false))
+            .or_else(|| {
+                let default = &config.features.default_model_id;
+                if default.trim().is_empty() {
+                    return None;
+                }
+                resolve_dynamic_model(default, &catalog.ids).map(|id| (id, true))
+            });
+    }
+    resolve_static_model(account, mapped)
+        .or_else(|| {
+            crosslane_pool::can_serve_subscription(account, mapped).then(|| mapped.to_owned())
         })
-        .max_by(|left, right| left.0.cmp(&right.0))
-        .map(|(_, model)| model)
+        .map(|id| (id, false))
 }
 
-pub(super) fn model_family(model: &str) -> Option<(String, Vec<u32>)> {
-    let lower = model.to_ascii_lowercase().replace('.', "-");
-    let mut family = Vec::new();
-    let mut version = Vec::new();
-    let mut found_version = false;
-    for part in lower.split('-').filter(|part| !part.is_empty()) {
-        if let Ok(number) = part.parse::<u32>() {
-            found_version = true;
-            version.push(number);
-        } else if !found_version {
-            family.push(part);
-        }
-    }
-    (!family.is_empty() && !version.is_empty()).then(|| (family.join("-"), version))
+/// Retry the nearest permitted lower version on the current account. The
+/// global cache may advertise models belonging only to other accounts. Never
+/// authorize a global candidate and then resolve it to a different wire ID.
+pub(in crate::http) async fn find_model_fallback(
+    state: &AppState,
+    account: &crosslane_core::account::Account,
+    model: &str,
+    allowed_models: &[String],
+) -> Option<String> {
+    let runtime = state.pool().get(&account.id).await?;
+    let catalog = runtime.model_catalog().await;
+    let config = state.config.current();
+    let ids = match catalog {
+        Some(catalog) => catalog.ids,
+        None => state
+            .models
+            .get(config.models.cache_ttl_ms)
+            .0
+            .into_iter()
+            .map(|info| info.model_id)
+            .filter(|id| crosslane_pool::can_serve_subscription(account, id))
+            .collect(),
+    };
+    let permitted = ids.iter().map(String::as_str).filter(|id| {
+        !config.is_model_disabled(id) && super::model_is_allowed(allowed_models, "kiro", id)
+    });
+    crosslane_translate::model::lower_kiro_model(model, permitted).map(str::to_owned)
 }
 
 pub(super) fn push_nonstream_event(

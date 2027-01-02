@@ -51,7 +51,7 @@ async fn refresh_expiring(
     }
 }
 
-fn configured_cross_provider_target<'a>(
+pub(super) fn configured_cross_provider_target<'a>(
     config: &crosslane_core::config::Config,
     source_provider: &str,
     mapped_model: &'a str,
@@ -1187,174 +1187,144 @@ async fn dispatch_upstream(
                     && config.features.enable_model_fallback
                     && fallback_model.is_none()
                 {
-                    let (mut models, _) = state.models.get(config.models.cache_ttl_ms);
-                    models
-                        .retain(|model| !state.config.current().is_model_disabled(&model.model_id));
-                    if let Some(fallback) = find_model_fallback(&actual_model, &models) {
-                        let resolved = if let Some(runtime) = pool.get(&account.id).await {
-                            let resolved = runtime.resolve_model(&fallback).await;
-                            if resolved.is_none() && !runtime.has_model_cache().await {
-                                Some(fallback.clone())
-                            } else {
-                                resolved
-                            }
+                    if let Some(resolved) =
+                        find_model_fallback(state, &account, &actual_model, allowed_models).await
+                    {
+                        let fallback_input_tokens = super::super::truncate_context_if_requested(
+                            state,
+                            &mut request_payload,
+                            input_tokens,
+                            compact,
+                            &resolved,
+                        )
+                        .await
+                        .map_err(|message| {
+                            ExecuteError::Upstream(KiroError {
+                                status: None,
+                                endpoint: "context-preparation".into(),
+                                message,
+                            })
+                        })?;
+                        let fits_context =
+                            check_context_limit(state, fallback_input_tokens, compact, &resolved)
+                                .is_ok();
+                        if !fits_context {
+                            tracing::warn!(
+                                trace_id,
+                                attempt = attempt + 1,
+                                account_id = %account.id,
+                                account_name,
+                                fallback_model = %resolved,
+                                input_tokens,
+                                "skipping model fallback because its context window is too small"
+                            );
                         } else {
-                            Some(fallback.clone())
-                        };
-                        if let Some(resolved) = resolved {
-                            if !super::super::model_is_allowed(allowed_models, "kiro", &resolved) {
-                                tracing::warn!(
-                                    trace_id,
-                                    attempt = attempt + 1,
-                                    account_id = %account.id,
-                                    account_name,
-                                    fallback_model = %resolved,
-                                    "skipping model fallback because it is outside the API key model scope"
-                                );
-                                continue;
-                            }
-                            let fallback_input_tokens =
-                                super::super::truncate_context_if_requested(
-                                    state,
-                                    &mut request_payload,
-                                    input_tokens,
-                                    compact,
-                                    &resolved,
-                                )
-                                .await
-                                .map_err(|message| {
-                                    ExecuteError::Upstream(KiroError {
-                                        status: None,
-                                        endpoint: "context-preparation".into(),
-                                        message,
-                                    })
-                                })?;
-                            let fits_context = check_context_limit(
+                            input_tokens = fallback_input_tokens;
+                            fallback_model = Some(resolved.clone());
+                            mapped_model.clone_from(&resolved);
+                            actual_model = resolved;
+                            model_path.push(
+                                &mapped_model,
+                                "upstream_fallback",
+                                None,
+                                Some(if is_model_unavailable {
+                                    "model_unavailable"
+                                } else {
+                                    "capacity"
+                                }),
+                            );
+                            set_payload_model(&mut request_payload, &actual_model);
+                            let thinking = state.prepare_model_request(&mut request_payload);
+                            log_thinking_decision(trace_id, &actual_model, &thinking);
+                            #[cfg(feature = "crs")]
+                            super::super::super::crs::log_generation_request(
+                                &request_payload,
+                                trace_id,
+                                attempt + 1,
+                                "model_fallback",
+                            );
+                            let cache_snapshot = state.prompt_cache.snapshot_payload(
+                                &account.id,
+                                service_id.unwrap_or_default(),
+                                key_id,
+                                &request_payload,
+                            );
+                            #[cfg(feature = "crs")]
+                            let generated = generate_with_summary_budget(
                                 state,
-                                fallback_input_tokens,
-                                compact,
-                                &resolved,
+                                &lease,
+                                true,
+                                &account,
+                                &request_payload,
+                                (&mapped_model, &model_path, model_mapping_rule.as_deref()),
+                                &mut summary_recovery,
+                                &mut frozen_summary_request,
                             )
-                            .is_ok();
-                            if !fits_context {
-                                tracing::warn!(
-                                    trace_id,
-                                    attempt = attempt + 1,
-                                    account_id = %account.id,
-                                    account_name,
-                                    fallback_model = %resolved,
-                                    input_tokens,
-                                    "skipping model fallback because its context window is too small"
-                                );
-                            } else {
-                                input_tokens = fallback_input_tokens;
-                                fallback_model = Some(fallback.clone());
-                                mapped_model = fallback;
-                                actual_model = resolved;
-                                model_path.push(
-                                    &mapped_model,
-                                    "upstream_fallback",
-                                    None,
-                                    Some(if is_model_unavailable {
-                                        "model_unavailable"
-                                    } else {
-                                        "capacity"
-                                    }),
-                                );
-                                model_path.resolve(&actual_model);
-                                set_payload_model(&mut request_payload, &actual_model);
-                                let thinking = state.prepare_model_request(&mut request_payload);
-                                log_thinking_decision(trace_id, &actual_model, &thinking);
-                                #[cfg(feature = "crs")]
-                                super::super::super::crs::log_generation_request(
-                                    &request_payload,
-                                    trace_id,
-                                    attempt + 1,
-                                    "model_fallback",
-                                );
-                                let cache_snapshot = state.prompt_cache.snapshot_payload(
-                                    &account.id,
-                                    service_id.unwrap_or_default(),
-                                    key_id,
-                                    &request_payload,
-                                );
-                                #[cfg(feature = "crs")]
-                                let generated = generate_with_summary_budget(
-                                    state,
-                                    &lease,
-                                    true,
-                                    &account,
-                                    &request_payload,
-                                    (&mapped_model, &model_path, model_mapping_rule.as_deref()),
-                                    &mut summary_recovery,
-                                    &mut frozen_summary_request,
-                                )
+                            .await;
+                            #[cfg(not(feature = "crs"))]
+                            let generated = state
+                                .generate_leased(&lease, &account, &request_payload)
                                 .await;
-                                #[cfg(not(feature = "crs"))]
-                                let generated = state
-                                    .generate_leased(&lease, &account, &request_payload)
-                                    .await;
-                                match generated {
-                                    Ok(response) => {
-                                        tracing::info!(
-                                            event = "upstream.model_fallback.succeeded",
-                                            trace_id,
-                                            provider_id = "kiro",
-                                            attempt = attempt + 1,
-                                            account_id = %account.id,
-                                            account_name,
-                                            fallback_model = %actual_model,
-                                            model_path = %model_path, model_steps = %model_path.log_steps(),
-                                            endpoint = %response.endpoint.name,
-                                            "upstream model fallback succeeded"
-                                        );
-                                        return Ok(DispatchOutcome::Generated(Box::new(
-                                            UpstreamExecution {
-                                                cache_snapshot,
-                                                lease,
-                                                upstream_access_token: account
-                                                    .credentials
-                                                    .access_token
-                                                    .clone(),
-                                                mapped_model,
-                                                kiro_model: actual_model,
-                                                model_path,
-                                                model_mapping_rule,
-                                                attempts: attempt_logs,
-                                                payload: request_payload,
-                                                response,
-                                            },
-                                        )));
-                                    }
-                                    Err(fallback_error) => {
-                                        if fallback_error.is_local_overload() {
-                                            return Err(dispatch_error(
-                                                fallback_error,
-                                                &mapped_model,
-                                                &actual_model,
-                                                &model_path,
-                                                model_mapping_rule,
-                                                attempt_logs,
-                                            ));
-                                        }
-                                        attempt_logs.push(upstream_attempt_log(
-                                            attempt + 1,
-                                            &account,
+                            match generated {
+                                Ok(response) => {
+                                    tracing::info!(
+                                        event = "upstream.model_fallback.succeeded",
+                                        trace_id,
+                                        provider_id = "kiro",
+                                        attempt = attempt + 1,
+                                        account_id = %account.id,
+                                        account_name,
+                                        fallback_model = %actual_model,
+                                        model_path = %model_path, model_steps = %model_path.log_steps(),
+                                        endpoint = %response.endpoint.name,
+                                        "upstream model fallback succeeded"
+                                    );
+                                    return Ok(DispatchOutcome::Generated(Box::new(
+                                        UpstreamExecution {
+                                            cache_snapshot,
+                                            lease,
+                                            upstream_access_token: account
+                                                .credentials
+                                                .access_token
+                                                .clone(),
+                                            mapped_model,
+                                            kiro_model: actual_model,
+                                            model_path,
+                                            model_mapping_rule,
+                                            attempts: attempt_logs,
+                                            payload: request_payload,
+                                            response,
+                                        },
+                                    )));
+                                }
+                                Err(fallback_error) => {
+                                    if fallback_error.is_local_overload() {
+                                        return Err(dispatch_error(
+                                            fallback_error,
+                                            &mapped_model,
                                             &actual_model,
-                                            &fallback_error,
+                                            &model_path,
+                                            model_mapping_rule,
+                                            attempt_logs,
                                         ));
-                                        if fallback_error.is_request_rejection() {
-                                            return Err(dispatch_error(
-                                                fallback_error,
-                                                &mapped_model,
-                                                &actual_model,
-                                                &model_path,
-                                                model_mapping_rule,
-                                                attempt_logs,
-                                            ));
-                                        }
-                                        last_error = Some(fallback_error);
                                     }
+                                    attempt_logs.push(upstream_attempt_log(
+                                        attempt + 1,
+                                        &account,
+                                        &actual_model,
+                                        &fallback_error,
+                                    ));
+                                    if fallback_error.is_request_rejection() {
+                                        return Err(dispatch_error(
+                                            fallback_error,
+                                            &mapped_model,
+                                            &actual_model,
+                                            &model_path,
+                                            model_mapping_rule,
+                                            attempt_logs,
+                                        ));
+                                    }
+                                    last_error = Some(fallback_error);
                                 }
                             }
                         }

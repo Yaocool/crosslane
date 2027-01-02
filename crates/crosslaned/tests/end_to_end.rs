@@ -1995,8 +1995,18 @@ async fn assert_model_fallback_controls(
         .send()
         .await
         .expect("call Claude fallback path");
+    let status = response.status();
+    let body = response.text().await.expect("Claude response body");
+    // A streaming client can observe EOF just before final accounting.
+    // Wait for this fixture's only request via the same RPC used by logs show.
+    let logs = expect_ok(
+        daemon
+            .call("logs.follow", serde_json::json!({"tail":1, "wait_ms":3000}))
+            .await,
+    );
+    let row = &logs["entries"][0];
+    assert!(row.is_object(), "missing terminal request log");
     if disable_fallback {
-        let body = response.text().await.unwrap();
         assert!(
             !body.contains("completed with the fallback model"),
             "{body}"
@@ -2014,11 +2024,17 @@ async fn assert_model_fallback_controls(
                 "claude-opus-5"
             );
         }
+        assert_eq!(row["model_path"], serde_json::json!(["claude-opus-5"]));
+        assert_eq!(
+            row["model_steps"],
+            serde_json::json!([
+                {"model":"claude-opus-5", "reason":"request"}
+            ])
+        );
         daemon.stop().await;
         return;
     }
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    let body = response.text().await.expect("Claude response body");
+    assert_eq!(status, reqwest::StatusCode::OK);
     assert!(body.contains("completed with the fallback model"), "{body}");
 
     let generated_payloads = mock
@@ -2038,6 +2054,26 @@ async fn assert_model_fallback_controls(
         })
         .collect::<Vec<_>>();
     assert_eq!(generated_models, vec!["claude-opus-5", "claude-opus-4.8"]);
+    assert_eq!(row["model_path"], serde_json::json!(generated_models));
+    assert_eq!(row["model_steps"][1]["model"], row["kiro_model"]);
+    assert_eq!(row["model_steps"][1]["trigger"], "model_unavailable");
+    assert_eq!(
+        row["model_steps"][1]["reason"],
+        if stream_failure {
+            "stream_fallback"
+        } else {
+            "upstream_fallback"
+        }
+    );
+    let trace = expect_ok(
+        daemon
+            .call(
+                "logs.trace",
+                serde_json::json!({"trace_id":row["trace_id"]}),
+            )
+            .await,
+    );
+    assert_eq!(trace["diagnostics"]["model_steps"], row["model_steps"]);
     for payload in &generated_payloads {
         assert!(payload
             .pointer("/additionalModelRequestFields/top_k")

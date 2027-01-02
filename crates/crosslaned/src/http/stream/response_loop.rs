@@ -203,14 +203,14 @@ fn retry_mapped_model(
     service_id: &str,
     key_id: Option<&str>,
     remaining_percent: Option<f64>,
-) -> String {
+) -> (String, Option<String>) {
     if let Some(fallback) = fallback {
-        return fallback.to_owned();
+        return (fallback.to_owned(), None);
     }
     if locked {
-        return current.to_owned();
+        return (current.to_owned(), None);
     }
-    crosslane_translate::model::map_model_with_groups(
+    let chosen = crosslane_translate::model::map_model_with_groups(
         original,
         &config.model_mapping,
         crosslane_translate::model::ModelMappingContext {
@@ -223,8 +223,8 @@ fn retry_mapped_model(
         // This path is only used by an unbound legacy retry. A group cannot
         // be introduced after the account was selected.
         false,
-    )
-    .mapped
+    );
+    (chosen.mapped, chosen.rule)
 }
 
 pub fn response(
@@ -1089,37 +1089,17 @@ pub fn response(
                     && may_switch
                     && is_model_capacity_error
                     && context.allow_model_fallback
+                    && !context.lease.route().exact_model
                     && config.features.enable_model_fallback
                     && fallback_model.is_none()
                 {
-                    let (mut models, _) = context.state.models.get(config.models.cache_ttl_ms);
-                    models.retain(|model| !context.state.config.current().is_model_disabled(&model.model_id));
-                    if let Some(fallback) =
-                        super::super::handlers::find_model_fallback(&context.kiro_model, &models)
-                            .filter(|fallback| {
-                                super::super::handlers::model_is_allowed(
-                                    &context.allowed_models,
-                                    "kiro",
-                                    fallback,
-                                )
-                            })
-                    {
-                        let account = context.lease.account().await;
-                        let resolved = if let Some(runtime) =
-                            context.state.pool().get(&account.id).await
-                        {
-                            let resolved = runtime.resolve_model(&fallback).await;
-                            if resolved.is_none() && !runtime.has_model_cache().await {
-                                Some(fallback.clone())
-                            } else {
-                                resolved
-                            }
-                        } else {
-                            Some(fallback.clone())
-                        };
-                        if let Some(resolved) = resolved {
-                            let fallback_input_tokens = match settled_work!('rounds, super::super::handlers::truncate_context_if_requested(
-                            &context.state, &mut payload, context.input_tokens, context.compact, &resolved,
+                    let account = context.lease.account().await;
+                    if let Some(resolved) = super::super::handlers::find_model_fallback(
+                        &context.state, &account, &context.kiro_model, &context.allowed_models,
+                    ).await {
+                        let mut candidate_payload = payload.clone();
+                        let fallback_input_tokens = match settled_work!('rounds, super::super::handlers::truncate_context_if_requested(
+                            &context.state, &mut candidate_payload, context.input_tokens, context.compact, &resolved,
                         )) {
                             Ok(tokens) => tokens,
                             Err(error) => {
@@ -1128,85 +1108,85 @@ pub fn response(
                                 break 'rounds;
                             }
                         };
-                            let fits_context = super::super::handlers::check_context_limit(
-                                &context.state,
-                                fallback_input_tokens,
-                                context.compact,
-                                &resolved,
-                            )
-                            .is_ok();
-                            if !fits_context {
-                                tracing::warn!(
-                                    trace_id = %context.trace_id,
-                                    request_id = %context.request_id,
-                                    user_agent = %context.user_agent,
-                                    fallback_model = %resolved,
-                                    input_tokens = context.input_tokens,
-                                    "skipping stream model fallback because its context window is too small"
-                                );
-                            }
-                            if fits_context {
-                                let mut candidate_payload = payload.clone();
-                                super::super::handlers::set_payload_model(&mut candidate_payload, &resolved);
-                                let candidate_profile = context.state.prompt_cache.retry_profile(&context.state.tokenizer, context.prompt_cache.as_ref(), &candidate_payload).await;
-                                pre_data_retries += 1;
-                                let next_snapshot = context.state.prompt_cache.snapshot(&account.id, &context.service_id, context.api_key_id.as_deref());
-                        match active_transport!('rounds, context.state.retry_leased(&context.lease, &account, &candidate_payload)) {
-                                    Ok(retry) => {
-                                        context.input_tokens = fallback_input_tokens;
-                                        fallback_model = Some(fallback.clone());
-                                        context.mapped_model.clone_from(&fallback);
-                                        context.kiro_model.clone_from(&resolved);
-                                        context.prompt_cache = candidate_profile;
-                                        payload = candidate_payload;
-                                prompt_cache_plan = context.state.prompt_cache.plan_accepted(&account.id, &context.kiro_model, context.prompt_cache.as_ref(), &next_snapshot, &retry, &payload);
-                                claude.apply_prompt_cache_plan(&prompt_cache_plan, retry.dispatched_at());
-                                context.cache_snapshot = next_snapshot;
-                                upstream_eof_observed = false;
-                                        upstream_access_token =
-                                            account.credentials.access_token.clone();
-                                        effective_thinking = retry.thinking_enabled();
-                                        redaction = retry.redaction_session().clone();
-                                        payload.redaction_session = Some(redaction.clone());
-                                        dispatched_at = retry.dispatched_at();
-                                        #[cfg(feature = "crs")]
-                                        let (next_endpoint, next_response, next_permit, next_frozen_payload) =
-                                            retry.into_parts_with_payload();
-                                        #[cfg(not(feature = "crs"))]
-                                        let (next_endpoint, next_response, next_permit) = retry.into_parts();
-                                        #[cfg(feature = "crs")]
-                                        {
-                                            endpoint_key = next_endpoint.key;
-                                            frozen_payload = next_frozen_payload;
-                                            isolated_empty_attempt = false;
-                                        }
-                                        endpoint = next_endpoint.name.to_string();
-                                        source = Some(next_response.bytes_stream());
-                                        upstream_metrics.reset();
-                                        stream_failure = None;
-                                        upstream_permit = Some(next_permit);
-                                        buffer.clear();
-                                        decoder = EventStreamDecoder;
-                                        decoded = DecodedResponse::default();
-                                        stop_filter =
-                                            StopSequenceFilter::new(&context.stop_sequences);
-                                        failed = None;
-                                        continue 'rounds;
-                                    }
-                                    Err(error) => {
-                                        stream_failure = None;
-                                        failed = Some(error.to_string());
-                                    }
-                                }
-                            }
-                        } else {
-                            tracing::debug!(
+                        let fits_context = super::super::handlers::check_context_limit(
+                            &context.state,
+                            fallback_input_tokens,
+                            context.compact,
+                            &resolved,
+                        )
+                        .is_ok();
+                        if !fits_context {
+                            tracing::warn!(
                                 trace_id = %context.trace_id,
                                 request_id = %context.request_id,
-                                account_id = %account.id,
-                                fallback_model = %fallback,
-                                "stream fallback is unavailable in the current service account"
+                                user_agent = %context.user_agent,
+                                fallback_model = %resolved,
+                                input_tokens = context.input_tokens,
+                                "skipping stream model fallback because its context window is too small"
                             );
+                        }
+                        if fits_context {
+                            super::super::handlers::set_payload_model(&mut candidate_payload, &resolved);
+                            let candidate_profile = context.state.prompt_cache.retry_profile(&context.state.tokenizer, context.prompt_cache.as_ref(), &candidate_payload).await;
+                            pre_data_retries += 1;
+                            let next_snapshot = context.state.prompt_cache.snapshot(&account.id, &context.service_id, context.api_key_id.as_deref());
+                            // Record the dispatch decision even if the retry itself fails.
+                            // Billing and response attribution stay on the accepted round.
+                            let trigger = if is_model_unavailable { "model_unavailable" } else { "capacity" };
+                            context.model_path.push(&resolved, "stream_fallback", None, Some(trigger));
+                            tracing::info!(
+                                event = "upstream.stream.model_fallback",
+                                trace_id = %context.trace_id, request_id = %context.request_id,
+                                model_path = %context.model_path, model_steps = %context.model_path.log_steps(),
+                                "retrying stream with a fallback model"
+                            );
+                            match active_transport!('rounds, context.state.retry_leased(&context.lease, &account, &candidate_payload)) {
+                                Ok(retry) => {
+                                    context.input_tokens = fallback_input_tokens;
+                                    fallback_model = Some(resolved.clone());
+                                    context.mapped_model.clone_from(&resolved);
+                                    context.kiro_model.clone_from(&resolved);
+                                    context.prompt_cache = candidate_profile;
+                                    payload = candidate_payload;
+                                    prompt_cache_plan = context.state.prompt_cache.plan_accepted(&account.id, &context.kiro_model, context.prompt_cache.as_ref(), &next_snapshot, &retry, &payload);
+                                    claude.apply_prompt_cache_plan(&prompt_cache_plan, retry.dispatched_at());
+                                    context.cache_snapshot = next_snapshot;
+                                    upstream_eof_observed = false;
+                                    upstream_access_token =
+                                        account.credentials.access_token.clone();
+                                    effective_thinking = retry.thinking_enabled();
+                                    redaction = retry.redaction_session().clone();
+                                    payload.redaction_session = Some(redaction.clone());
+                                    dispatched_at = retry.dispatched_at();
+                                    #[cfg(feature = "crs")]
+                                    let (next_endpoint, next_response, next_permit, next_frozen_payload) =
+                                        retry.into_parts_with_payload();
+                                    #[cfg(not(feature = "crs"))]
+                                    let (next_endpoint, next_response, next_permit) = retry.into_parts();
+                                    #[cfg(feature = "crs")]
+                                    {
+                                        endpoint_key = next_endpoint.key;
+                                        frozen_payload = next_frozen_payload;
+                                        isolated_empty_attempt = false;
+                                    }
+                                    endpoint = next_endpoint.name.to_string();
+                                    source = Some(next_response.bytes_stream());
+                                    upstream_metrics.reset();
+                                    stream_failure = None;
+                                    upstream_permit = Some(next_permit);
+                                    buffer.clear();
+                                    decoder = EventStreamDecoder;
+                                    decoded = DecodedResponse::default();
+                                    stop_filter =
+                                        StopSequenceFilter::new(&context.stop_sequences);
+                                    failed = None;
+                                    continue 'rounds;
+                                }
+                                Err(error) => {
+                                    stream_failure = None;
+                                    failed = Some(error.to_string());
+                                }
+                            }
                         }
                     }
                 }
@@ -1270,7 +1250,9 @@ pub fn response(
                         &mut candidate_mapped_model, &mut candidate_kiro_model,
                         &mut candidate_input_tokens, &mut candidate_payload,
                     );
-                    let (new_lease, account) = loop {
+                    let (new_lease, account, retry_rule, used_default) = loop {
+                        let mut retry_rule = None;
+                        let mut used_default = false;
                         let pool = context.state.pool();
                         let candidate_ids = pool
                             .matching_account_ids(|account| {
@@ -1329,6 +1311,7 @@ pub fn response(
                             incompatible = new_lease.protected() != protected
                                 || new_lease.group() != context.lease.group()
                                 || !same_model
+                                || config.is_model_disabled(new_lease.model())
                                 || !super::super::handlers::model_is_allowed(
                                     &context.allowed_models, "kiro", new_lease.model());
                             if !incompatible && new_lease.model() != kiro_model {
@@ -1336,107 +1319,99 @@ pub fn response(
                                 super::super::handlers::set_payload_model(retry_payload, kiro_model);
                             }
                         } else if let Some(runtime) = context.state.pool().get(&account.id).await {
-                        let remaining = account.usage.as_ref().and_then(|usage| {
-                            crosslane_pool::remaining_credit_percent(usage, &config.pool)
-                        });
-                        *mapped_model = retry_mapped_model(
-                            context.lock_model_mapping,
-                            mapped_model,
-                            &context.original_model,
-                            fallback_model.as_deref(),
-                            &config,
-                            &context.service_id,
-                            context.api_key_id.as_deref(),
-                            remaining,
-                        );
-                        kiro_model.clone_from(mapped_model);
-                        if let Some(resolved) = runtime.resolve_model(kiro_model).await {
-                            *kiro_model = resolved;
-                            super::super::handlers::set_payload_model(retry_payload, kiro_model);
-                        } else if runtime.has_model_cache().await {
-                            if let Some(resolved) = runtime
-                                .resolve_model(&config.features.default_model_id)
-                                .await
-                            {
+                            let remaining = account.usage.as_ref().and_then(|usage| {
+                                crosslane_pool::remaining_credit_percent(usage, &config.pool)
+                            });
+                            (*mapped_model, retry_rule) = retry_mapped_model(
+                                context.lock_model_mapping,
+                                mapped_model,
+                                &context.original_model,
+                                fallback_model.as_deref(),
+                                &config,
+                                &context.service_id,
+                                context.api_key_id.as_deref(),
+                                remaining,
+                            );
+                            if let Some((resolved, defaulted)) = super::super::handlers::resolve_stream_retry_model(
+                                &config, &runtime, &account, mapped_model,
+                            ).await {
                                 *kiro_model = resolved;
-                                super::super::handlers::set_payload_model(
-                                    retry_payload,
-                                    kiro_model,
-                                );
+                                used_default = defaulted;
                             } else {
                                 incompatible = true;
                             }
-                        } else if let Some(resolved) = super::super::handlers::resolve_static_model(
-                            &account,
-                            kiro_model,
-                        ) {
-                            *kiro_model = resolved;
-                            super::super::handlers::set_payload_model(
-                                retry_payload,
-                                kiro_model,
-                            );
-                        }
-                        if !incompatible
-                            && !super::super::handlers::model_is_allowed(
-                                &context.allowed_models,
-                                "kiro",
-                                kiro_model,
-                            )
-                        {
-                            incompatible = true;
-                            tracing::warn!(
-                                trace_id = %context.trace_id,
-                                request_id = %context.request_id,
-                                user_agent = %context.user_agent,
-                                account_id = %account.id,
-                                resolved_model = %kiro_model,
-                                "skipping stream retry account because its resolved model is outside the API key model scope"
-                            );
-                        }
-                        let retry_input_tokens = if incompatible {
-                            *input_tokens
-                        } else {
-                            match settled_work!('rounds, super::super::handlers::truncate_context_if_requested(
-                                &context.state, retry_payload, *input_tokens, context.compact, kiro_model,
-                            )) {
-                                Ok(tokens) => tokens,
-                                Err(error) => {
-                                    failed = Some(error.clone());
-                                    yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &error, None)));
-                                    break 'rounds;
-                                }
+                            if !incompatible
+                                && (config.is_model_disabled(mapped_model)
+                                    || config.is_model_disabled(kiro_model)
+                                    || (used_default && config.is_model_disabled(&config.features.default_model_id))
+                                    || !super::super::handlers::model_is_allowed(
+                                        &context.allowed_models, "kiro", kiro_model,
+                                    ))
+                            {
+                                incompatible = true;
+                                tracing::warn!(
+                                    trace_id = %context.trace_id,
+                                    request_id = %context.request_id,
+                                    user_agent = %context.user_agent,
+                                    account_id = %account.id,
+                                    resolved_model = %kiro_model,
+                                    "skipping stream retry account because the model is disabled or unauthorized"
+                                );
                             }
-                        };
-                        if !incompatible
-                            && super::super::handlers::check_context_limit(
-                                &context.state,
-                                retry_input_tokens,
-                                context.compact,
-                                kiro_model,
-                            )
-                            .is_err()
-                        {
+                            let retry_input_tokens = if incompatible {
+                                *input_tokens
+                            } else {
+                                // Update the wire request for every authorized choice,
+                                // including IDs not in the static catalog.
+                                super::super::handlers::set_payload_model(retry_payload, kiro_model);
+                                match settled_work!('rounds, super::super::handlers::truncate_context_if_requested(
+                                    &context.state, retry_payload, *input_tokens, context.compact, kiro_model,
+                                )) {
+                                    Ok(tokens) => tokens,
+                                    Err(error) => {
+                                        failed = Some(error.clone());
+                                        yield Ok::<Bytes, Infallible>(Bytes::from(context.error_event(&protocol, &error, None)));
+                                        break 'rounds;
+                                    }
+                                }
+                            };
+                            if !incompatible
+                                && super::super::handlers::check_context_limit(
+                                    &context.state,
+                                    retry_input_tokens,
+                                    context.compact,
+                                    kiro_model,
+                                )
+                                .is_err()
+                            {
+                                incompatible = true;
+                                tracing::warn!(
+                                    trace_id = %context.trace_id,
+                                    request_id = %context.request_id,
+                                    user_agent = %context.user_agent,
+                                    account_id = %account.id,
+                                    resolved_model = %kiro_model,
+                                    input_tokens = *input_tokens,
+                                    "skipping stream retry account because resolved model context is too small"
+                                );
+                            }
+                            if !incompatible {
+                                *input_tokens = retry_input_tokens;
+                            }
+                        } else {
                             incompatible = true;
-                            tracing::warn!(
-                                trace_id = %context.trace_id,
-                                request_id = %context.request_id,
-                                user_agent = %context.user_agent,
-                                account_id = %account.id,
-                                resolved_model = %kiro_model,
-                                input_tokens = *input_tokens,
-                                "skipping stream retry account because resolved model context is too small"
-                            );
-                        }
-                        if !incompatible {
-                            *input_tokens = retry_input_tokens;
-                        }
                         }
                         if incompatible {
                             attempted_accounts.insert(account.id);
                             drop(new_lease);
+                            // A rejected candidate may have changed the version or
+                            // truncated history. Reconsider the accepted round only.
+                            mapped_model.clone_from(&context.mapped_model);
+                            kiro_model.clone_from(&context.kiro_model);
+                            retry_payload.clone_from(&payload);
                             continue;
                         }
-                        break (new_lease, account);
+                        break (new_lease, account, retry_rule, used_default);
                     };
                     let next_input_tokens = *input_tokens;
                     let next_cache_model = &candidate_kiro_model;
@@ -1456,6 +1431,15 @@ pub fn response(
                     let next_profile = context.state.prompt_cache.retry_profile(&context.state.tokenizer, context.prompt_cache.as_ref(), retry_payload).await;
                     let next_snapshot = context.state.prompt_cache.snapshot_profile(&account.id, next_profile.as_ref());
                     let next_domain_payload = retry_payload.clone();
+                    // Only the eligible candidate reaches dispatch. Keep the path even
+                    // when the upstream rejects it before returning a stream.
+                    if context.mapped_model != candidate_mapped_model {
+                        context.model_path.push(&candidate_mapped_model, "account_retry", retry_rule.as_deref(), Some(failure_details.error_code));
+                    }
+                    if used_default {
+                        context.model_path.push(&config.features.default_model_id, "default_model", None, Some("model_unavailable"));
+                    }
+                    context.model_path.resolve_with_trigger(&candidate_kiro_model, Some("account_retry"));
                     match active_transport!('rounds, context.state.generate_leased(&new_lease, &account, retry_payload)) {
                         Ok(retry) => {
                             let next_prompt_cache_plan = context.state.prompt_cache.plan_accepted(
@@ -1496,6 +1480,9 @@ pub fn response(
                             pending_initial = next_pending_initial;
                             upstream_eof_observed = false;
                             {
+                                if context.mapped_model != candidate_mapped_model {
+                                    context.model_mapping_rule = retry_rule;
+                                }
                                 context.mapped_model = candidate_mapped_model;
                                 context.kiro_model = candidate_kiro_model;
                                 context.input_tokens = candidate_input_tokens;
@@ -3184,7 +3171,7 @@ mod tests {
                 None,
                 None,
             ),
-            "claude-sonnet-test"
+            ("claude-sonnet-test".into(), None)
         );
     }
 
@@ -3193,7 +3180,7 @@ mod tests {
         let config = cross_provider_config();
         assert_eq!(
             retry_mapped_model(false, "team", "team", None, &config, "svc", None, None,),
-            "copilot/gpt-test"
+            ("copilot/gpt-test".into(), Some("mixed".into()))
         );
     }
 
@@ -3211,7 +3198,7 @@ mod tests {
                 None,
                 None,
             ),
-            "claude-haiku-test"
+            ("claude-haiku-test".into(), None)
         );
     }
 }

@@ -1013,6 +1013,237 @@ async fn legacy_dispatch_keeps_the_weighted_target_after_version_resolution() {
 }
 
 #[tokio::test]
+async fn capacity_retry_uses_only_authorized_models_from_the_current_account() {
+    const GLOBAL: &str = "claude-sonnet-4.9";
+    const LOCAL: &str = "claude-sonnet-4.8";
+    for stream in [true, false] {
+        for (allowed, disabled) in [(false, false), (true, true), (true, false)] {
+            let mut config = settings();
+            config.pool.untagged = None;
+            config.model_mapping.clear();
+            config.features.enable_model_fallback = true;
+            config.api_key[0].allowed_models = vec![SOURCE.into(), GLOBAL.into()];
+            if allowed {
+                config.api_key[0].allowed_models.push(LOCAL.into());
+            }
+            if disabled {
+                config.models.disabled.push(LOCAL.into());
+            }
+            let fixture = Fixture::new(config, 200, false).await;
+            // The global cache includes a version advertised by a different
+            // account. This one can serve only the next lower version.
+            fixture.state.models.finish_refresh(
+                [SOURCE, GLOBAL]
+                    .into_iter()
+                    .map(|id| discovered_model(id, id, Some(65_536), Some(4_096)))
+                    .collect(),
+            );
+            fixture
+                .state
+                .pool()
+                .get("acc_route")
+                .await
+                .unwrap()
+                .set_supported_models([SOURCE.into(), LOCAL.into()])
+                .await;
+            fixture.upstream.reset().await;
+            let message =
+                "Encountered unexpectedly high load when processing the request, please try again.";
+            let failure = if stream {
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/vnd.amazon.eventstream")
+                    .set_body_bytes(event(
+                        "error",
+                        json!({"__type":"MODEL_TEMPORARILY_UNAVAILABLE", "message":message}),
+                    ))
+            } else {
+                ResponseTemplate::new(500).set_body_json(
+                    json!({"reason":"MODEL_TEMPORARILY_UNAVAILABLE","message":message}),
+                )
+            };
+            Mock::given(method("POST"))
+                .and(path("/generateAssistantResponse"))
+                .respond_with(failure)
+                .up_to_n_times(1)
+                .mount(&fixture.upstream)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/generateAssistantResponse"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/vnd.amazon.eventstream")
+                        .set_body_bytes(event(
+                            "assistantResponseEvent",
+                            json!({"content":"fallback ok"}),
+                        )),
+                )
+                .mount(&fixture.upstream)
+                .await;
+            let mut body = prompt(SOURCE);
+            body["stream"] = stream.into();
+            let response = fixture.call_response("/v1/messages", body, false).await;
+            let _ = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let expected = if allowed && !disabled {
+                vec![SOURCE, LOCAL]
+            } else {
+                vec![SOURCE]
+            };
+            assert_eq!(
+                fixture.wire_models().await,
+                expected,
+                "stream={stream} allowed={allowed} disabled={disabled}"
+            );
+            let rows = fixture
+                .state
+                .stats
+                .follow(None, 1, 3000, None, None, None)
+                .await;
+            assert_eq!(rows[0].model_path, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn stream_account_switch_rechecks_the_final_wire_model_after_fallback() {
+    const LOWER: &str = "claude-sonnet-4.8";
+    const OTHER: &str = "claude-sonnet-4.7";
+    for disabled in [true, false] {
+        let mut config = settings();
+        config.pool.untagged = None;
+        config.model_mapping.clear();
+        config.features.enable_model_fallback = true;
+        config.upstream.max_retries = 2;
+        if disabled {
+            config.models.disabled.push(OTHER.into());
+        }
+        let fixture = Fixture::new(config, 200, false).await;
+        let pool = fixture.state.pool();
+        let mut accounts = pool.snapshot().await;
+        let mut other = account_with_usage("other", "other@example.invalid", true, None);
+        other.machine_id = "d".repeat(64);
+        other.profile_arn =
+            Some("arn:aws:codewhisperer:us-east-1:111111111111:profile/other".into());
+        accounts.push(other);
+        pool.replace_accounts(accounts).await;
+        pool.get("acc_route")
+            .await
+            .unwrap()
+            .set_supported_models([SOURCE.into(), LOWER.into()])
+            .await;
+        pool.get("other")
+            .await
+            .unwrap()
+            .set_supported_models([OTHER.into()])
+            .await;
+        fixture.upstream.reset().await;
+        Mock::given(method("POST")).and(path("/generateAssistantResponse"))
+            .respond_with(ResponseTemplate::new(200)
+                .insert_header("content-type", "application/vnd.amazon.eventstream")
+                .set_body_bytes(event("error", json!({"__type":"MODEL_TEMPORARILY_UNAVAILABLE",
+                    "message":"Encountered unexpectedly high load when processing the request, please try again."}))))
+            .mount(&fixture.upstream).await;
+        let mut body = prompt(SOURCE);
+        body["stream"] = true.into();
+        let response = fixture.call_response("/v1/messages", body, false).await;
+        let _ = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let expected = if disabled {
+            vec![SOURCE, LOWER]
+        } else {
+            vec![SOURCE, LOWER, OTHER]
+        };
+        assert_eq!(fixture.wire_models().await, expected);
+        let rows = fixture
+            .state
+            .stats
+            .follow(None, 1, 3000, None, None, None)
+            .await;
+        assert_eq!(rows[0].model_path, expected);
+        if !disabled {
+            let steps = serde_json::to_value(&rows[0].model_steps).unwrap();
+            assert_eq!(steps[2]["reason"], "version_fallback");
+            assert_eq!(steps[2]["trigger"], "account_retry");
+        }
+    }
+}
+
+#[tokio::test]
+async fn cold_stream_retry_sends_the_new_accounts_credit_mapping() {
+    use crosslane_core::account::{Subscription, SubscriptionKind, Usage};
+
+    const NEW: &str = "partner-chat-2";
+    let mut config = settings();
+    config.pool.untagged = None;
+    config.upstream.max_retries = 1;
+    config.features.enable_model_fallback = false;
+    config.model_mapping = vec![ModelMappingRule {
+        name: "low-balance".into(),
+        kind: "replace".into(),
+        source_models: vec![SOURCE.into()],
+        target_models: vec![NEW.into()],
+        max_remaining_credit_percent: Some(75.0),
+        ..Default::default()
+    }];
+    let fixture = Fixture::new(config, 200, false).await;
+    // Both accounts are awaiting discovery. Only the second account matches
+    // the credit rule, whose target is newer than the built-in catalog.
+    let accounts = [("first", 0.0), ("second", 50.0)].map(|(id, current)| {
+        let mut account = account_with_usage(
+            id,
+            &format!("{id}@example.invalid"),
+            true,
+            Some(Usage {
+                current,
+                limit: 100.0,
+                overage_cap: None,
+                percent_used: current,
+                updated_at: 1,
+                next_reset_date: None,
+            }),
+        );
+        account.subscription = Some(Subscription {
+            kind: SubscriptionKind::Pro,
+            title: None,
+            raw_type: None,
+            expires_at: None,
+            days_remaining: None,
+        });
+        account.machine_id = if id == "first" { "a" } else { "b" }.repeat(64);
+        account.profile_arn = Some(format!(
+            "arn:aws:codewhisperer:us-east-1:111111111111:profile/{id}"
+        ));
+        account
+    });
+    fixture.state.pool().replace_accounts(accounts.into()).await;
+    Mock::given(method("POST")).and(path("/generateAssistantResponse"))
+        .respond_with(ResponseTemplate::new(200)
+            .insert_header("content-type", "application/vnd.amazon.eventstream")
+            .set_body_bytes(event("error", json!({"__type":"MODEL_TEMPORARILY_UNAVAILABLE",
+                "message":"Encountered unexpectedly high load when processing the request, please try again."}))))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&fixture.upstream).await;
+    let mut body = prompt(SOURCE);
+    body["stream"] = true.into();
+    let response = fixture.call_response("/v1/messages", body, false).await;
+    let _ = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let rows = fixture
+        .state
+        .stats
+        .follow(None, 1, 3000, None, None, None)
+        .await;
+    assert_eq!(rows[0].model_path, [SOURCE, NEW]);
+    assert_eq!(fixture.wire_models().await, rows[0].model_path);
+    let steps = serde_json::to_value(&rows[0].model_steps).unwrap();
+    assert_eq!(steps[1]["rule"], "low-balance");
+}
+
+#[tokio::test]
 async fn count_tokens_keeps_the_service_catalog_choice_on_the_legacy_pool() {
     let mut config = settings();
     config.pool.untagged = None;

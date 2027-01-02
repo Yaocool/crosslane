@@ -625,21 +625,20 @@ async fn resolved_web_search_profile_is_saved_to_the_account_store() {
 
 #[test]
 fn fallback_chooses_the_highest_lower_model_in_the_same_family() {
-    let models = ["claude-opus-4-5", "claude-opus-4-6", "claude-sonnet-4-9"]
-        .into_iter()
-        .map(|model_id| crosslane_kiro::ModelInfo {
-            model_id: model_id.into(),
-            model_name: String::new(),
-            description: String::new(),
-            rate_multiplier: None,
-            token_limits: None,
-            additional_model_request_fields_schema: None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        find_model_fallback("claude-opus-4-7", &models).as_deref(),
-        Some("claude-opus-4-6")
-    );
+    let models = [
+        "claude-opus-4-5",
+        "claude-opus-4-6",
+        "claude-sonnet-4-9",
+        "gpt-5.5-terra",
+        "gpt-5.4-sol",
+        "claude-opus-4-5-20270101",
+    ];
+    let find = |id: &str| crosslane_translate::model::lower_kiro_model(id, models.iter().copied());
+    assert_eq!(find("claude-opus-4-7"), Some("claude-opus-4-6"));
+    assert_eq!(find("gpt-5.6-sol"), Some("gpt-5.4-sol"));
+    assert_eq!(find("gpt-5.6-luna"), None);
+    assert_eq!(find("claude-4.7-opus"), Some("claude-opus-4-6"));
+    assert_eq!(find("claude-opus-4-5-20270102"), None);
 }
 
 #[test]
@@ -675,7 +674,7 @@ fn cold_start_resolves_enterprise_model_alias_from_static_catalog() {
     };
 
     assert_eq!(
-        resolve_static_model(&account, "claude-opus-4-6").as_deref(),
+        execution::resolve_static_model(&account, "claude-opus-4-6").as_deref(),
         Some("claude-opus-4.6")
     );
 }
