@@ -1,6 +1,7 @@
 //! Model mapping and adaptive-thinking decisions.
 
 use crosslane_core::config::{ModelMappingRule, ModelMappingSchedule};
+use crosslane_core::model_policy::model_key;
 use rand::distributions::{Distribution, WeightedIndex};
 
 /// Resolve an exact ID or an equivalent client alias from a provider catalog.
@@ -76,6 +77,10 @@ fn numeric_claude_version(model_key: &str) -> Option<(&str, [u32; 3])> {
     if !matches!(family, "opus" | "sonnet" | "haiku") {
         return None;
     }
+    Some((family, version_components(version)?))
+}
+
+fn version_components(version: &str) -> Option<[u32; 3]> {
     let mut components = [0; 3];
     for (index, component) in version.split('-').enumerate() {
         if !component.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -83,12 +88,66 @@ fn numeric_claude_version(model_key: &str) -> Option<(&str, [u32; 3])> {
         }
         *components.get_mut(index)? = component.parse().ok()?;
     }
-    Some((family, components))
+    Some(components)
 }
 
-/// Resolve a client model name against the exact IDs returned by one account.
-/// Matching mirrors the TypeScript authority: exact, normalized/prefix, then
-/// highest version in the same model family.
+// Keep both sides of the version as the family identity. In particular
+// GPT Sol and Terra have the same prefix and different prices.
+fn kiro_version(key: &str) -> Option<(&str, [u32; 3], &str)> {
+    let start = key.find(|c: char| c.is_ascii_digit())?;
+    let (family, rest) = key.split_at(start);
+    if family.is_empty() || key.contains('/') {
+        return None;
+    }
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '-')
+        .unwrap_or(rest.len());
+    let (version, variant) = rest.split_at(end);
+    let version = version.trim_end_matches('-');
+    // Some provider aliases append a deployment revision after the date,
+    // e.g. CLAUDE_SONNET_4_6_20260217_V1_0.
+    if family.starts_with("claude-")
+        && variant
+            .strip_prefix('v')
+            .and_then(version_components)
+            .is_some()
+    {
+        if let Some((base, date)) = version.rsplit_once('-') {
+            if date.len() == 8 && date.starts_with("20") {
+                return Some((family, version_components(base)?, ""));
+            }
+        }
+    }
+    Some((family, version_components(version)?, variant))
+}
+
+fn select_kiro_version<'a>(
+    (family, version, variant): (&str, [u32; 3], &str),
+    available: impl Iterator<Item = &'a str>,
+    same_version_key: Option<&str>,
+) -> Option<&'a str> {
+    available
+        .filter_map(|candidate| {
+            let other = model_key(candidate);
+            let (name, v, suffix) = kiro_version(&other)?;
+            let matches_version = v < version || (v == version && same_version_key.is_some());
+            (name == family && suffix == variant && matches_version)
+                .then_some(((v, same_version_key == Some(other.as_str())), candidate))
+        })
+        .max_by(|(a, left), (b, right)| a.cmp(b).then_with(|| compare_token_matches(left, right)))
+        .map(|(_, id)| id)
+}
+
+/// Retry only a strictly lower version after an upstream capacity failure.
+/// A deployment date or equivalent alias cannot make the failed model a retry.
+pub fn lower_kiro_model<'a>(
+    model: &str,
+    available: impl Iterator<Item = &'a str>,
+) -> Option<&'a str> {
+    select_kiro_version(kiro_version(&model_key(model))?, available, None)
+}
+
+/// Resolve a client model name against the IDs in a Kiro catalog.
 pub fn resolve_dynamic_model(model: &str, available: &[String]) -> Option<String> {
     if available.is_empty() {
         return None;
@@ -106,6 +165,14 @@ pub fn resolve_dynamic_model(model: &str, available: &[String]) -> Option<String
         .find(|candidate| normalize_model_name(candidate) == requested)
     {
         return Some(exact.clone());
+    }
+    // Compare versions before prefixes: Opus 5.5 is closer to 5.6 than 5.
+    // Keep the provider ID and never upgrade or change variants through
+    // the looser matching used below for unversioned aliases.
+    let key = model_key(model);
+    if let Some(version) = kiro_version(&key) {
+        return select_kiro_version(version, available.iter().map(String::as_str), Some(&key))
+            .map(str::to_owned);
     }
     let prefixed = available
         .iter()
@@ -1793,6 +1860,51 @@ mod tests {
             .as_deref(),
             Some("claude-opus-4.10")
         );
+    }
+
+    #[test]
+    fn dynamic_resolution_prefers_the_nearest_lower_version_before_prefixes() {
+        let mut models = vec![
+            "claude-opus-5".into(),
+            "claude-opus-5.5".into(),
+            "claude-opus-5.10".into(),
+            "claude-opus-4.9".into(),
+            "claude-sonnet-5.6".into(),
+        ];
+        for requested in [
+            "claude-opus-5.6",
+            "claude-opus-5-6",
+            "anthropic.claude-opus-5-6-20270101",
+            "opus5.6",
+            "claude-5.6-opus",
+        ] {
+            assert_eq!(
+                resolve_dynamic_model(requested, &models).as_deref(),
+                Some("claude-opus-5.5"),
+                "{requested}"
+            );
+        }
+        assert_eq!(
+            resolve_dynamic_model("claude-opus-5.11", &models).as_deref(),
+            Some("claude-opus-5.10")
+        );
+        assert_eq!(
+            resolve_dynamic_model("claude-opus-5", &models).as_deref(),
+            Some("claude-opus-5")
+        );
+        models.push("claude-opus-5-6-20270101".into());
+        assert_eq!(
+            resolve_dynamic_model("claude-5.6-opus", &models).as_deref(),
+            Some("claude-opus-5-6-20270101")
+        );
+        assert!(resolve_dynamic_model("claude-haiku-5.6", &models).is_none());
+        assert!(resolve_dynamic_model("claude-opus-4.8", &models).is_none());
+        let variants = vec!["gpt-5.6-sol".into(), "gpt-5.5-terra".into()];
+        assert_eq!(
+            resolve_dynamic_model("gpt-5.7-terra", &variants).as_deref(),
+            Some("gpt-5.5-terra")
+        );
+        assert!(resolve_dynamic_model("gpt-5.7-luna", &variants).is_none());
     }
 
     #[test]
