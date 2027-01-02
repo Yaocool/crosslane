@@ -60,12 +60,24 @@ crosslane model-map add --name haiku-direct --kind direct --source 'claude-haiku
 crosslane model-map test claude-opus-5 --service svc_example --api-key ak_example --explain
 crosslane --json model-map test claude-opus-5 --service svc_example --api-key ak_example --scenario shortage
 crosslane pool scheduling status --model claude-sonnet-5.5 --service svc_example --api-key ak_example
+crosslane logs show --provider kiro --tail 20
 crosslane logs trace trace_0123456789abcdef0123456789abcdef
+crosslane --json logs trace trace_0123456789abcdef0123456789abcdef
 ```
 
 `--scenario` 支持 `current`、`shortage`、`model_absent`、`group_absent`、`recovered`。预览假定无状态短文本，只修改本次假设，不发推理、不刷新目录、不占用名额或启动令牌。用 `scenario_applied` 判断假设是否适用。加权映射列出各分支，账号余额条件待选定账号后确认。请提供服务和 Key ID 或名称，避免使用密钥。只指定 Key 时，账号列表限于该 Key 能通过已启用的 Kiro 服务访问的账号。缺少完整范围时，诊断显示 `missing_scope`。
 
-在 `diagnostics.routing` 中，`mapping_rule` 和 `scheduled_model` 描述普通映射，`fallback_rule` 和 `fallback_model` 描述备用策略。`trigger` 与 `blocked_by` 分别说明触发和阻止原因。预览只给 `predicted_model`。历史请求以 `sent_model` 和 `attempts` 为准，未发出的预约不算发送。旧日志没有诊断字段时，无法还原当时的选择。
+`logs show`、`logs follow` 和 `logs trace` 按顺序展示模型 ID 和每次变更的原因。例如，客户端请求先命中映射，再解析到较低版本，主模型满载后分流到 Terra。
+
+```text
+模型链路  claude-sonnet-7.1 → claude-opus-5.6 [模型映射 · to-opus] → claude-opus-5.5 [同系列版本降级] → gpt-5.6-terra [动态调度分流 · kiro-claude-capacity · capacity_shortage]
+```
+
+- `--json logs show` 和 `--json logs follow` 的每条请求保留 `model_path` 数组。`model_steps` 按相同顺序记录 `model`、`reason`，以及适用的 `rule` 和 `trigger`。连续相同 ID 只显示一次。`--json logs trace` 在 `diagnostics` 下返回这两个字段。服务端终态事件中的 `model_path` 是箭头连接的文本，`model_steps` 是 JSON 编码的字符串。旧记录只可展示当时保存的信息。
+- `diagnostics.routing` 中，`mapping_rule` 是普通映射规则，`scheduled_model` 是参与调度的主模型，`fallback_rule` 和 `fallback_model` 是备用策略和目标。`trigger` 与 `blocked_by` 分别说明触发和阻止原因。预览只给 `predicted_model`。
+- 链路包含解析和选择过程。请求在上下文或额度检查时被拒绝，仍会保留已完成的映射和版本解析步骤。未发出的预约和本地 `count_tokens` 不算发送。
+- 实际发送以调度记录为准。`sent_model` 和 `last_sent_model` 分别表示首次和最后一次实发，`attempts` 统计实际发送次数。`sends` 最多保留前 32 次，截断后仍保留最终实发模型。
+- 上游失败触发模型降级时，优先从当前账号的目录选择同系列中最接近的低版本，跳过已禁用或 API Key 无权使用的模型。流式重试换账号时会重新校验最终模型。若因此再次降级，`model_steps` 会同时记录 `reason=version_fallback` 和 `trigger=account_retry`。
 
 限定服务和 Key 查看状态时，`evidence` 给出单型号和整组证据，`capacity` 给出当前缺口和可用名额，`history` 分开记录决定、实际发送及成功时间。时间戳以 Unix 毫秒表示。下次复核时间不保证恢复。主模型已空闲但尚未发出新请求时，不能据此确认已回切。
 

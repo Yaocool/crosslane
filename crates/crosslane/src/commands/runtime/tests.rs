@@ -1226,6 +1226,46 @@ fn apikey_list_hides_usage_until_detail_is_requested() {
 }
 
 #[test]
+fn log_model_path_preserves_intermediate_steps_rules_and_old_rows() {
+    use super::observability::{format_model_path, last_sent_model};
+    let mut row = serde_json::json!({
+        "original_model":"client", "model":"terra", "kiro_model":"terra",
+        "model_path":["client","opus-5.6","opus-5.5","terra"],
+        "model_steps":[
+            {"model":"client","reason":"request"},
+            {"model":"opus-5.6","reason":"model_map","rule":"to-opus"},
+            {"model":"opus-5.5","reason":"version_fallback"},
+            {"model":"terra","reason":"capacity_transfer","rule":"overflow","trigger":"capacity_shortage"}
+        ]
+    });
+    assert_eq!(format_model_path(&row).unwrap(),
+        "client → opus-5.6 [模型映射 · to-opus] → opus-5.5 [同系列版本降级] → terra [动态调度分流 · overflow · capacity_shortage]");
+    row["model_steps"] = serde_json::Value::Null;
+    assert_eq!(
+        format_model_path(&row).unwrap(),
+        "client → opus-5.6 → opus-5.5 → terra"
+    );
+    row["model_path"] = serde_json::json!(["client", "opus-5.6", "terra"]);
+    row["diagnostics"] = serde_json::json!({"routing":{
+        "decision":"transfer", "scheduled_model":"opus-5.5", "sent_model":"terra"
+    }});
+    assert_eq!(
+        format_model_path(&row).unwrap(),
+        "client → opus-5.6 → opus-5.5 → terra"
+    );
+    let retry = serde_json::json!({"model_path":["opus-5"], "kiro_model":"opus-4.8"});
+    assert_eq!(format_model_path(&retry).unwrap(), "opus-5 → opus-4.8");
+    row["model_path"] = serde_json::Value::Null;
+    assert_eq!(format_model_path(&row).unwrap(), "client → terra");
+    let mut route = serde_json::json!({"sent_model":"a", "sends":[{"model":"a"},{"model":"b"}]});
+    assert_eq!(last_sent_model(&route), "b");
+    route["truncated"] = true.into();
+    assert_eq!(last_sent_model(&route), "-");
+    route["last_sent_model"] = "c".into();
+    assert_eq!(last_sent_model(&route), "c");
+}
+
+#[test]
 fn log_model_route_distinguishes_mapping_from_automatic_resolution() {
     let automatic = serde_json::json!({
         "original_model": "claude-4.6-sonnet",

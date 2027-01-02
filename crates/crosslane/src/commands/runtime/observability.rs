@@ -508,22 +508,8 @@ pub async fn show_logs(
                     account,
                     models.original,
                 );
-                if let Some(rule) = models.mapping_rule {
-                    println!(
-                        "  mapping rule={} path={} -> {}",
-                        rule, models.original, models.routed
-                    );
-                } else if models.original != models.routed {
-                    println!(
-                        "  fallback_routing path={} -> {}",
-                        models.original, models.routed
-                    );
-                }
-                if models.routed != models.resolved {
-                    println!(
-                        "  auto_resolution path={} -> {}",
-                        models.routed, models.resolved
-                    );
+                if let Some(path) = format_model_path(request) {
+                    println!("  模型链路  {path}");
                 }
                 println!(
                     "  request path={} endpoint={} trace={} request_id={}",
@@ -554,7 +540,7 @@ pub async fn show_logs(
                 let diagnostics = &request["diagnostics"];
                 if diagnostics["routing"].is_object() {
                     print_routing_record(&diagnostics["routing"]);
-                } else if request["provider_id"] == "kiro" {
+                } else if request["provider_id"] == "kiro" && !request["model_steps"].is_array() {
                     println!("  当次路由诊断未记录或已轮转");
                 }
                 let error_code = diagnostics["error_code"]
@@ -717,17 +703,125 @@ pub async fn show_log_files(
     Ok(())
 }
 
+pub(super) fn format_model_path(request: &serde_json::Value) -> Option<String> {
+    if let Some(steps) = request["model_steps"].as_array().filter(|s| !s.is_empty()) {
+        let mut path = String::new();
+        for step in steps {
+            let Some(model) = step["model"].as_str().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            if !path.is_empty() {
+                path.push_str(" → ");
+            }
+            path.push_str(model);
+            let reason = match step["reason"].as_str().unwrap_or_default() {
+                "request" => continue,
+                "model_map" => "模型映射",
+                "provider_route" => "提供源路由",
+                "credit_mapping" => "余额条件映射",
+                "alias" => "别名解析",
+                "auto_resolution" => "自动解析",
+                "version_fallback" => "同系列版本降级",
+                "capacity_transfer" => "动态调度分流",
+                "default_model" => "默认模型",
+                "upstream_fallback" => "上游失败降级",
+                "stream_fallback" => "流式重试降级",
+                "account_retry" => "换账号重试",
+                other => other,
+            };
+            let details = [
+                Some(reason),
+                step["rule"].as_str(),
+                step["trigger"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>();
+            if !details.is_empty() {
+                path.push_str(&format!(" [{}]", details.join(" · ")));
+            }
+        }
+        if !path.is_empty() {
+            return Some(path);
+        }
+    }
+    // Older daemons may only know the ID list. Keep intermediate targets,
+    // including a return to a previously used model, without guessing why.
+    if let Some(ids) = request["model_path"].as_array() {
+        let mut ids = ids
+            .iter()
+            .filter_map(|id| id.as_str())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>();
+        if !ids.is_empty() {
+            // Older transfers sometimes replaced the scheduled primary with
+            // the backup. Only restore it when the last hop is a known send.
+            let route = request["diagnostics"]
+                .get("routing")
+                .unwrap_or(&request["routing"]);
+            if route["decision"] == "transfer"
+                && route["sent_model"].as_str() == ids.last().copied()
+            {
+                if let Some(primary) = route["scheduled_model"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && !ids.contains(id))
+                {
+                    ids.insert(ids.len() - 1, primary);
+                }
+            }
+            // Stream retries used to update kiro_model but leave the path stale.
+            if let Some(actual) = request["kiro_model"].as_str().filter(|s| !s.is_empty()) {
+                if ids.last().and_then(|id| id.strip_prefix("kiro/")) != Some(actual) {
+                    ids.push(actual);
+                }
+            }
+            ids.dedup();
+            return Some(ids.join(" → "));
+        }
+    }
+    let models = log_model_route(request);
+    if models.original == "-" {
+        return None;
+    }
+    let mut path = models.original.to_owned();
+    if let Some(rule) = models.mapping_rule {
+        path.push_str(&format!(" → {} [模型映射 · {rule}]", models.routed));
+    } else if models.routed != models.original {
+        path.push_str(&format!(" → {}", models.routed));
+    }
+    if models.resolved != models.routed {
+        path.push_str(&format!(" → {} [自动解析]", models.resolved));
+    }
+    Some(path)
+}
+
+pub(super) fn last_sent_model(route: &serde_json::Value) -> &str {
+    if let Some(model) = route["last_sent_model"].as_str() {
+        return model;
+    }
+    if route["truncated"] == true {
+        return "-";
+    }
+    route["sends"]
+        .as_array()
+        .and_then(|sends| sends.last())
+        .and_then(|send| send["model"].as_str())
+        .or_else(|| route["sent_model"].as_str())
+        .unwrap_or("-")
+}
+
 fn print_routing_record(route: &serde_json::Value) {
     let label = |k: &str| route[k].as_str().unwrap_or("-");
     println!(
-        "  路由  {} → {}  映射 {}  备用 {}  触发 {}  阻止 {}  实发 {}  {}",
+        "  请求模型 {}  调度模型 {}  映射 {}  备用 {}  触发 {}  阻止 {}  最终实发 {}  {}",
         label("input_model"),
         label("scheduled_model"),
         label("mapping_rule"),
         label("fallback_rule"),
         label("trigger"),
         label("blocked_by"),
-        label("sent_model"),
+        last_sent_model(route),
         label("decision")
     );
     println!(
@@ -771,14 +865,15 @@ pub async fn show_trace_logs(
         result.files_scanned,
         format_bytes(result.bytes_scanned),
     );
-    if let Some(diag) = result
-        .diagnostics
-        .as_ref()
-        .filter(|d| d["routing"].is_object())
-    {
-        print_routing_record(&diag["routing"]);
+    if let Some(diag) = result.diagnostics.as_ref() {
+        if let Some(path) = format_model_path(diag) {
+            println!("  模型链路  {path}");
+        }
+        if diag["routing"].is_object() {
+            print_routing_record(&diag["routing"]);
+        }
         if result.entries.is_empty() {
-            println!("本次请求仍有调度记录，未找到对应的日志文件条目。");
+            println!("本次请求仍有诊断记录，未找到对应的日志文件条目。");
             return Ok(());
         }
     } else if !result.entries.is_empty() {
