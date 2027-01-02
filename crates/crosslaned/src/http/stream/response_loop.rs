@@ -1314,13 +1314,14 @@ pub fn response(
                         };
                         let account = new_lease.account().await;
                         let mut incompatible = false;
-                        if protected || route.exact_model || new_lease.protected() {
-                            // Strict tagged leases are also bound to their
+                        let catalog_bound = route.exact_catalog_match(kiro_model);
+                        if protected || catalog_bound || new_lease.protected() {
+                            // Catalog-bound tagged leases also retain their
                             // selected model. Only its spelling can differ on
                             // another tagged account. Never re-run a credit
                             // rule or fall back after the first accepted send.
                             let same_model = new_lease.model().eq_ignore_ascii_case(&context.kiro_model)
-                                || (!protected && route.exact_model
+                                || (!protected && catalog_bound
                                     && crosslane_core::model_policy::model_key(new_lease.model())
                                         == crosslane_core::model_policy::model_key(&context.kiro_model));
                             incompatible = new_lease.protected() != protected

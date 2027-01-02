@@ -895,7 +895,11 @@ async fn strict_model_does_not_approve_a_replacement_before_account_selection() 
 
 #[tokio::test]
 async fn strict_weighted_rule_keeps_a_same_model_alias_but_never_enables_zero_weight() {
-    for group in [None, Some(AccountGroup::NonClaude)] {
+    for (scheduled, group) in [
+        (false, None),
+        (true, None),
+        (true, Some(AccountGroup::NonClaude)),
+    ] {
         for weight in [0, 1] {
             let mut config = settings();
             config
@@ -906,6 +910,9 @@ async fn strict_weighted_rule_keeps_a_same_model_alias_but_never_enables_zero_we
                 .claude
                 .failover
                 .clear();
+            if !scheduled {
+                config.pool.untagged = None;
+            }
             config.model_mapping = vec![ModelMappingRule {
                 name: "weighted".into(),
                 kind: "loadbalance".into(),
@@ -928,6 +935,110 @@ async fn strict_weighted_rule_keeps_a_same_model_alias_but_never_enables_zero_we
             }
         }
     }
+}
+
+#[tokio::test]
+async fn weighted_claude_mapping_excludes_a_denied_resolved_version_before_drawing() {
+    let mut config = capacity_with_legacy_mapping();
+    let requested = "claude-opus-5.6";
+    let denied_after_resolution = "claude-sonnet-5.1";
+    let allowed = "claude-haiku-4.5";
+    config.api_key[0].allowed_models = vec![
+        requested.into(),
+        denied_after_resolution.into(),
+        allowed.into(),
+    ];
+    config.model_mapping = vec![ModelMappingRule {
+        name: "weighted".into(),
+        kind: "loadbalance".into(),
+        source_models: vec![requested.into()],
+        target_models: vec![denied_after_resolution.into(), allowed.into()],
+        weights: Some(vec![u32::MAX, 1]),
+        ..Default::default()
+    }];
+    let fixture = Fixture::with_source(config, 200, false).await;
+    let pool = fixture.state.pool();
+    let source = pool
+        .get("source")
+        .await
+        .unwrap()
+        .account
+        .read()
+        .await
+        .clone();
+    let now = crosslane_pool::scheduling_time_ms();
+    assert!(pool.record_catalog(
+        &source,
+        CatalogSample::upstream(now, now, vec![SOURCE.into(), allowed.into()])
+    ));
+    pool.reconcile_schedule().await;
+    let (status, body) = fixture.call("/v1/messages", prompt(requested), false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.wire_models().await, [allowed]);
+}
+
+#[tokio::test]
+async fn legacy_dispatch_keeps_the_weighted_target_after_version_resolution() {
+    let mut config = settings();
+    config.pool.untagged = None;
+    let selected = "claude-opus-5.6";
+    let actual = "claude-opus-5.5";
+    let rule = ModelMappingRule {
+        name: "weighted".into(),
+        kind: "loadbalance".into(),
+        source_models: vec![ALIAS.into()],
+        target_models: vec![TARGET.into(), selected.into()],
+        weights: Some(vec![u32::MAX, 1]),
+        ..Default::default()
+    };
+    // Simulate an earlier draw for the same root. Selecting an account
+    // must not change either the weighted branch or its concrete version.
+    let root = crosslane_pool::RequestBudget::new();
+    root.freeze_mapping(&rule, selected);
+    config.model_mapping = vec![rule];
+    let fixture = Fixture::new(config, 200, false).await;
+    fixture
+        .state
+        .pool()
+        .get("acc_route")
+        .await
+        .unwrap()
+        .set_supported_models([TARGET.into(), actual.into()])
+        .await;
+    let (status, body) = root
+        .scope(fixture.call("/v1/messages", prompt(ALIAS), false))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.wire_models().await, [actual]);
+}
+
+#[tokio::test]
+async fn count_tokens_keeps_the_service_catalog_choice_on_the_legacy_pool() {
+    let mut config = settings();
+    config.pool.untagged = None;
+    config.model_mapping.clear();
+    let requested = "claude-opus-5.6";
+    let actual = "claude-opus-5.5";
+    config.api_key[0].allowed_models = vec![requested.into(), actual.into()];
+    let fixture = Fixture::new(config, 200, false).await;
+    // The global cache still contains only the unrelated default.
+    fixture
+        .state
+        .pool()
+        .get("acc_route")
+        .await
+        .unwrap()
+        .set_supported_models(["claude-opus-5".into(), actual.into()])
+        .await;
+    for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+        let (status, body) = fixture.call(path, prompt(requested), false).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    }
+    assert_eq!(fixture.wire_models().await, [actual]);
+    let (status, _) = fixture
+        .call("/v1/messages/count_tokens", prompt(requested), true)
+        .await;
+    assert!(!status.is_success());
 }
 
 async fn tagged_credit_fixture() -> Fixture {
@@ -1075,6 +1186,38 @@ async fn strict_tagged_retry_does_not_apply_credit_mapping_after_rejection() {
 }
 
 #[tokio::test]
+async fn messages_and_token_counts_authorize_both_requested_and_resolved_versions() {
+    let requested = "claude-sonnet-5.6";
+    for allowed in [vec![requested], vec![SOURCE], vec![requested, SOURCE]] {
+        let mut config = settings();
+        config
+            .pool
+            .untagged
+            .as_mut()
+            .unwrap()
+            .claude
+            .failover
+            .clear();
+        config.api_key[0].allowed_models = allowed.iter().copied().map(String::from).collect();
+        let fixture = Fixture::with_source(config, 200, false).await;
+        let permitted = allowed.len() == 2;
+        for path in ["/v1/messages/count_tokens", "/v1/messages"] {
+            let (status, result) = fixture.call(path, prompt(requested), false).await;
+            if permitted {
+                assert_eq!(status, StatusCode::OK, "{path} {result}");
+            } else {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{path} {result}");
+            }
+        }
+        if permitted {
+            assert_eq!(fixture.wire_models().await, [SOURCE]);
+        } else {
+            assert!(fixture.wire_models().await.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn strict_requests_never_take_a_tagged_family_substitute() {
     const OLDER: &str = "claude-sonnet-4.6";
     for mixed in [false, true] {
@@ -1128,6 +1271,46 @@ async fn strict_requests_never_take_a_tagged_family_substitute() {
         assert_eq!(status, StatusCode::OK, "mixed={mixed}: {body}");
         assert_eq!(fixture.wire_models().await, [OLDER, OLDER]);
     }
+}
+
+#[tokio::test]
+async fn retain_the_original_request_when_only_the_resolved_version_matches_failover() {
+    let fixture = Fixture::with_source(overflow_settings(), 200, false).await;
+    let config = fixture.state.config.current();
+    let service = crate::http::ServiceHttpState {
+        app: fixture.state.clone(),
+        service: Arc::new(config.proxy_service[0].clone()),
+        allowed_api_key_ids: Arc::new(HashSet::from([KEY.into()])),
+    };
+    let key = AuthenticatedApiKey {
+        id: KEY.into(),
+        skip_user_agent_check: true,
+        allowed_providers: vec![],
+        allowed_models: vec![],
+    };
+    let input = prompt("claude-sonnet-5.6");
+    let provider = super::super::provider_gateway::select_provider_route(
+        &config,
+        &service.service,
+        Some(&key),
+        &input.to_string().into(),
+        ErrorFormat::Claude,
+        false,
+        true,
+    )
+    .ok()
+    .unwrap();
+    let (class, keep_original) = classify(
+        &service,
+        &provider,
+        Some(&key),
+        ProviderProtocol::ClaudeMessages,
+        &HeaderMap::new(),
+        &ClientContext::default(),
+        Some(&input),
+    );
+    assert!(!class.is_empty());
+    assert!(keep_original);
 }
 
 #[tokio::test]
@@ -1199,7 +1382,8 @@ async fn capacity_respects_account_credit_overrides_and_strict_requests() {
         name: "credit".into(),
         priority: 10,
         source_models: vec![SOURCE.into()],
-        target_models: vec![cheaper.into()],
+        // Even late rules match against the selected account's real catalog.
+        target_models: vec!["claude-haiku-4.6".into()],
         max_remaining_credit_percent: Some(75.0),
         ..Default::default()
     });

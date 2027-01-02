@@ -8,6 +8,8 @@ crosslane pool scheduling enable
 
 默认优先使用普通映射选出的 Claude 型号，未命中时沿用请求型号。普通名额和可借名额用完后，符合条件的新增请求转给非 Claude 组的 `gpt-5.6-terra`。多次可信目录确认该型号或整组 Claude 消失后，Terra 可接管符合条件的请求。Claude 恢复可用名额后，新请求优先回到实际调度型号。已发送的请求继续在原账号执行。
 
+无论是否开启调度或配置普通 `model-map`，Kiro 都会解析模型版本。普通映射按客户端原始 ID 匹配一次，随后在服务可用的账号目录中解析映射目标或原始 ID。优先使用同版本及其别名，缺少该版本时选择同系列中最接近的低版本。例如目录中有 Opus 5、5.5 和 5.7 时，`claude-opus-5.6` 和 `claude-opus-5-6` 都会使用 `claude-opus-5.5`。调度、容量分流和价格检查按解析出的型号执行。要求原型号的请求、`direct` 和固定账号组映射仍保留精确型号约束。
+
 - 首次默认只调度无标签账号，已有范围会保留。覆盖所有标签可用 `crosslane pool scheduling enable --scope all`。如果原来设了单账号并发上限 1，首次开启会自动将目标并发设为 1。
 - 首次目录未就绪时，命令会自动观察并等待确认。等待期间执行 `disable` 或改写配置会取消本次开启。90 秒内仍未就绪时保留观察模式，查看 `crosslane pool scheduling status` 排查。
 - `crosslane config show pool` 可查看实际写入的 [`[pool.capacity_failover]` 默认配置](../crates/crosslane-core/src/config/capacity_failover.toml)。旧文件在 `enable` 时自动补齐。只想轮换可将该表的 `enabled` 设为 `false`。未开启、`observe`、`hold` 和 `disable` 时，默认分流均不生效。

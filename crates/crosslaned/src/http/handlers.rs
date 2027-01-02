@@ -876,18 +876,19 @@ async fn count_tokens_route(
         Ok(())
     };
     let mut transferred = false;
-    let authorization_model = if config
-        .pool
-        .untagged
-        .as_ref()
-        .is_some_and(|policy| policy.executing())
+    let authorization_model = if policy.require_original
+        || config
+            .pool
+            .untagged
+            .as_ref()
+            .is_some_and(|policy| policy.executing())
     {
         let pool = state.pool();
         let mut preview = pool
             .preview_route(&route.mapped, &account_ids, &policy)
             .await;
         if preview.absent
-            && !policy.exact_model
+            && !policy.exact_catalog_match(&route.mapped)
             && !automatic
             && !lock_kiro_mapping
             && !config.features.default_model_id.is_empty()
@@ -899,6 +900,8 @@ async fn count_tokens_route(
         admit_preview(&preview)?;
         transferred = preview.transferred;
         preview.model
+    } else if let Some(resolved) = &policy.resolved_primary {
+        resolved.clone()
     } else {
         let (cached_models, _) = state.models.get(config.models.cache_ttl_ms);
         let authorization_models = if cached_models.is_empty() {

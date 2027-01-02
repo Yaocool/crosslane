@@ -96,38 +96,14 @@ pub(super) fn classify(
     };
     let can_reselect = !class.is_empty()
         && key.is_some_and(|key| {
-            // Keep the original envelope for an unsent transfer even when
-            // only the mapped Claude primary is on the capacity allowlist.
-            // Inspect selectable branches without drawing a weighted target.
-            let source = &provider.upstream_model;
-            let mapping = std::cell::LazyCell::new(|| {
-                let context = ModelMappingContext {
-                    provider_id: "kiro",
-                    service_id: Some(&service.service.id),
-                    api_key_id: Some(&key.id),
-                    remaining_percent: None,
-                };
-                first_routing_mapping(source, &config, context, true, true)
-                    .map(|index| &config.model_mapping[index])
-                    .filter(|map| crosslane_translate::model::maps_claude(map, source))
-            });
-            let covers_primary = |rule: &FailoverConfig| {
-                let covered =
-                    |id: &str| crosslane_kiro::catalog::failover_source(rule, id).is_some();
-                covered(source)
-                    || rule.automatic
-                        && mapping.is_some_and(|map| {
-                            crosslane_translate::model::selectable_targets(map)
-                                .map(local_model)
-                                .any(covered)
-                        })
-            };
+            // The actual source ID is only known after the scoped catalog
+            // lookup and any weighted draw. Keep the envelope for eligible
+            // classes here. Only a selected, unsent transfer may replay it.
             policy.claude.failover.iter().any(|rule| {
                 rule.enabled
                     && rule.partial.allows_request_class(&class)
                     && rule.service_ids.contains(&service.service.id)
                     && rule.api_key_ids.contains(&key.id)
-                    && covers_primary(rule)
                     && (!rule.automatic
                         || service
                             .app
@@ -388,9 +364,8 @@ impl Scope<'_> {
         };
         let mut request = self.base_request(model);
         request.streaming = streaming;
-        let require_original = requires_original(headers);
-        request.require_original = require_original;
-        let original_only = active && require_original;
+        let original_only = requires_original(headers);
+        request.require_original = original_only;
         request.exact_model =
             original_only || (active && (provider.automatic || provider.web_search_operation));
         request.prefer_long_shift = streaming
@@ -430,10 +405,12 @@ impl Scope<'_> {
                 request.capacity_routing = can_transfer && self.capacity_in_scope();
                 request.legacy_mapping.clone_from(&provider.mapping_rule);
             }
+            let mut mapped = provider.upstream_model.clone();
+            self.resolve_catalog_model(&mut request, &mut mapped, active)?;
             return Ok(Plan {
                 mapping: ModelRoute {
                     original: provider.original_model.clone(),
-                    mapped: provider.upstream_model.clone(),
+                    mapped,
                     rule: provider.mapping_rule.clone(),
                     rule_index: None,
                 },
@@ -450,7 +427,7 @@ impl Scope<'_> {
         }
         let root = request.root.clone();
         let result = self
-            .resolve(model, request, active, can_transfer, None, require_original)
+            .resolve(model, request, active, can_transfer, None, original_only)
             .await;
         let plan = result.as_ref().ok();
         let mapped = plan
@@ -503,8 +480,10 @@ impl Scope<'_> {
         request.capacity_eligible = can_transfer;
         let can_transfer = can_transfer && self.capacity_in_scope();
         request.capacity_routing = can_transfer;
-        let winner = active
-            .then(|| first_routing_mapping(model, self.config, self.context(), true, can_transfer))
+        let winner = (active || original_only)
+            .then(|| {
+                first_routing_mapping(model, self.config, self.context(), active, can_transfer)
+            })
             .flatten();
         if active {
             // Reject a denied source before testing availability or a
@@ -558,18 +537,6 @@ impl Scope<'_> {
                 rule: Some(rule.name.clone()),
                 rule_index: Some(i),
             }
-        } else if let Some((rule, canonical)) = (can_transfer && winner.is_none())
-            .then(|| self.failover_source(model))
-            .flatten()
-        {
-            self.check(&canonical)?;
-            self.bind_transfer(&mut request, rule, &canonical, original_only);
-            ModelRoute {
-                original: model.to_owned(),
-                mapped: canonical,
-                rule: None,
-                rule_index: None,
-            }
         } else {
             // Legacy rules (including account credit conditions) are evaluated
             // by the existing executor. Observation must never execute a grouped
@@ -589,20 +556,30 @@ impl Scope<'_> {
                 let map = &rules[index];
                 let weights = map.target_models.iter().enumerate().map(|(i, t)| {
                     let local = local_model(t);
-                    if !self.allowed(local)
+                    let weight = map
+                        .weights
+                        .as_ref()
+                        .and_then(|w| w.get(i))
+                        .copied()
+                        .unwrap_or(1);
+                    if weight == 0 || !self.allowed(local) {
+                        return 0;
+                    }
+                    // A permitted target can resolve to a version outside
+                    // this key's scope. Remove that branch before sampling.
+                    let resolved =
+                        self.state
+                            .pool()
+                            .resolve_kiro_model(local, self.accounts, active);
+                    let primary = resolved.as_deref().unwrap_or(local);
+                    if !self.allowed(primary)
                         || self
-                            .failover_source(local)
+                            .failover_source(primary)
                             .is_some_and(|(_, id)| !self.allowed(&id))
                     {
                         0
                     } else {
-                        u64::from(
-                            map.weights
-                                .as_ref()
-                                .and_then(|w| w.get(i))
-                                .copied()
-                                .unwrap_or(1),
-                        )
+                        u64::from(weight)
                     }
                 });
                 let target = if let Some(candidate) = inspect_target {
@@ -639,31 +616,45 @@ impl Scope<'_> {
                 }
                 selected.mapped = candidate.into();
             }
-            if active {
-                if let Some(index) = winner {
-                    request.legacy_mapping.clone_from(&selected.rule);
-                    let mapping = &rules[index];
-                    selected.mapped = request.root.freeze_mapping(mapping, &selected.mapped);
-                    if mapping.kind == "direct" {
-                        self.check(&selected.mapped)?;
-                        request.exact_model = true;
-                    }
-                    if can_transfer && crosslane_translate::model::maps_claude(mapping, model) {
-                        if let Some((rule, canonical)) = self
-                            .failover_source(&selected.mapped)
-                            .filter(|(r, _)| r.automatic)
-                        {
-                            self.check(&selected.mapped)?;
-                            self.check(&canonical)?;
-                            request.mapped_primary = Some(canonical.clone());
-                            selected.mapped = canonical;
-                            self.bind_transfer(&mut request, rule, &selected.mapped, original_only);
-                        }
-                    }
+            if let Some(index) = selected.rule_index {
+                request.legacy_mapping.clone_from(&selected.rule);
+                let mapping = &rules[index];
+                selected.mapped = request.root.freeze_mapping(mapping, &selected.mapped);
+                if active && mapping.kind == "direct" {
+                    self.check(&selected.mapped)?;
+                    request.exact_model = true;
                 }
+            }
+            // Match an ordinary mapping on the client input only. Resolve
+            // its target (or the input) before choosing any capacity rule.
+            let primary = selected.rule.as_ref().map(|_| selected.mapped.clone());
+            if !selected
+                .rule_index
+                .is_some_and(|i| rules[i].kind == "direct")
+            {
+                self.resolve_catalog_model(&mut request, &mut selected.mapped, active)?;
+            }
+            if can_transfer
+                && winner.is_none_or(|i| crosslane_translate::model::maps_claude(&rules[i], model))
+            {
+                if let Some((rule, canonical)) = self
+                    .failover_source(&selected.mapped)
+                    .filter(|(r, _)| winner.is_none() || r.automatic)
+                {
+                    self.check(&selected.mapped)?;
+                    self.check(&canonical)?;
+                    selected.mapped = canonical;
+                    self.bind_transfer(&mut request, rule, &selected.mapped, original_only);
+                }
+            }
+            if request.resolved_primary.is_some() || request.failover.is_some() {
+                request.mapped_primary = primary;
             }
             selected
         };
+        if original_only && !same_model(self.config, model, &mapping.mapped) {
+            return Err(original_unavailable(self.format));
+        }
         if !active
             && mapping
                 .rule_index
@@ -674,14 +665,35 @@ impl Scope<'_> {
             // mappings on their compatibility path.
             self.check(strip_discovery_prefix(model))?;
             self.check(&mapping.mapped)?;
-            if original_only && !same_model(self.config, model, &mapping.mapped) {
-                return Err(original_unavailable(self.format));
-            }
             request.legacy_mapping.clone_from(&mapping.rule);
             request.bind_guarded_policy(self.config);
             request.exact_model = true;
         }
         Ok(Plan { mapping, request })
+    }
+
+    fn resolve_catalog_model(
+        &self,
+        request: &mut RouteRequest,
+        model: &mut String,
+        active: bool,
+    ) -> Result<(), ApiError> {
+        if request.exact_model {
+            return Ok(());
+        }
+        if let Some(resolved) = self
+            .state
+            .pool()
+            .resolve_kiro_model(model, self.accounts, active)
+        {
+            if resolved != *model {
+                self.check(model)?;
+                self.check(&resolved)?;
+                model.clone_from(&resolved);
+            }
+            request.resolved_primary = Some(resolved);
+        }
+        Ok(())
     }
 
     fn bind_transfer(
@@ -1125,10 +1137,8 @@ impl AppState {
         else {
             return false;
         };
-        let Some(source) = crosslane_kiro::catalog::failover_source(
-            rule,
-            route.mapped_primary.as_deref().unwrap_or(&route.source),
-        ) else {
+        let Some(source) = crosslane_kiro::catalog::failover_source(rule, route.primary_model())
+        else {
             return false;
         };
         rule.approved_quality().is_some_and(|quality| {

@@ -7,6 +7,7 @@ use crosslane_core::config::{
 use serde_json::{json, Value};
 
 const SOURCE: &str = "claude-opus-5";
+const OPUS_55: &str = "claude-opus-5.5";
 // Deliberately absent from the static Kiro catalog.
 const FUTURE: &str = "claude-opus-9.2";
 const SONNET: &str = "claude-sonnet-5";
@@ -247,7 +248,7 @@ async fn timed_fixture(
                     inventory
                 }
             {
-                vec![SOURCE, FUTURE, "claude-sonnet-5", "auto", TARGET, TERRA]
+                vec![SOURCE, OPUS_55, FUTURE, SONNET, "auto", TARGET, TERRA]
             } else {
                 vec![TARGET, TERRA]
             };
@@ -1348,6 +1349,127 @@ async fn explain(daemon: &Daemon, cfg: &Config, model: &str, scenario: &str) -> 
             .await,
     );
     output["diagnostics"]["routing"].clone()
+}
+
+#[tokio::test]
+async fn kiro_resolves_versions_with_and_without_scheduling_and_model_maps() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    let (upstream, daemon, port) = fixture(2, Arc::new(AtomicUsize::new(1)), Duration::ZERO).await;
+    let mut cfg = read_config(&daemon).await;
+    cfg.features.enable_model_fallback = false;
+    const REQUEST: &str = "claude-opus-5.6";
+    for mode in [
+        None,
+        Some(UntaggedMode::Observe),
+        Some(UntaggedMode::Enforce),
+    ] {
+        cfg.pool.untagged = mode.map(|mode| crosslane_core::config::UntaggedConfig {
+            mode,
+            ..Default::default()
+        });
+        cfg.model_mapping.clear();
+        publish(&daemon, &cfg).await;
+        match mode {
+            None => refresh(&daemon).await,
+            Some(UntaggedMode::Observe) => {
+                refresh(&daemon).await;
+                until(&daemon, |s| {
+                    s["claude_accounts"] == 1 && s["non_claude_accounts"] == 1
+                })
+                .await;
+            }
+            _ => until(&daemon, |s| s["on_duty"] == 1).await,
+        }
+        let before = posted_models(&upstream).await;
+        assert_ne!(
+            generate(&daemon, port, REQUEST, true).await,
+            200,
+            "{mode:?}"
+        );
+        assert_eq!(posted_models(&upstream).await, before);
+        assert_eq!(
+            generate(&daemon, port, "claude-opus-5-5", true).await,
+            200,
+            "{mode:?}"
+        );
+        assert_eq!(
+            posted_models(&upstream).await.last(),
+            Some(&(0, OPUS_55.into()))
+        );
+        for model in [REQUEST, "claude-opus-5-6", "opus5.6", "claude-5.6-opus"] {
+            assert_eq!(
+                generate(&daemon, port, model, false).await,
+                200,
+                "{mode:?} {model}"
+            );
+            assert_eq!(
+                posted_models(&upstream).await.last(),
+                Some(&(0, OPUS_55.into()))
+            );
+        }
+        assert_eq!(
+            generate(&daemon, port, "claude-opus-latest", false).await,
+            200
+        );
+        assert_eq!(
+            posted_models(&upstream).await.last(),
+            Some(&(0, FUTURE.into()))
+        );
+        cfg.model_mapping = vec![
+            routing_map("alias", "alias", "client-alias", REQUEST),
+            routing_map("redirect", "replace", "claude-sonnet-*", REQUEST),
+            routing_map("pin", "replace", REQUEST, SOURCE),
+        ];
+        publish(&daemon, &cfg).await;
+        let resolution = expect_ok(
+            daemon
+                .call(
+                    "models.resolve",
+                    json!({
+                        "model":"client-alias","service_id":cfg.proxy_service[0].id,
+                        "api_key_id":cfg.api_key[0].id
+                    }),
+                )
+                .await,
+        );
+        assert_eq!(resolution["mapped_model"], REQUEST, "{mode:?} {resolution}");
+        assert_eq!(
+            resolution["resolved_model"], OPUS_55,
+            "{mode:?} {resolution}"
+        );
+        for (input, expected) in [
+            ("client-alias", OPUS_55),
+            (SONNET, OPUS_55),
+            (REQUEST, SOURCE),
+        ] {
+            assert_eq!(
+                generate(&daemon, port, input, false).await,
+                200,
+                "{mode:?} {input}"
+            );
+            assert_eq!(
+                posted_models(&upstream).await.last(),
+                Some(&(0, expected.into()))
+            );
+        }
+    }
+    cfg.model_mapping = vec![routing_map("old", "replace", "claude*", TERRA)];
+    publish(&daemon, &cfg).await;
+    let preview = explain(&daemon, &cfg, REQUEST, "current").await;
+    assert_eq!(preview["scheduled_model"], OPUS_55, "{preview}");
+    assert_eq!(preview["predicted_model"], OPUS_55, "{preview}");
+    let shortage = explain(&daemon, &cfg, REQUEST, "shortage").await;
+    assert_eq!(shortage["scheduled_model"], OPUS_55, "{shortage}");
+    assert_eq!(shortage["predicted_model"], TERRA, "{shortage}");
+    let before = posted_models(&upstream).await;
+    assert_ne!(generate(&daemon, port, REQUEST, true).await, 200);
+    assert_eq!(posted_models(&upstream).await, before);
+    assert_eq!(generate(&daemon, port, REQUEST, false).await, 200);
+    assert_eq!(
+        posted_models(&upstream).await.last(),
+        Some(&(0, OPUS_55.into()))
+    );
+    daemon.stop().await;
 }
 
 #[tokio::test]

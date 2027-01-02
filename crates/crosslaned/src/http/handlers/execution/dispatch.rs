@@ -408,6 +408,11 @@ async fn dispatch_upstream(
                     crate::alerts::sync_service_quota(state).await;
                     return Err(ExecuteError::Pool(PoolError::CreditsExhausted));
                 }
+                Err(error @ PoolError::NoAvailableAccount(_))
+                    if policy.exact_catalog_match(&actual_model) =>
+                {
+                    return Err(ExecuteError::Pool(error));
+                }
                 Err(PoolError::NoAvailableAccount(_))
                     if !default_model.trim().is_empty()
                         && actual_model != default_model
@@ -495,26 +500,20 @@ async fn dispatch_upstream(
                 }),
             };
             let guarded = lease.protected() || fixed;
-            // Draw a legacy rule once. Repeating the lookup after checking
-            // direct rules could select a different rule at a schedule boundary.
+            // Once the service has selected a catalog model, only a newly
+            // applicable credit rule can override the original mapping.
             let can_map = locked_mapping_rule.is_none() && fallback_model.is_none();
-            let legacy = (!guarded && can_map).then(|| {
-                map_model_with_groups(requested_model, &config.model_mapping, context, "", false)
-            });
-            // A direct rule selected by account balance needs the same ACL
-            // and exact target as one known before account selection.
-            let credit_rule = if let Some(route) = &legacy {
-                route
-                    .rule_index
-                    .map(|i| &config.model_mapping[i])
-                    .filter(|r| r.kind == "direct")
-            } else if can_map
-                && context.remaining_percent.is_some()
-                && (!fixed || policy.allow_capacity_credit_override)
+            let catalog_bound = policy.exact_catalog_match(&actual_model);
+            let needs_mapping =
+                !guarded && !catalog_bound && (policy.auxiliary || policy.legacy_mapping.is_none());
+            let allow_credit = context.remaining_percent.is_some()
+                && (!fixed
+                    || policy.allow_capacity_credit_override
+                    || (!managed && policy.require_original))
                 && !policy.retry
                 && !policy.root.committed()
-                && !lease.transferred()
-            {
+                && !lease.transferred();
+            let rule = if can_map && (needs_mapping || allow_credit) {
                 first_routing_mapping(
                     requested_model,
                     &config,
@@ -523,11 +522,27 @@ async fn dispatch_upstream(
                     policy.capacity_routing,
                 )
                 .map(|i| &config.model_mapping[i])
-                .filter(|r| r.max_remaining_credit_percent.is_some())
+                .filter(|r| {
+                    needs_mapping
+                        || (r.max_remaining_credit_percent.is_some()
+                            && (!policy.require_original || r.kind == "direct"))
+                })
             } else {
                 None
             };
-            if guarded || credit_rule.is_some() {
+            let legacy = rule.map(|rule| {
+                map_model_with_groups(
+                    requested_model,
+                    std::slice::from_ref(rule),
+                    context,
+                    "",
+                    false,
+                )
+            });
+            // A direct rule selected by account balance needs the same ACL
+            // and exact target as one known before account selection.
+            let credit_rule = rule.filter(|r| guarded || r.kind == "direct");
+            if guarded || credit_rule.is_some() || (catalog_bound && legacy.is_none()) {
                 // The protected scheduler selected a concrete on-duty wire
                 // model. Its permission is valid for that model only. Legacy
                 // credit conditions can still choose another explicit target,
@@ -538,16 +553,7 @@ async fn dispatch_upstream(
                         .clone()
                         .ok_or(ExecuteError::Pool(PoolError::RouteChanged))?;
                     model_mapping_rule.clone_from(&policy.failover);
-                } else if let Some(rule) = credit_rule {
-                    let selected = legacy.unwrap_or_else(|| {
-                        map_model_with_groups(
-                            requested_model,
-                            std::slice::from_ref(rule),
-                            context,
-                            "",
-                            false,
-                        )
-                    });
+                } else if let (Some(rule), Some(selected)) = (credit_rule, legacy) {
                     if let Some((provider, target)) =
                         configured_cross_provider_target(&config, "kiro", &selected.mapped)
                     {

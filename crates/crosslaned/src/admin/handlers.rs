@@ -1342,7 +1342,7 @@ async fn inspect_kiro(
     let used_default = denied.is_none()
         && active
         && preview.absent
-        && !route.exact_model
+        && !route.exact_catalog_match(&mapping.mapped)
         && route.group.is_none()
         && route.failover.is_none()
         && !default.is_empty()
@@ -1748,13 +1748,23 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
     let KiroInspection {
         mut accounts,
         route: policy,
-        mapping: initial_route,
+        mapping: mut initial_route,
         preview,
         scores,
         used_default: initial_default,
         denied,
         scoped,
     } = inspect_kiro(state, &config, &params).await?;
+    // The scheduler preview uses the catalog ID. Keep the ordinary mapping
+    // visible separately from each account's resolved wire ID.
+    if policy.resolved_primary.is_some() {
+        if let Some(mapped) = &policy.mapped_primary {
+            initial_route.mapped.clone_from(mapped);
+        } else if initial_route.rule.is_none() {
+            initial_route.mapped =
+                crosslane_translate::model::strip_discovery_prefix(&policy.source).into();
+        }
+    }
     accounts.retain(|account| account.enabled);
     accounts.sort_by(|left, right| {
         compare_account_identity(
@@ -1792,7 +1802,7 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
             && (policy.group.is_some()
                 || policy.failover.is_some()
                 || config.pool.schedules(&account.tags));
-        let mut schedulable = if managed {
+        let mut schedulable = if managed || policy.resolved_primary.is_some() {
             score.is_some_and(|row| row.eligible && row.reason != "at_capacity")
         } else {
             health == "available"
@@ -1895,6 +1905,15 @@ async fn handle_model_resolve(state: &Arc<AppState>, params: serde_json::Value) 
             } else {
                 Some(preview.model.clone())
             }
+        } else if let Some(primary) = policy
+            .resolved_primary
+            .as_deref()
+            .filter(|_| schedulable && credit_rule.is_none())
+        {
+            // Bind eligible accounts to the service choice. Excluded rows
+            // still explain what their own catalog would resolve below.
+            crosslane_translate::model::resolve_model_alias(primary, &available_models)
+                .filter(|_| cache_loaded)
         } else if policy.exact_model || credit_rule.is_some_and(|r| r.kind == "direct") {
             crosslane_translate::model::resolve_model_alias(&route.mapped, &available_models)
         } else {
