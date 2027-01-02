@@ -409,6 +409,7 @@ impl RequestBudget {
             } else {
                 route["truncated"] = true.into();
             }
+            route["last_sent_model"] = model.into();
             if route["sent_model"].is_null() {
                 route["sent_model"] = model.into();
                 route["sent_ms"] = at.into();
@@ -509,6 +510,11 @@ pub struct RouteRequest {
     pub service: String,
     pub key: String,
     pub source: String,
+    /// Log-only input before provider selection, when it differs from the
+    /// local source. It must not participate in matching or authorization.
+    pub client_model: Option<String>,
+    /// Original target of a mapping already drawn by the provider gateway.
+    pub gateway_target: Option<String>,
     pub group: Option<AccountGroup>,
     pub mapping: Option<String>,
     /// Ungrouped aliases/credit rules retain their original fallback semantics.

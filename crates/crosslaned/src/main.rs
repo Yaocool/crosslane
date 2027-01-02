@@ -6,6 +6,7 @@ mod config_rejection;
 mod http;
 mod logging;
 mod meter;
+mod model_path;
 mod provider_routing;
 mod providers;
 mod sso;

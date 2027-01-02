@@ -1542,6 +1542,7 @@ mod tests {
             account_name: "test".into(),
             endpoint: "AmazonQ".into(),
             model_path: Vec::new(),
+            model_steps: Default::default(),
             model_mapping_rule: None,
             attempts: Vec::new(),
             duration_ms: 10,

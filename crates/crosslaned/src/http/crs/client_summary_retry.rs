@@ -209,7 +209,7 @@ pub(in crate::http) fn summary_recovery_permitted(
     account: &Account,
     requested_model: &str,
     model: &str,
-    model_path: &[String],
+    model_path: &crate::model_path::ModelPath,
     allowed_models: &[String],
     key_id: Option<&str>,
     service_id: Option<&str>,

@@ -103,7 +103,7 @@ pub struct StreamContext {
     /// Automatic provider routing keeps the exact model throughout the stream.
     pub allow_model_fallback: bool,
     pub kiro_model: String,
-    pub model_path: Vec<String>,
+    pub model_path: crate::model_path::ModelPath,
     pub model_mapping_rule: Option<String>,
     pub attempts: Vec<UpstreamAttemptLog>,
     pub input_tokens: u64,
@@ -1599,6 +1599,7 @@ async fn finish_accounting(
             failure_diagnostics.transport_class
         };
         tracing::error!(
+            event = "proxy.stream.failed",
             trace_id = %context.trace_id,
             request_id = %context.request_id,
             provider_id = "kiro",
@@ -1606,7 +1607,7 @@ async fn finish_accounting(
             account_id = %context.lease.account_id(),
             account_name,
             endpoint,
-            model_path = %context.model_path.join(" -> "),
+            model_path = %context.model_path, model_steps = %context.model_path.log_steps(),
             mapping_rule = context.model_mapping_rule.as_deref().unwrap_or("none"),
             status,
             input_tokens = decoded.usage.input_tokens,
@@ -1645,7 +1646,7 @@ async fn finish_accounting(
             account_id = %context.lease.account_id(),
             account_name,
             endpoint,
-            model_path = %context.model_path.join(" -> "),
+            model_path = %context.model_path, model_steps = %context.model_path.log_steps(),
             mapping_rule = context.model_mapping_rule.as_deref().unwrap_or("none"),
             status,
             input_tokens = decoded.usage.input_tokens,
@@ -1669,7 +1670,8 @@ async fn finish_accounting(
         account_id: context.lease.account_id(),
         account_name,
         endpoint,
-        model_path: context.model_path,
+        model_path: context.model_path.ids(),
+        model_steps: context.model_path,
         model_mapping_rule: context.model_mapping_rule,
         attempts: context.attempts,
         duration_ms,

@@ -1459,6 +1459,11 @@ async fn record_provider_request(
             "failed to persist provider usage"
         );
     }
+    let model_path = crate::model_path::ModelPath::provider(
+        &metadata.original_model,
+        &format!("{}/{}", metadata.provider_id, metadata.model),
+        metadata.mapping_rule.as_deref(),
+    );
     state.stats.record(RequestLog {
         timestamp: crate::meter::now_secs(),
         trace_id: metadata.trace_id.clone(),
@@ -1476,10 +1481,8 @@ async fn record_provider_request(
         account_id: format!("{}/{}", metadata.provider_id, metadata.account_id),
         account_name: metadata.account_id.clone(),
         endpoint: metadata.provider_id.clone(),
-        model_path: vec![
-            metadata.original_model.clone(),
-            format!("{}/{}", metadata.provider_id, metadata.model),
-        ],
+        model_path: model_path.ids(),
+        model_steps: model_path.clone(),
         model_mapping_rule: metadata.mapping_rule.clone(),
         attempts: Vec::new(),
         duration_ms: metadata.started.elapsed().as_millis() as u64,
@@ -1509,6 +1512,7 @@ async fn record_provider_request(
         provider_id = %metadata.provider_id,
         account_id = %metadata.account_id,
         model = %metadata.model,
+        model_path = %model_path, model_steps = %model_path.log_steps(),
         http_status = status,
         input_tokens = usage.input_tokens,
         output_tokens = usage.output_tokens,
@@ -1564,7 +1568,11 @@ fn provider_api_error(
     api.log_context.provider_id = provider_id.into();
     api.log_context.endpoint = provider_id.into();
     api.log_context.mapped_model = model.into();
-    api.log_context.model_path = vec![original_model.into(), format!("{provider_id}/{model}")];
+    api.log_context.model_path = crate::model_path::ModelPath::provider(
+        original_model,
+        &format!("{provider_id}/{model}"),
+        mapping_rule,
+    );
     api.log_context.model_mapping_rule = mapping_rule.map(str::to_owned);
     api
 }

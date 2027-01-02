@@ -1451,6 +1451,26 @@ async fn kiro_resolves_versions_with_and_without_scheduling_and_model_maps() {
                 posted_models(&upstream).await.last(),
                 Some(&(0, expected.into()))
             );
+            let stats = expect_ok(
+                daemon
+                    .call("stats", json!({"detail":true,"recent":1}))
+                    .await,
+            );
+            let row = &stats["stats"]["recent_requests"][0];
+            assert_eq!(
+                row["model_steps"][1]["reason"], "model_map",
+                "{mode:?} {input}"
+            );
+            if expected == OPUS_55 {
+                assert_eq!(
+                    row["model_path"],
+                    json!([input, REQUEST, OPUS_55]),
+                    "{mode:?}"
+                );
+                assert_eq!(row["model_steps"][2]["reason"], "version_fallback");
+            } else {
+                assert_eq!(row["model_path"], json!([input, expected]), "{mode:?}");
+            }
         }
     }
     cfg.model_mapping = vec![routing_map("old", "replace", "claude*", TERRA)];
@@ -1470,6 +1490,96 @@ async fn kiro_resolves_versions_with_and_without_scheduling_and_model_maps() {
         Some(&(0, OPUS_55.into()))
     );
     daemon.stop().await;
+}
+
+#[tokio::test]
+async fn model_steps_keep_the_resolved_version_when_capacity_transfers_the_request() {
+    let _guard = HTTP_TEST_LOCK.lock().await;
+    const REQUEST: &str = "claude-opus-5.6";
+    const ALIAS: &str = "claude-sonnet-7.1";
+    for input in [REQUEST, ALIAS] {
+        let (upstream, daemon, port) =
+            fixture(2, Arc::new(AtomicUsize::new(1)), Duration::from_millis(750)).await;
+        let mut cfg = read_config(&daemon).await;
+        cfg.pool.untagged = Some(Default::default());
+        cfg.pool.max_concurrent_per_account = 2;
+        cfg.model_mapping = vec![routing_map("to-opus", "replace", ALIAS, REQUEST)];
+        publish(&daemon, &cfg).await;
+        refresh(&daemon).await;
+        until(&daemon, |s| {
+            s["claude_accounts"] == 1 && s["non_claude_accounts"] == 1
+        })
+        .await;
+        cfg.pool.untagged.as_mut().unwrap().mode = UntaggedMode::Enforce;
+        publish(&daemon, &cfg).await;
+        until(&daemon, |s| s["ordinary_slots"] == 2).await;
+        let statuses = tokio::join!(
+            generate(&daemon, port, OPUS_55, false),
+            generate(&daemon, port, input, false),
+            async {
+                until(&daemon, |s| s["managed_inflight"]["claude"] == 2).await;
+                generate(&daemon, port, input, false).await
+            },
+        );
+        assert_eq!(statuses, (200, 200, 200));
+        assert_eq!(
+            posted_models(&upstream).await,
+            [(0, OPUS_55.into()), (0, OPUS_55.into()), (1, TERRA.into())]
+        );
+        let stats = expect_ok(
+            daemon
+                .call("stats", json!({"detail":true,"recent":3}))
+                .await,
+        );
+        let rows = stats["stats"]["recent_requests"].as_array().unwrap();
+        for actual in [OPUS_55, TERRA] {
+            let row = rows
+                .iter()
+                .find(|row| row["original_model"] == input && row["kiro_model"] == actual)
+                .unwrap();
+            let mut ids = vec![input];
+            let mut reasons = vec!["request"];
+            if input == ALIAS {
+                ids.push(REQUEST);
+                reasons.push("model_map");
+                assert_eq!(row["model_steps"][1]["rule"], "to-opus");
+            }
+            ids.push(OPUS_55);
+            reasons.push("version_fallback");
+            if actual == TERRA {
+                ids.push(TERRA);
+                reasons.push("capacity_transfer");
+                let last = row["model_steps"].as_array().unwrap().last().unwrap();
+                assert_eq!(last["trigger"], "capacity_shortage");
+                assert_eq!(last["rule"], row["diagnostics"]["routing"]["fallback_rule"]);
+            }
+            let steps = row["model_steps"].as_array().unwrap();
+            assert_eq!(row["model_path"], json!(ids));
+            assert_eq!(
+                steps
+                    .iter()
+                    .map(|s| s["model"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ids
+            );
+            assert_eq!(
+                steps
+                    .iter()
+                    .map(|s| s["reason"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                reasons
+            );
+            let trace = expect_ok(
+                daemon
+                    .call("logs.trace", json!({"trace_id":row["trace_id"]}))
+                    .await,
+            );
+            assert_eq!(trace["diagnostics"]["model_steps"], row["model_steps"]);
+            assert_eq!(trace["diagnostics"]["model_path"], row["model_path"]);
+            assert_eq!(trace["diagnostics"]["routing"]["last_sent_model"], actual);
+        }
+        daemon.stop().await;
+    }
 }
 
 #[tokio::test]

@@ -23,20 +23,6 @@ use meter::PendingUsage;
 
 pub(super) use dispatch::{execute_upstream, prepare_upstream};
 
-pub(super) fn build_model_path(original: &str, mapped: &str, kiro: &str) -> Vec<String> {
-    let mut path = Vec::new();
-    push_model_path(&mut path, original);
-    push_model_path(&mut path, mapped);
-    push_model_path(&mut path, kiro);
-    path
-}
-
-pub(super) fn push_model_path(path: &mut Vec<String>, model: &str) {
-    if !model.is_empty() && path.last().is_none_or(|last| last != model) {
-        path.push(model.to_owned());
-    }
-}
-
 pub(super) fn upstream_attempt_log(
     attempt: u32,
     account: &crosslane_core::account::Account,
@@ -59,7 +45,7 @@ pub(super) fn dispatch_error(
     error: KiroError,
     mapped_model: &str,
     kiro_model: &str,
-    model_path: &[String],
+    model_path: &crate::model_path::ModelPath,
     model_mapping_rule: Option<String>,
     attempts: Vec<UpstreamAttemptLog>,
 ) -> ExecuteError {
@@ -75,7 +61,7 @@ pub(super) fn dispatch_error(
             endpoint: error.endpoint.clone(),
             mapped_model: mapped_model.to_owned(),
             kiro_model: kiro_model.to_owned(),
-            model_path: model_path.to_vec(),
+            model_path: model_path.clone(),
             model_mapping_rule,
             attempts,
             ..RequestLogContext::default()
@@ -1725,7 +1711,7 @@ pub(super) async fn nonstream_claude(
     thinking_allowed: bool,
     mapped_model: String,
     kiro_model: String,
-    model_path: Vec<String>,
+    model_path: crate::model_path::ModelPath,
     model_mapping_rule: Option<String>,
     attempts: Vec<UpstreamAttemptLog>,
     mut input_tokens: u64,
@@ -1923,7 +1909,7 @@ pub(super) async fn nonstream_claude(
         account_id,
         account_name,
         endpoint,
-        model_path = %model_path.join(" -> "),
+        model_path = %model_path, model_steps = %model_path.log_steps(),
         mapping_rule = model_mapping_rule.as_deref().unwrap_or("none"),
         input_tokens = decoded.usage.input_tokens,
         output_tokens = decoded.usage.output_tokens,
@@ -1949,7 +1935,7 @@ pub(super) async fn nonstream_openai(
     thinking_allowed: bool,
     mapped_model: String,
     kiro_model: String,
-    model_path: Vec<String>,
+    model_path: crate::model_path::ModelPath,
     model_mapping_rule: Option<String>,
     attempts: Vec<UpstreamAttemptLog>,
     _input_tokens: u64,
@@ -2082,7 +2068,7 @@ pub(super) async fn nonstream_openai(
         account_id,
         account_name,
         endpoint,
-        model_path = %model_path.join(" -> "),
+        model_path = %model_path, model_steps = %model_path.log_steps(),
         mapping_rule = model_mapping_rule.as_deref().unwrap_or("none"),
         input_tokens = decoded.usage.input_tokens,
         output_tokens = decoded.usage.output_tokens,
@@ -2194,7 +2180,7 @@ pub(super) fn request_log(
     account_id: &str,
     account_name: &str,
     endpoint: &str,
-    model_path: &[String],
+    model_path: &crate::model_path::ModelPath,
     model_mapping_rule: Option<&str>,
     attempts: Vec<UpstreamAttemptLog>,
     started: Instant,
@@ -2257,7 +2243,8 @@ pub(super) fn request_log(
         account_id: account_id.into(),
         account_name: account_name.into(),
         endpoint: endpoint.into(),
-        model_path: model_path.to_vec(),
+        model_path: model_path.ids(),
+        model_steps: model_path.clone(),
         model_mapping_rule: model_mapping_rule.map(str::to_owned),
         attempts,
         duration_ms: started.elapsed().as_millis() as u64,

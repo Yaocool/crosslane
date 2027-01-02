@@ -1239,6 +1239,7 @@ pub(super) async fn handle_claude_route_inner(
         ErrorFormat::Claude,
     )
     .map_err(|error| {
+        let error = error.with_kiro_plan(&policy, &route, prepared.as_ref());
         if transferred {
             kiro_route::before_send(error, &policy, &route, &account_ids)
         } else {
@@ -1256,14 +1257,15 @@ pub(super) async fn handle_claude_route_inner(
             ErrorFormat::Claude,
             &payload,
         )
-        .await?;
+        .await
+        .map_err(|error| error.with_kiro_plan(&policy, &route, prepared.as_ref()))?;
     }
     let base_estimate = estimated_credits(input_tokens, request.max_tokens, &config.pool);
     let mut estimate = kiro_route::transfer_estimate(&config, &policy, transferred, base_estimate);
     let reservation = reserve_credits(&state, key_id.as_deref(), estimate, ErrorFormat::Claude)
         .map_err(|error| {
             kiro_route::reservation_error(
-                error,
+                error.with_kiro_plan(&policy, &route, prepared.as_ref()),
                 prepared.as_ref().map(|p| &p.lease),
                 estimate > base_estimate,
                 &policy,
@@ -1359,7 +1361,8 @@ pub(super) async fn handle_claude_route_inner(
                 _ => None,
             };
             let Some((decision, previous_attempts, upstream_rejected)) = retry_plan else {
-                return Err(upstream_error(error, ErrorFormat::Claude));
+                return Err(upstream_error(error, ErrorFormat::Claude)
+                    .with_kiro_plan(&policy, &route, None));
             };
             policy.group = initial_group.or(policy.group);
             policy.target = None;
@@ -1450,7 +1453,8 @@ pub(super) async fn handle_claude_route_inner(
                 loaded_tool_count(&payload),
                 tool_search.is_some(),
                 ErrorFormat::Claude,
-            )?;
+            )
+            .map_err(|error| error.with_kiro_plan(&policy, &route, None))?;
             enforce_context(
                 &state,
                 input_tokens,
@@ -1459,14 +1463,16 @@ pub(super) async fn handle_claude_route_inner(
                 ErrorFormat::Claude,
                 &payload,
             )
-            .await?;
+            .await
+            .map_err(|error| error.with_kiro_plan(&policy, &route, None))?;
             diagnostics.tool_tokens = replanned_tool_tokens;
             diagnostics.payload_bytes = replanned_payload_bytes;
             diagnostics.loaded_tool_count = loaded_tool_count(&payload);
             diagnostics.loaded_tool_bytes = loaded_tool_bytes(&payload);
             estimate = estimated_credits(input_tokens, request.max_tokens, &config.pool);
             let reservation =
-                reserve_credits(&state, key_id.as_deref(), estimate, ErrorFormat::Claude)?;
+                reserve_credits(&state, key_id.as_deref(), estimate, ErrorFormat::Claude)
+                    .map_err(|error| error.with_kiro_plan(&policy, &route, None))?;
             tracing::info!(
                 trace_id = %trace_id,
                 compaction_reason = %decision.reason_names(),
@@ -1520,7 +1526,8 @@ pub(super) async fn handle_claude_route_inner(
                 }
                 Err(mut retry_error) => {
                     prepend_execute_error_attempts(&mut retry_error, previous_attempts);
-                    let error = upstream_error(retry_error, ErrorFormat::Claude);
+                    let error = upstream_error(retry_error, ErrorFormat::Claude)
+                        .with_kiro_plan(&policy, &route, None);
                     #[cfg(feature = "crs")]
                     let error = ApiError {
                         compaction_retried: true,
@@ -1531,7 +1538,11 @@ pub(super) async fn handle_claude_route_inner(
             };
             (execution, reservation)
         }
-        Err(error) => return Err(upstream_error(error, ErrorFormat::Claude)),
+        Err(error) => {
+            return Err(
+                upstream_error(error, ErrorFormat::Claude).with_kiro_plan(&policy, &route, None)
+            )
+        }
     };
     if !client_compaction {
         if let (Some(scope), Some(source), Some(summary)) = (
@@ -2406,6 +2417,7 @@ async fn handle_openai_route_inner(
         ErrorFormat::OpenAi,
     )
     .map_err(|error| {
+        let error = error.with_kiro_plan(&policy, &route, prepared.as_ref());
         if transferred {
             kiro_route::before_send(error, &policy, &route, &account_ids)
         } else {
@@ -2423,7 +2435,7 @@ async fn handle_openai_route_inner(
     let reservation = reserve_credits(&state, key_id.as_deref(), estimate, ErrorFormat::OpenAi)
         .map_err(|error| {
             kiro_route::reservation_error(
-                error,
+                error.with_kiro_plan(&policy, &route, prepared.as_ref()),
                 prepared.as_ref().map(|p| &p.lease),
                 estimate > base_estimate,
                 &policy,
@@ -2500,7 +2512,7 @@ async fn handle_openai_route_inner(
         if transferred {
             kiro_route::route_error(error, ErrorFormat::OpenAi, &policy, &route, &account_ids)
         } else {
-            upstream_error(error, ErrorFormat::OpenAi)
+            upstream_error(error, ErrorFormat::OpenAi).with_kiro_plan(&policy, &route, None)
         }
     })?;
     // OpenAI caching is implicit unless the client supplied cache_control.

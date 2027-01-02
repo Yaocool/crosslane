@@ -136,6 +136,12 @@ pub struct RequestLog {
     /// Full route for diagnostics; `model_mapping_rule` is set only for an
     /// explicit operator-configured mapping.
     pub model_path: Vec<String>,
+    /// Ordered decisions. Old rows retain their ID-only path.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model_path::ModelPath::is_empty"
+    )]
+    pub model_steps: crate::model_path::ModelPath,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_mapping_rule: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -702,6 +708,7 @@ impl StatsStore {
         request.model = log_model(&request.model);
         request.original_model = log_model(&request.original_model);
         request.kiro_model = log_model(&request.kiro_model);
+        request.model_steps = request.model_steps.sanitized();
         for model in &mut request.model_path {
             *model = log_model(model);
         }
@@ -724,6 +731,7 @@ impl StatsStore {
                 "scheduled_model",
                 "fallback_model",
                 "sent_model",
+                "last_sent_model",
             ] {
                 if let Some(model) = route[key].as_str() {
                     route[key] = log_model(model).into();
@@ -759,6 +767,7 @@ impl StatsStore {
                 route["decision"] = "unsent".into();
             }
             tracing::info!(event="upstream.route.terminal",trace_id=%request.trace_id,provider_id="kiro",
+                model_path = %request.model_steps, model_steps = %request.model_steps.log_steps(),
                 routing=%route,"Kiro routing completed");
         }
         let notification = request.clone();
@@ -793,13 +802,24 @@ impl StatsStore {
         self.session_started_at
     }
 
-    pub(crate) fn trace_routing(&self, trace: &str) -> Option<serde_json::Value> {
-        lock(&self.state)
+    pub(crate) fn trace_diagnostics(&self, trace: &str) -> Option<serde_json::Value> {
+        let state = lock(&self.state);
+        let row = state
             .recent_requests
             .iter()
             .rev()
-            .filter(|request| request.trace_id == trace)
-            .find_map(|r| r.diagnostics.routing.clone())
+            .find(|r| r.trace_id == trace)?;
+        let mut diagnostics = serde_json::json!({});
+        if let Some(routing) = &row.diagnostics.routing {
+            diagnostics["routing"] = routing.clone();
+        }
+        if !row.model_path.is_empty() {
+            diagnostics["model_path"] = serde_json::json!(row.model_path);
+        }
+        if !row.model_steps.is_empty() {
+            diagnostics["model_steps"] = serde_json::json!(row.model_steps);
+        }
+        Some(diagnostics)
     }
 
     pub fn snapshot(&self, recent: Option<usize>) -> ProxyStats {
@@ -2155,6 +2175,7 @@ mod tests {
             account_name: "Team account".into(),
             endpoint: "amazonq".into(),
             model_path: vec!["client".into(), "mapped".into(), "kiro".into()],
+            model_steps: Default::default(),
             model_mapping_rule: Some("primary".into()),
             attempts: Vec::new(),
             duration_ms: 10,

@@ -363,6 +363,9 @@ impl Scope<'_> {
             requested
         };
         let mut request = self.base_request(model);
+        if provider.original_model != model {
+            request.client_model = Some(provider.original_model.clone());
+        }
         request.streaming = streaming;
         let original_only = requires_original(headers);
         request.require_original = original_only;
@@ -406,6 +409,9 @@ impl Scope<'_> {
                 request.legacy_mapping.clone_from(&provider.mapping_rule);
             }
             let mut mapped = provider.upstream_model.clone();
+            if provider.mapping_rule.is_some() {
+                request.gateway_target = Some(mapped.clone());
+            }
             self.resolve_catalog_model(&mut request, &mut mapped, active)?;
             return Ok(Plan {
                 mapping: ModelRoute {
@@ -1339,7 +1345,7 @@ pub(super) fn route_error(
         error,
         ExecuteError::Pool(PoolError::RouteChanged) | ExecuteError::ContextLimit(_)
     );
-    let error = upstream_error(error, format);
+    let error = upstream_error(error, format).with_kiro_plan(policy, mapping, None);
     if unsent {
         before_send(error, policy, mapping, accounts)
     } else {

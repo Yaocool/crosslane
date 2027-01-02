@@ -360,26 +360,50 @@ async fn handle_log_trace(state: &Arc<AppState>, params: serde_json::Value) -> H
     .await
     .map_err(|error| RpcError::internal(format!("trace log scan failed: {error}")))?
     .map_err(|error| RpcError::internal(format!("trace log scan failed: {error}")))?;
-    let routing = scan
-        .entries
-        .iter()
-        .rev()
-        .find_map(|entry| {
-            let fields = &entry.record["fields"];
-            if fields["event"] != "upstream.route.terminal" {
-                return None;
-            }
-            serde_json::from_str::<serde_json::Value>(fields["routing"].as_str()?)
-                .ok()
-                .filter(|r| r["kind"] == "request")
-        })
-        .or_else(|| {
-            include_recent
-                .then(|| state.stats.trace_routing(&trace_id))
-                .flatten()
-        });
+    let mut diagnostics = include_recent
+        .then(|| state.stats.trace_diagnostics(&trace_id))
+        .flatten()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let routing = scan.entries.iter().rev().find_map(|entry| {
+        let fields = &entry.record["fields"];
+        if fields["event"] != "upstream.route.terminal" {
+            return None;
+        }
+        serde_json::from_str::<serde_json::Value>(fields["routing"].as_str()?)
+            .ok()
+            .filter(|r| r["kind"] == "request")
+    });
+    if let Some(route) = routing {
+        diagnostics["routing"] = route;
+    }
+    // Only a terminal record can supersede the final path in recent stats.
+    // A preflight or the first accepted stream may precede a model retry.
+    if let Some(steps) = scan.entries.iter().rev().find_map(|entry| {
+        let fields = &entry.record["fields"];
+        if !matches!(
+            fields["event"].as_str()?,
+            "upstream.route.terminal"
+                | "proxy.response.completed"
+                | "proxy.stream.completed"
+                | "proxy.stream.failed"
+                | "proxy.request.failed"
+                | "proxy.request.rejected"
+                | "proxy.count_tokens.completed"
+        ) {
+            return None;
+        }
+        serde_json::from_str::<crate::model_path::ModelPath>(fields["model_steps"].as_str()?)
+            .ok()
+            .filter(|steps| !steps.is_empty())
+    }) {
+        diagnostics["model_path"] = serde_json::json!(steps.ids());
+        diagnostics["model_steps"] = serde_json::json!(steps);
+    }
     to_value(LogTraceResult {
-        diagnostics: routing.map(|r| serde_json::json!({"routing":r})),
+        diagnostics: diagnostics
+            .as_object()
+            .is_some_and(|d| !d.is_empty())
+            .then_some(diagnostics),
         trace_id,
         entries: scan
             .entries

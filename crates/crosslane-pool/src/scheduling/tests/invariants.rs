@@ -1,5 +1,21 @@
 use super::*;
 
+#[test]
+fn routing_retains_the_final_send_even_when_the_attempt_list_is_truncated() {
+    let root = crate::RequestBudget::new();
+    root.record_routing(serde_json::json!({"input_model":"original"}));
+    for _ in 0..32 {
+        root.record_legacy_send("original");
+    }
+    root.record_legacy_send("fallback");
+    let route = root.routing().unwrap();
+    assert_eq!(route["sent_model"], "original");
+    assert_eq!(route["last_sent_model"], "fallback");
+    assert_eq!(route["attempts"], 33);
+    assert_eq!(route["truncated"], true);
+    assert_eq!(route["sends"].as_array().unwrap().len(), 32);
+}
+
 #[tokio::test]
 async fn a_valid_tool_continuation_after_an_account_retry_is_not_another_retry() {
     let mut cfg = failover_config(3);

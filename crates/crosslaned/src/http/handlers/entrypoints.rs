@@ -389,12 +389,11 @@ pub(super) fn record_failed_request(
     };
     let safe_error = sanitize_error_message(&error.message);
     let duration_ms = started.elapsed().as_millis() as u64;
-    let model_path = error
-        .log_context
-        .model_path
-        .iter()
-        .map(|model| log_model(model))
-        .collect::<Vec<_>>();
+    let model_path = if error.suppress_model_stats || error.log_context.model_path.is_empty() {
+        crate::model_path::ModelPath::new(&model)
+    } else {
+        error.log_context.model_path.sanitized()
+    };
     let mapped_model = log_model(&error.log_context.mapped_model);
     let kiro_model = log_model(&error.log_context.kiro_model);
     let request_id = format!("req_{}", Uuid::new_v4().simple());
@@ -417,7 +416,7 @@ pub(super) fn record_failed_request(
             model = %model,
             mapped_model,
             kiro_model,
-            model_path = %model_path.join(" -> "),
+            model_path = %model_path, model_steps = %model_path.log_steps(),
             mapping_rule = error.log_context.model_mapping_rule.as_deref().unwrap_or("none"),
             account_id = %error.log_context.account_id,
             account_name = %error.log_context.account_name,
@@ -448,7 +447,7 @@ pub(super) fn record_failed_request(
             model = %model,
             mapped_model,
             kiro_model,
-            model_path = %model_path.join(" -> "),
+            model_path = %model_path, model_steps = %model_path.log_steps(),
             mapping_rule = error.log_context.model_mapping_rule.as_deref().unwrap_or("none"),
             account_id = %error.log_context.account_id,
             account_name = %error.log_context.account_name,
@@ -491,7 +490,8 @@ pub(super) fn record_failed_request(
         account_id: error.log_context.account_id.clone(),
         account_name: error.log_context.account_name.clone(),
         endpoint: error.log_context.endpoint.clone(),
-        model_path,
+        model_path: model_path.ids(),
+        model_steps: model_path,
         model_mapping_rule: error.log_context.model_mapping_rule.clone(),
         attempts: error.log_context.attempts.clone(),
         duration_ms,

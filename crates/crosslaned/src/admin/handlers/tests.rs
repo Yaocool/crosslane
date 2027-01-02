@@ -672,6 +672,45 @@ async fn trace_logs_searches_across_exact_severity_partitions() {
 }
 
 #[tokio::test]
+async fn trace_recovers_final_model_steps_from_disk_without_recent_stats() {
+    let (_directory, state) = state_with(vec![]).await;
+    let logs = state.paths.data_dir.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let trace_id = "trace_0123456789abcdef0123456789abcdef";
+    let mut path = crate::model_path::ModelPath::new("claude-opus-5");
+    let event = |name: &str, second: u8, path: &crate::model_path::ModelPath| {
+        serde_json::json!({
+            "timestamp":format!("2027-01-01T01:00:0{second}Z"),
+            "fields":{"event":name, "trace_id":trace_id, "model_steps":path.log_steps()}
+        })
+    };
+    let first = event("upstream.response.accepted", 1, &path);
+    path.push("claude-opus-4.8", "stream_fallback", None, Some("capacity"));
+    let last = event("proxy.stream.completed", 2, &path);
+    std::fs::write(
+        logs.join("crosslaned-2027-01-01-info.log"),
+        format!("{first}\n{last}\n"),
+    )
+    .unwrap();
+    let trace = expect_ok(
+        dispatch(
+            &state,
+            Request::new(
+                1,
+                method::LOG_TRACE,
+                serde_json::json!({"trace_id":trace_id, "level":"info"}),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(
+        trace["diagnostics"]["model_path"],
+        serde_json::json!(path.ids())
+    );
+    assert_eq!(trace["diagnostics"]["model_steps"], serde_json::json!(path));
+}
+
+#[tokio::test]
 async fn admin_logs_query_only_admin_files_and_filter_request_id() {
     let (_directory, state) = state_with(vec![]).await;
     let log_directory = state.paths.data_dir.join("logs");
@@ -776,6 +815,7 @@ async fn stats_default_is_compact_and_detail_restores_recent_requests() {
         account_name: "Enterprise stats".into(),
         endpoint: "codewhisperer".into(),
         model_path: vec!["claude-4.6-sonnet".into(), "claude-sonnet-4.6".into()],
+        model_steps: Default::default(),
         model_mapping_rule: None,
         attempts: Vec::new(),
         duration_ms: 25,

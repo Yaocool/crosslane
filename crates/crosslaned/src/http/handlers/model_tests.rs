@@ -12,11 +12,11 @@ fn token_count_authorization_uses_the_resolved_kiro_model() {
     ];
     assert_eq!(
         resolve_kiro_authorization_model("sonnet4.6", "", &available),
-        "claude-sonnet-4-6"
+        ("claude-sonnet-4-6".into(), false)
     );
     assert_eq!(
         resolve_kiro_authorization_model("unknown", "claude-haiku-4-5", &available),
-        "claude-haiku-4-5"
+        ("claude-haiku-4-5".into(), true)
     );
 }
 
@@ -1142,11 +1142,12 @@ fn catalog_capacity_errors_are_invalid_requests_with_stable_codes() {
 
 #[test]
 fn model_path_omits_empty_and_duplicate_hops() {
-    assert_eq!(
-        build_model_path("client", "mapped", "kiro"),
-        ["client", "mapped", "kiro"]
-    );
-    assert_eq!(build_model_path("same", "same", ""), ["same"]);
+    let mut path = crate::model_path::ModelPath::new("client");
+    path.push("mapped", "model_map", Some("test"), None);
+    path.resolve("kiro");
+    path.resolve("kiro");
+    path.resolve("");
+    assert_eq!(path.ids(), ["client", "mapped", "kiro"]);
 }
 
 #[test]

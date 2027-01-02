@@ -410,7 +410,7 @@ struct RequestLogContext {
     endpoint: String,
     mapped_model: String,
     kiro_model: String,
-    model_path: Vec<String>,
+    model_path: crate::model_path::ModelPath,
     model_mapping_rule: Option<String>,
     attempts: Vec<UpstreamAttemptLog>,
     confirmed_usage: Option<crosslane_kiro::UsageInfo>,
@@ -428,7 +428,7 @@ struct UpstreamExecution {
     upstream_access_token: String,
     mapped_model: String,
     kiro_model: String,
-    model_path: Vec<String>,
+    model_path: crate::model_path::ModelPath,
     model_mapping_rule: Option<String>,
     attempts: Vec<UpstreamAttemptLog>,
     payload: crosslane_translate::KiroPayload,
@@ -440,7 +440,7 @@ struct PreparedUpstream {
     lease: AccountLease,
     mapped_model: String,
     kiro_model: String,
-    model_path: Vec<String>,
+    model_path: crate::model_path::ModelPath,
     model_mapping_rule: Option<String>,
     attempts: Vec<UpstreamAttemptLog>,
     payload: KiroPayload,
@@ -490,16 +490,16 @@ fn resolve_kiro_authorization_model(
     requested: &str,
     default_model: &str,
     available: &[String],
-) -> String {
-    resolve_dynamic_model(requested, available)
-        .or_else(|| {
-            if default_model.trim().is_empty() {
-                None
-            } else {
-                resolve_dynamic_model(default_model, available)
-            }
-        })
-        .unwrap_or_else(|| requested.to_owned())
+) -> (String, bool) {
+    if let Some(model) = resolve_dynamic_model(requested, available) {
+        return (model, false);
+    }
+    if !default_model.trim().is_empty() {
+        if let Some(model) = resolve_dynamic_model(default_model, available) {
+            return (model, true);
+        }
+    }
+    (requested.to_owned(), false)
 }
 
 pub(super) struct ContextLimitError {
@@ -515,15 +515,13 @@ pub(super) use execution::{
     find_model_fallback, prepare_kiro_payload, resolve_static_model, set_payload_model,
     validate_internal_continuation,
 };
-#[cfg(test)]
-use execution::{
-    build_model_path, ensure_web_search_profile_arn, push_nonstream_event, retry_attempt_count,
-};
 use execution::{
     credits, execute_upstream, nonstream_claude, nonstream_openai, openai_tool_identities,
     prepare_upstream, prepend_attempt_logs, prepend_execute_error_attempts, request_log,
     usage_record,
 };
+#[cfg(test)]
+use execution::{ensure_web_search_profile_arn, push_nonstream_event, retry_attempt_count};
 
 pub async fn count_tokens(State(service): State<ServiceHttpState>, request: Request) -> Response {
     let state = Arc::clone(&service.app);
@@ -875,7 +873,8 @@ async fn count_tokens_route(
         }
         Ok(())
     };
-    let mut transferred = false;
+    let mut transfer_reason = None;
+    let mut used_default = false;
     let authorization_model = if policy.require_original
         || config
             .pool
@@ -893,12 +892,13 @@ async fn count_tokens_route(
             && !lock_kiro_mapping
             && !config.features.default_model_id.is_empty()
         {
+            used_default = true;
             preview = pool
                 .preview_route(&config.features.default_model_id, &account_ids, &policy)
                 .await;
         }
         admit_preview(&preview)?;
-        transferred = preview.transferred;
+        transfer_reason = preview.transferred.then_some(preview.reason);
         preview.model
     } else if let Some(resolved) = &policy.resolved_primary {
         resolved.clone()
@@ -917,7 +917,7 @@ async fn count_tokens_route(
             crosslane_translate::model::resolve_model_alias(&route.mapped, &available_models)
                 .unwrap_or_else(|| route.mapped.clone())
         } else {
-            resolve_kiro_authorization_model(
+            let (model, defaulted) = resolve_kiro_authorization_model(
                 &route.mapped,
                 if automatic {
                     ""
@@ -925,7 +925,9 @@ async fn count_tokens_route(
                     &config.features.default_model_id
                 },
                 &available_models,
-            )
+            );
+            used_default = defaulted;
+            model
         }
     };
     provider_gateway::ensure_model_enabled(&config, &route.mapped, ErrorFormat::Claude)?;
@@ -980,7 +982,7 @@ async fn count_tokens_route(
             None
         };
         let payload = prepare(&request, client_compaction);
-        if !transferred {
+        if transfer_reason.is_none() {
             let tokens = state
                 .tokenizer
                 .estimate_kiro_payload(&payload)
@@ -1021,10 +1023,34 @@ async fn count_tokens_route(
             .preview_route(&route.mapped, &account_ids, &policy)
             .await;
         admit_preview(&source)?;
-        transferred = false;
+        transfer_reason = None;
+        used_default = false;
         normal.model_id = source.model;
     };
     let authorization_model = normal.model_id;
+    let mut model_path = crate::model_path::ModelPath::planned(
+        &locked_original_model,
+        &policy,
+        &route.mapped,
+        route.rule.as_deref(),
+    );
+    if used_default {
+        model_path.push(
+            &config.features.default_model_id,
+            "default_model",
+            None,
+            Some("model_unavailable"),
+        );
+    }
+    if let Some(reason) = &transfer_reason {
+        model_path.push(
+            policy.target.as_deref().unwrap_or(&authorization_model),
+            "capacity_transfer",
+            policy.failover.as_deref(),
+            Some(reason),
+        );
+    }
+    model_path.resolve(&authorization_model);
     let mut response = json!({"input_tokens":input_tokens});
     if has_context_edits {
         response["context_management"] = json!({
@@ -1038,7 +1064,7 @@ async fn count_tokens_route(
         path: path.clone(),
         user_agent: user_agent.clone(),
         provider_id: "kiro".into(),
-        model: if transferred {
+        model: if transfer_reason.is_some() {
             authorization_model.clone()
         } else {
             route.mapped.clone()
@@ -1048,8 +1074,9 @@ async fn count_tokens_route(
         account_id: String::new(),
         account_name: String::new(),
         endpoint: "local-tokenizer".into(),
-        model_path: vec![locked_original_model, authorization_model],
-        model_mapping_rule: if transferred {
+        model_path: model_path.ids(),
+        model_steps: model_path.clone(),
+        model_mapping_rule: if transfer_reason.is_some() {
             policy.failover.clone()
         } else {
             route.rule.clone()
@@ -1070,8 +1097,10 @@ async fn count_tokens_route(
     });
     tracing::info!(
         trace_id = %trace_id,
+        event = "proxy.count_tokens.completed",
         protocol = "claude_count_tokens",
         model = %log_model(&request.model),
+        model_path = %model_path, model_steps = %model_path.log_steps(),
         input_tokens,
         original_input_tokens,
         compaction_boundary_applied = boundary_applied,
@@ -2160,7 +2189,6 @@ async fn enforce_context(
         );
         error.log_context.mapped_model = limit.model.clone();
         error.log_context.kiro_model = limit.model.clone();
-        error.log_context.model_path = vec![limit.model];
         Err(error
             .with_context_diagnostics(state, payload, limit.maximum)
             .await)
@@ -2793,8 +2821,7 @@ fn upstream_error(error: ExecuteError, format: ErrorFormat) -> ApiError {
             );
             error.log_context.mapped_model = limit.model.clone();
             error.log_context.kiro_model = limit.model.clone();
-            error.log_context.model_path = vec![limit.model];
-            error
+                error
         }
         ExecuteError::ModelNotAllowed { provider_id, model } => {
             let mut error = ApiError::new(
@@ -3062,17 +3089,55 @@ impl ApiError {
         self
     }
 
+    /// Attach the most specific decision available when the request stops
+    /// before dispatch. A dispatch failure may already carry a richer path.
+    fn with_kiro_plan(
+        mut self,
+        policy: &crosslane_pool::RouteRequest,
+        mapping: &crosslane_translate::model::ModelRoute,
+        prepared: Option<&PreparedUpstream>,
+    ) -> Self {
+        if self.suppress_model_stats || !self.log_context.model_path.is_empty() {
+            return self;
+        }
+        if let Some(selected) = prepared {
+            return self.with_kiro_route(
+                &selected.mapped_model,
+                &selected.kiro_model,
+                &selected.model_path,
+                selected.model_mapping_rule.as_deref(),
+            );
+        }
+        let mut path = crate::model_path::ModelPath::planned(
+            &mapping.original,
+            policy,
+            &mapping.mapped,
+            mapping.rule.as_deref(),
+        );
+        let model = &self.log_context.kiro_model;
+        if policy.target.as_ref() == Some(model) {
+            path.push(model, "capacity_transfer", policy.failover.as_deref(), None);
+        } else {
+            path.resolve(model);
+        }
+        self.log_context.model_path = path;
+        self.log_context
+            .model_mapping_rule
+            .clone_from(&mapping.rule);
+        self
+    }
+
     fn with_kiro_route(
         mut self,
         mapped: &str,
         resolved: &str,
-        path: &[String],
+        path: &crate::model_path::ModelPath,
         rule: Option<&str>,
     ) -> Self {
-        if self.log_context.mapped_model.is_empty() {
+        if self.log_context.model_path.is_empty() && !self.suppress_model_stats {
             self.log_context.mapped_model = mapped.to_owned();
             self.log_context.kiro_model = resolved.to_owned();
-            self.log_context.model_path = path.to_vec();
+            self.log_context.model_path = path.clone();
             self.log_context.model_mapping_rule = rule.map(str::to_owned);
         }
         self

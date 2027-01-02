@@ -1274,6 +1274,70 @@ async fn strict_requests_never_take_a_tagged_family_substitute() {
 }
 
 #[tokio::test]
+async fn unsent_rejections_preserve_mapping_and_version_resolution() {
+    let requested = "claude-sonnet-5.6";
+    for credit_limit in [true, false] {
+        let mut config = settings();
+        config.pool.untagged = None;
+        config.context.auto_compact_on_overflow = false;
+        config.model_mapping = vec![ModelMappingRule {
+            name: "to-sonnet".into(),
+            source_models: vec![ALIAS.into()],
+            target_models: vec![requested.into()],
+            ..Default::default()
+        }];
+        if credit_limit {
+            config.api_key[0].credits_limit = Some(0.000_001);
+        }
+        let fixture = Fixture::new(config, 200, false).await;
+        fixture
+            .state
+            .pool()
+            .get("acc_route")
+            .await
+            .unwrap()
+            .set_supported_models([SOURCE.into()])
+            .await;
+        let window = if credit_limit { 65_536 } else { 8 };
+        fixture.state.models.finish_refresh(vec![discovered_model(
+            SOURCE,
+            SOURCE,
+            Some(window),
+            Some(4096),
+        )]);
+        for path in ["/v1/messages", "/v1/chat/completions"] {
+            let mut input = prompt(ALIAS);
+            input["messages"][0]["content"] = "long context ".repeat(256).into();
+            let (status, result) = fixture.call(path, input, false).await;
+            assert_eq!(
+                status,
+                if credit_limit {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else if cfg!(feature = "crs") && path == "/v1/messages" {
+                    assert_eq!(result["error"]["status"], 400);
+                    StatusCode::OK
+                } else {
+                    StatusCode::BAD_REQUEST
+                },
+                "{path}: {result}"
+            );
+            let stats = fixture.state.stats.snapshot(Some(1));
+            let row = &stats.recent_requests[0];
+            assert_eq!(
+                row.model_path,
+                [ALIAS, requested, SOURCE],
+                "{path} credit={credit_limit}"
+            );
+            let steps = serde_json::to_value(&row.model_steps).unwrap();
+            assert_eq!(steps[1]["rule"], "to-sonnet");
+            assert_eq!(steps[2]["reason"], "version_fallback");
+            assert!(row.attempts.is_empty());
+        }
+        assert!(fixture.wire_models().await.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn retain_the_original_request_when_only_the_resolved_version_matches_failover() {
     let fixture = Fixture::with_source(overflow_settings(), 200, false).await;
     let config = fixture.state.config.current();

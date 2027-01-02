@@ -1,8 +1,8 @@
 use super::{
-    attempt_diagnostics, build_model_path, check_context_limit, dispatch_error,
-    find_model_fallback, now_secs, push_model_path, resolve_static_model, retry_attempt_count,
-    sanitize_error_message, set_payload_model, upstream_attempt_log, AppState, Arc, ExecuteError,
-    HashSet, KiroError, PoolError, PreparedUpstream, Rng, UpstreamAttemptLog, UpstreamExecution,
+    attempt_diagnostics, check_context_limit, dispatch_error, find_model_fallback, now_secs,
+    resolve_static_model, retry_attempt_count, sanitize_error_message, set_payload_model,
+    upstream_attempt_log, AppState, Arc, ExecuteError, HashSet, KiroError, PoolError,
+    PreparedUpstream, Rng, UpstreamAttemptLog, UpstreamExecution,
 };
 #[cfg(feature = "crs")]
 use crate::http::crs::{
@@ -94,7 +94,7 @@ struct FrozenSummaryAttempt {
     client: crosslane_kiro::KiroClient,
     upstream_config: Option<serde_json::Value>,
     mapped_model: String,
-    model_path: Vec<String>,
+    model_path: crate::model_path::ModelPath,
     model_mapping_rule: Option<String>,
 }
 
@@ -106,7 +106,7 @@ async fn generate_with_summary_budget(
     retry: bool,
     account: &crosslane_core::account::Account,
     payload: &crosslane_translate::KiroPayload,
-    route: (&str, &[String], Option<&str>),
+    route: (&str, &crate::model_path::ModelPath, Option<&str>),
     recovery: &mut Option<&mut ClientSummaryRecovery>,
     frozen: &mut Option<FrozenSummaryAttempt>,
 ) -> Result<crosslane_kiro::KiroResponse, KiroError> {
@@ -125,7 +125,7 @@ async fn generate_with_summary_budget(
                 None
             },
             mapped_model: route.0.to_owned(),
-            model_path: route.1.to_vec(),
+            model_path: route.1.clone(),
             model_mapping_rule: route.2.map(str::to_owned),
         });
         budget.record_generation();
@@ -349,7 +349,12 @@ async fn dispatch_upstream(
                 )
                 .map(|index| config.model_mapping[index].name.clone())
             }),
-            build_model_path(requested_model, model, ""),
+            crate::model_path::ModelPath::planned(
+                requested_model,
+                &policy,
+                model,
+                locked_mapping_rule,
+            ),
             Vec::new(),
             None,
         )
@@ -366,6 +371,7 @@ async fn dispatch_upstream(
         provider_id = "kiro",
         requested_model,
         initial_model = model,
+        model_path = %model_path, model_steps = %model_path.log_steps(),
         max_attempts = attempts,
         account_count,
         preflight_only,
@@ -422,6 +428,12 @@ async fn dispatch_upstream(
                                 .await
                                 .absent) =>
                 {
+                    model_path.push(
+                        default_model,
+                        "default_model",
+                        None,
+                        Some("no_available_account"),
+                    );
                     actual_model = default_model.to_string();
                     mapped_model.clone_from(&actual_model);
                     set_payload_model(&mut request_payload, &actual_model);
@@ -553,6 +565,12 @@ async fn dispatch_upstream(
                         .clone()
                         .ok_or(ExecuteError::Pool(PoolError::RouteChanged))?;
                     model_mapping_rule.clone_from(&policy.failover);
+                    model_path.push(
+                        &mapped_model,
+                        "capacity_transfer",
+                        policy.failover.as_deref(),
+                        lease.transfer_reason(),
+                    );
                 } else if let (Some(rule), Some(selected)) = (credit_rule, legacy) {
                     if let Some((provider, target)) =
                         configured_cross_provider_target(&config, "kiro", &selected.mapped)
@@ -591,6 +609,7 @@ async fn dispatch_upstream(
                     }
                     mapped_model = policy.root.freeze_mapping(rule, &selected.mapped);
                     model_mapping_rule = selected.rule;
+                    model_path.push(&mapped_model, "credit_mapping", Some(&rule.name), None);
                     // Replace the provisional authorization even when
                     // both rules happen to choose the same wire model.
                     if policy.legacy_mapping != model_mapping_rule
@@ -615,11 +634,7 @@ async fn dispatch_upstream(
                     }
                 }
                 actual_model = lease.model().to_owned();
-                model_path = build_model_path(
-                    requested_model,
-                    policy.mapped_primary.as_deref().unwrap_or(&mapped_model),
-                    &actual_model,
-                );
+                model_path.resolve(&actual_model);
                 set_payload_model(&mut request_payload, &actual_model);
                 tracing::info!(event="upstream.route.reserved",trace_id,
                     service_id = service_id.unwrap_or_default(),
@@ -628,6 +643,7 @@ async fn dispatch_upstream(
                     target_group = policy.group.map_or("automatic", |g| g.as_str()),
                         actual_group = lease.group().map_or("tagged", |g| g.as_str()),
                     transfer = lease.transfer_reason().unwrap_or("none"),
+                    model_path = %model_path, model_steps = %model_path.log_steps(),
                     "reserved a scheduled Kiro account");
             } else {
                 let mut account_model_incompatible = false;
@@ -641,6 +657,14 @@ async fn dispatch_upstream(
                     } else if let Some(route) = legacy {
                         mapped_model = route.mapped;
                         model_mapping_rule = route.rule;
+                        if let Some(rule) = rule {
+                            let reason = if rule.max_remaining_credit_percent.is_some() {
+                                "credit_mapping"
+                            } else {
+                                "model_map"
+                            };
+                            model_path.push(&mapped_model, reason, Some(&rule.name), None);
+                        }
                     }
                     if let Some((target_provider, target_model)) =
                         configured_cross_provider_target(&config, "kiro", &mapped_model)
@@ -651,18 +675,23 @@ async fn dispatch_upstream(
                             model: target_model.into(),
                         });
                     }
-                    model_path = build_model_path(requested_model, &mapped_model, "");
+
                     actual_model.clone_from(&mapped_model);
                     if let Some(resolved) = runtime.resolve_model(&actual_model).await {
                         actual_model = resolved;
-                        push_model_path(&mut model_path, &actual_model);
+                        model_path.resolve(&actual_model);
                         set_payload_model(&mut request_payload, &actual_model);
                     } else if runtime.has_model_cache().await {
                         if !default_model.trim().is_empty() {
                             if let Some(resolved) = runtime.resolve_model(default_model).await {
                                 actual_model = resolved;
-                                push_model_path(&mut model_path, default_model);
-                                push_model_path(&mut model_path, &actual_model);
+                                model_path.push(
+                                    default_model,
+                                    "default_model",
+                                    None,
+                                    Some("model_unavailable"),
+                                );
+                                model_path.resolve(&actual_model);
                                 set_payload_model(&mut request_payload, &actual_model);
                             } else {
                                 account_model_incompatible = true;
@@ -675,7 +704,7 @@ async fn dispatch_upstream(
                     } else {
                         if let Some(resolved) = resolve_static_model(&account, &actual_model) {
                             actual_model = resolved;
-                            push_model_path(&mut model_path, &actual_model);
+                            model_path.resolve(&actual_model);
                         }
                         set_payload_model(&mut request_payload, &actual_model);
                     }
@@ -708,7 +737,7 @@ async fn dispatch_upstream(
                         account_id = %account.id,
                         account_name,
                         model = %log_model(&actual_model),
-                        model_path = %model_path.iter().map(|model| log_model(model)).collect::<Vec<_>>().join(" -> "),
+                        model_path = %model_path, model_steps = %model_path.log_steps(),
                         available_models = %available_models.join(","),
                         reason,
                         "account cannot serve resolved model"
@@ -852,7 +881,7 @@ async fn dispatch_upstream(
                     account_name,
                     mapped_model = %mapped_model,
                     kiro_model = %actual_model,
-                    model_path = %model_path.join(" -> "),
+                    model_path = %model_path, model_steps = %model_path.log_steps(),
                     mapping_rule = model_mapping_rule.as_deref().unwrap_or("none"),
                     endpoint = %response.endpoint.name,
                     redaction_enabled = response.redaction_report().enabled,
@@ -951,6 +980,7 @@ async fn dispatch_upstream(
                     account_id = %account.id,
                     account_name,
                     endpoint = %error.endpoint,
+                    model_path = %model_path, model_steps = %model_path.log_steps(),
                     upstream_status = error.status.unwrap_or_default(),
                     error = %sanitize_error_message(&error.message),
                     "upstream authentication failed; checking credential recovery"
@@ -1108,6 +1138,7 @@ async fn dispatch_upstream(
                     account_id = %account.id,
                     account_name,
                     endpoint = %error.endpoint,
+                    model_path = %model_path, model_steps = %model_path.log_steps(),
                     upstream_status = error.status.unwrap_or_default(),
                     error = %sanitize_error_message(&error.message),
                     "upstream quota error"
@@ -1139,6 +1170,7 @@ async fn dispatch_upstream(
                     account_id = %account.id,
                     account_name,
                     endpoint = %error.endpoint,
+                    model_path = %model_path, model_steps = %model_path.log_steps(),
                     upstream_status = error.status.unwrap_or_default(),
                     throttle_error = is_throttle,
                     model_unavailable = is_model_unavailable,
@@ -1219,8 +1251,17 @@ async fn dispatch_upstream(
                                 fallback_model = Some(fallback.clone());
                                 mapped_model = fallback;
                                 actual_model = resolved;
-                                push_model_path(&mut model_path, &mapped_model);
-                                push_model_path(&mut model_path, &actual_model);
+                                model_path.push(
+                                    &mapped_model,
+                                    "upstream_fallback",
+                                    None,
+                                    Some(if is_model_unavailable {
+                                        "model_unavailable"
+                                    } else {
+                                        "capacity"
+                                    }),
+                                );
+                                model_path.resolve(&actual_model);
                                 set_payload_model(&mut request_payload, &actual_model);
                                 let thinking = state.prepare_model_request(&mut request_payload);
                                 log_thinking_decision(trace_id, &actual_model, &thinking);
@@ -1263,7 +1304,7 @@ async fn dispatch_upstream(
                                             account_id = %account.id,
                                             account_name,
                                             fallback_model = %actual_model,
-                                            model_path = %model_path.join(" -> "),
+                                            model_path = %model_path, model_steps = %model_path.log_steps(),
                                             endpoint = %response.endpoint.name,
                                             "upstream model fallback succeeded"
                                         );
@@ -1333,6 +1374,7 @@ async fn dispatch_upstream(
                     account_id = %account.id,
                     account_name,
                     endpoint = %error.endpoint,
+                    model_path = %model_path, model_steps = %model_path.log_steps(),
                     upstream_status = error.status.unwrap_or_default(),
                     error = %sanitize_error_message(&error.message),
                     "upstream rejected request payload; account health unchanged"
@@ -1361,6 +1403,7 @@ async fn dispatch_upstream(
                     account_id = %account.id,
                     account_name,
                     endpoint = %error.endpoint,
+                    model_path = %model_path, model_steps = %model_path.log_steps(),
                     upstream_status = error.status.unwrap_or_default(),
                     error = %sanitize_error_message(&error.message),
                     "retriable upstream request failed"
@@ -1385,6 +1428,7 @@ async fn dispatch_upstream(
                     account_id = %account.id,
                     account_name,
                     endpoint = %error.endpoint,
+                    model_path = %model_path, model_steps = %model_path.log_steps(),
                     upstream_status = error.status.unwrap_or_default(),
                     error = %sanitize_error_message(&error.message),
                     "non-retriable upstream request failed"
@@ -1721,7 +1765,7 @@ async fn dispatch_upstream(
             attempt_errors = %attempt_diagnostics.errors,
             mapped_model = %log_model(&mapped_model),
             kiro_model = %log_model(&actual_model),
-            model_path = %model_path.iter().map(|model| log_model(model)).collect::<Vec<_>>().join(" -> "),
+            model_path = %model_path, model_steps = %model_path.log_steps(),
             mapping_rule = model_mapping_rule.as_deref().unwrap_or("none"),
             "model resolution exhausted selected accounts"
         );
@@ -1746,7 +1790,7 @@ async fn dispatch_upstream(
             attempt_errors = %attempt_diagnostics.errors,
             mapped_model,
             kiro_model = actual_model,
-            model_path = %model_path.join(" -> "),
+            model_path = %model_path, model_steps = %model_path.log_steps(),
             mapping_rule = model_mapping_rule.as_deref().unwrap_or("none"),
             "all upstream attempts failed"
         );
